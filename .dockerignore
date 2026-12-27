@@ -12,7 +12,6 @@ crimson
 crimson.new
 plugins/*.so
 plugins/*.toml
-plugins/crimson-bedrock/target/
 src/worldgen/wg_density_gen.blood
 src/worldgen/wg_surface_rules_gen.blood
 **/__pycache__/

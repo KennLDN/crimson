@@ -30,6 +30,5 @@ src/worldgen/wg_surface_rules_gen.blood
 logs/
 
 # Built plugin artifacts
-plugins/crimson-bedrock/target/
 plugins/*.so
 plugins/crimson-bedrock.toml
