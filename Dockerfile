@@ -25,7 +25,7 @@ ARG MC_SERVER_SHA1="20079a472e74225dc17f924ae69eb7710b372f58"
 RUN curl -fsSL "${MC_SERVER_URL}" -o /tmp/server-26.4.1.jar \
     && echo "${MC_SERVER_SHA1}  /tmp/server-26.4.1.jar" | sha1sum -c - \
     && python3 tools/setup_mc_data.py /tmp/server-26.4.1.jar \
-    && python3 tools/setup_bedrock_data.py --crimson-dir /build --download \
+    && python3 tools/setup_bedrock_data.py --download \
     && rm -f /tmp/server-26.4.1.jar
 
 # ---- Stage 3: Pure native Rust crimson-bedrock plugin builder ----
