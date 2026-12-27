@@ -11,6 +11,11 @@ pub const PL_EVT_PLAYER_CHAT: i32 = 6
 pub const PL_EVT_BLOCK_BREAK: i32 = 7
 pub const PL_EVT_BLOCK_PLACE: i32 = 8
 pub const PL_EVT_COMMAND: i32 = 9
+pub const PL_EVT_PLAYER_INTERACT: i32 = 10
+
+pub const PL_INTERACT_LEFT_BLOCK: i32 = 1
+pub const PL_INTERACT_RIGHT_BLOCK: i32 = 2
+pub const PL_INTERACT_RIGHT_AIR: i32 = 3
 
 pub shareable extern service CrimsonSys {
     fn pl_open(path: [u8]) -> i64 = "crimson_pl_open"
@@ -25,10 +30,18 @@ pub shareable extern service CrimsonSys {
         y: i32,
         z: i32,
         arg: i32,
+        action: i32,
+        face: i32,
         name: [u8],
         text: [u8],
         mut actions_out: [u8],
     ) -> i32 = "crimson_pl_dispatch"
+    fn pl_resume(handle: i64, rc: i32, mut actions_out: [u8]) -> i32 = "crimson_pl_resume"
+    fn pl_req(handle: i64, mut args: [i32]) -> i32 = "crimson_pl_req"
+    fn pl_req_text(handle: i64, mut out: [u8]) -> i32 = "crimson_pl_req_text"
+    fn pl_req_states(handle: i64, mut out: [u16]) -> i32 = "crimson_pl_req_states"
+    fn pl_reply_bytes(handle: i64, data: [u8]) = "crimson_pl_reply_bytes"
+    fn pl_reply_states(handle: i64, data: [u16]) = "crimson_pl_reply_states"
     fn gate_spawn(argv_buf: [u8]) -> i32 = "crimson_gate_spawn"
     fn gate_poll(pid: i32) -> i32 = "crimson_gate_poll"
     fn gate_kill(pid: i32, sig: i32) -> i32 = "crimson_gate_kill"
@@ -48,10 +61,18 @@ pub service PluginBridge {
         y: i32,
         z: i32,
         arg: i32,
+        action: i32,
+        face: i32,
         name: [u8],
         text: [u8],
         mut actions_out: [u8],
     ) -> i32
+    fn pl_resume(handle: i64, rc: i32, mut actions_out: [u8]) -> i32
+    fn pl_req(handle: i64, mut args: [i32]) -> i32
+    fn pl_req_text(handle: i64, mut out: [u8]) -> i32
+    fn pl_req_states(handle: i64, mut out: [u16]) -> i32
+    fn pl_reply_bytes(handle: i64, data: [u8])
+    fn pl_reply_states(handle: i64, data: [u16])
     fn gate_spawn(argv_buf: [u8]) -> i32
     fn gate_poll(pid: i32) -> i32
     fn gate_kill(pid: i32, sig: i32) -> i32
@@ -71,12 +92,20 @@ pub layer PluginBridge.Live: PluginBridge needs { CrimsonSys } {
         y: i32,
         z: i32,
         arg: i32,
+        action: i32,
+        face: i32,
         name: [u8],
         text: [u8],
         mut actions_out: [u8],
     ) -> i32 {
-        CrimsonSys.pl_dispatch(handle, evt_type, player_fd, dim, x, y, z, arg, name, text, mut actions_out)
+        CrimsonSys.pl_dispatch(handle, evt_type, player_fd, dim, x, y, z, arg, action, face, name, text, mut actions_out)
     }
+    fn pl_resume(handle: i64, rc: i32, mut actions_out: [u8]) -> i32 { CrimsonSys.pl_resume(handle, rc, mut actions_out) }
+    fn pl_req(handle: i64, mut args: [i32]) -> i32 { CrimsonSys.pl_req(handle, mut args) }
+    fn pl_req_text(handle: i64, mut out: [u8]) -> i32 { CrimsonSys.pl_req_text(handle, mut out) }
+    fn pl_req_states(handle: i64, mut out: [u16]) -> i32 { CrimsonSys.pl_req_states(handle, mut out) }
+    fn pl_reply_bytes(handle: i64, data: [u8]) { CrimsonSys.pl_reply_bytes(handle, data) }
+    fn pl_reply_states(handle: i64, data: [u16]) { CrimsonSys.pl_reply_states(handle, data) }
     fn gate_spawn(argv_buf: [u8]) -> i32 { CrimsonSys.gate_spawn(argv_buf) }
     fn gate_poll(pid: i32) -> i32 { CrimsonSys.gate_poll(pid) }
     fn gate_kill(pid: i32, sig: i32) -> i32 { CrimsonSys.gate_kill(pid, sig) }
@@ -113,6 +142,7 @@ pub struct PluginManager {
     pub custom_cmds: Vec<str>,
     pub reload_gen: u64,
     pub plugins_dir: str,
+    pub world: PluginWorld,
 }
 
 pub fn plugin_manager_new() -> PluginManager {
@@ -121,6 +151,7 @@ pub fn plugin_manager_new() -> PluginManager {
         custom_cmds: [],
         reload_gen: 1u64,
         plugins_dir: "plugins",
+        world: plugin_world_new(),
     }
 }
 
@@ -429,7 +460,9 @@ fn execute_plugin_actions_with_conn(
 }
 
 fn dispatch_single_plugin(
+    mut s: Server,
     mut p: LoadedPlugin,
+    who: Vec<f64>,
     evt_type: i32,
     player_fd: i32,
     dim: i32,
@@ -437,16 +470,31 @@ fn dispatch_single_plugin(
     y: i32,
     z: i32,
     arg: i32,
+    face: i32,
     pname: str,
     text: str,
-) -> (std.bytes.Bytes, u64) needs { std.sys.Stdio , PluginBridge} {
+) -> (std.bytes.Bytes, u64) needs { std.sys.Stdio, std.sys.Fs, PluginBridge } {
     p.events_handled += 1u64
     if !p.is_wasm {
         let nb = str_to_bytes(pname)
         let tb = str_to_bytes(text)
         let out_vec: Vec<u8> = Vec.with_capacity(16384)
         for _ in 0u64..16384u64 { out_vec.push(0u8) }
-        let n = PluginBridge.pl_dispatch(p.native_handle, evt_type, player_fd, dim, x, y, z, arg, nb.view_of(), tb.view_of(), mut out_vec.view_of_mut())
+        let action = if evt_type == PL_EVT_PLAYER_INTERACT { interact_action_id(text) } else { 0 }
+        let n = PluginBridge.pl_dispatch(p.native_handle, evt_type, player_fd, dim, x, y, z, arg, action, face, nb.view_of(), tb.view_of(), mut out_vec.view_of_mut())
+        while n == PL_PENDING {
+            let rc = serve_plugin_request(mut s, p, player_fd, who)
+            n = PluginBridge.pl_resume(p.native_handle, rc, mut out_vec.view_of_mut())
+        }
+        if n == PL_CRASHED || n == PL_DEAD {
+            p.traps += 1u64
+            log_line("[crimson/plugin] '${p.id}' crashed on event $evt_type${if n == PL_DEAD { " too many times and is now disabled" } else { "; restarting it" }}")
+            if n == PL_CRASHED && evt_type != PL_EVT_SERVER_START && evt_type != PL_EVT_SERVER_STOP {
+                let meta = plugin_start_meta(s)
+                return dispatch_single_plugin(mut s, mut p, who, PL_EVT_SERVER_START, -1, 0, s.cfg.port.to_i32(), s.cfg.max_players, 0, 0, -1, "", meta)
+            }
+            return (std.bytes.Bytes.new(), 0u64)
+        }
         let ab = std.bytes.Bytes.with_capacity(if n > 0 { n.to_u64() } else { 0u64 })
         if n > 0 {
             for i in 0u64..n.to_u64() { ab.push_byte(out_vec[i]) }
@@ -488,10 +536,41 @@ pub fn fire_plugin_event(
     for i in 0u64..n {
         let dummy = LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
         let pl = std.Vec.replace(mut s.plugins.plugins, i, move dummy) ?? LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
-        let (acts, alen) = dispatch_single_plugin(mut pl, evt_type, player_fd, dim, x, y, z, arg, pname, cur_text)
+        let (acts, alen) = dispatch_single_plugin(mut s, mut pl, [], evt_type, player_fd, dim, x, y, z, arg, -1, pname, cur_text)
         let _ = try { let _ = std.Vec.replace(mut s.plugins.plugins, i, move pl)?; true } catch { _ => false }
         if alen > 0u64 {
             let c1 = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut cur_text)
+            if c1 { cancelled = true }
+        }
+    }
+    (cancelled, cur_text)
+}
+
+pub fn fire_plugin_event_face(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    evt_type: i32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    arg: i32,
+    face: i32,
+    text: str,
+) -> (bool, str) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let cur_text = text.clone()
+    let cancelled = false
+    let n = s.plugins.plugins.len()
+    if n == 0u64 { return (false, cur_text) }
+    let who = plugin_player_info(s, c)
+    for i in 0u64..n {
+        let dummy = LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
+        let pl = std.Vec.replace(mut s.plugins.plugins, i, move dummy) ?? LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
+        let (acts, alen) = dispatch_single_plugin(mut s, mut pl, who, evt_type, c.fd, dim, x, y, z, arg, face, c.name, cur_text)
+        let _ = try { let _ = std.Vec.replace(mut s.plugins.plugins, i, move pl)?; true } catch { _ => false }
+        if alen > 0u64 {
+            let c1 = execute_plugin_actions_with_conn(mut s, mut poll, mut c, acts.view_of(), alen, mut cur_text)
             if c1 { cancelled = true }
         }
     }
@@ -510,21 +589,29 @@ pub fn fire_plugin_event_conn(
     arg: i32,
     text: str,
 ) -> (bool, str) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
-    let cur_text = text.clone()
-    let cancelled = false
-    let n = s.plugins.plugins.len()
-    if n == 0u64 { return (false, cur_text) }
-    for i in 0u64..n {
-        let dummy = LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
-        let pl = std.Vec.replace(mut s.plugins.plugins, i, move dummy) ?? LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
-        let (acts, alen) = dispatch_single_plugin(mut pl, evt_type, c.fd, dim, x, y, z, arg, c.name, cur_text)
-        let _ = try { let _ = std.Vec.replace(mut s.plugins.plugins, i, move pl)?; true } catch { _ => false }
-        if alen > 0u64 {
-            let c1 = execute_plugin_actions_with_conn(mut s, mut poll, mut c, acts.view_of(), alen, mut cur_text)
-            if c1 { cancelled = true }
-        }
-    }
-    (cancelled, cur_text)
+    fire_plugin_event_face(mut s, mut poll, mut c, evt_type, dim, x, y, z, arg, -1, text)
+}
+
+fn interact_action_id(name: str) -> i32 {
+    if name == "left_block" { PL_INTERACT_LEFT_BLOCK } else if name == "right_block" { PL_INTERACT_RIGHT_BLOCK } else if name == "right_air" { PL_INTERACT_RIGHT_AIR } else { 0 }
+}
+
+/// Fires PLAYER_INTERACT for the main hand. True means a plugin claimed the click.
+pub fn plugin_claims_interact(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    action: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: i32,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    if s.plugins.plugins.len() == 0u64 || c.dead { return false }
+    let held = c.inv.slots[36 + c.held_slot]
+    let item = if held.is_empty() { 0 } else { held.item_id }
+    let (claimed, _) = fire_plugin_event_face(mut s, mut poll, mut c, PL_EVT_PLAYER_INTERACT, c.dim, x, y, z, item, face, action)
+    claimed
 }
 
 fn plugin_start_meta(s: Server) -> str {
@@ -547,7 +634,7 @@ pub fn load_plugin_file(mut s: Server, mut poll: std.sys.Poller, path: str) -> s
             is_wasm: true, native_handle: 0i64, wasm_mod: .Some(move wm),
             events_handled: 0u64, traps: 0u64,
         }
-        let (acts, alen) = dispatch_single_plugin(mut pl, PL_EVT_SERVER_START, -1, 0, 0, 0, 0, 0, "", "")
+        let (acts, alen) = dispatch_single_plugin(mut s, mut pl, [], PL_EVT_SERVER_START, -1, 0, 0, 0, 0, 0, -1, "", "")
         s.plugins.plugins.push(move pl)
         let dummy_t = ""
         if alen > 0u64 { let _ = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut dummy_t) }
@@ -582,7 +669,7 @@ pub fn load_plugin_file(mut s: Server, mut poll: std.sys.Poller, path: str) -> s
             events_handled: 0u64, traps: 0u64,
         }
         let start_meta = plugin_start_meta(s)
-        let (acts, alen) = dispatch_single_plugin(mut pl, PL_EVT_SERVER_START, -1, 0, s.cfg.port.to_i32(), s.cfg.max_players, 0, 0, "", start_meta)
+        let (acts, alen) = dispatch_single_plugin(mut s, mut pl, [], PL_EVT_SERVER_START, -1, 0, s.cfg.port.to_i32(), s.cfg.max_players, 0, 0, -1, "", start_meta)
         s.plugins.plugins.push(move pl)
         let dummy_t = ""
         if alen > 0u64 { let _ = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut dummy_t) }
@@ -606,6 +693,7 @@ pub fn unload_all_plugins(mut s: Server, mut poll: std.sys.Poller) needs { std.s
     }
     s.plugins.plugins.clear()
     s.plugins.custom_cmds.clear()
+    s.plugins.world.caps = Map.new()
 }
 
 pub fn unload_plugin_by_id(mut s: Server, mut poll: std.sys.Poller, target_id: str) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
@@ -617,7 +705,7 @@ pub fn unload_plugin_by_id(mut s: Server, mut poll: std.sys.Poller, target_id: s
         let pl = std.Vec.replace(mut s.plugins.plugins, i, move dummy) ?? LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
         if pl.id == target_id && !found {
             found = true
-            let (acts, alen) = dispatch_single_plugin(mut pl, PL_EVT_SERVER_STOP, -1, 0, 0, 0, 0, 0, "", "")
+            let (acts, alen) = dispatch_single_plugin(mut s, mut pl, [], PL_EVT_SERVER_STOP, -1, 0, 0, 0, 0, 0, -1, "", "")
             let dummy_t = ""
             if alen > 0u64 { let _ = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut dummy_t) }
             if !pl.is_wasm && pl.native_handle > 0i64 {
@@ -630,6 +718,7 @@ pub fn unload_plugin_by_id(mut s: Server, mut poll: std.sys.Poller, target_id: s
             keep.push(move pl)
         }
     }
+    let _ = s.plugins.world.caps.remove(target_id)
     s.plugins.plugins = move keep
     if found { "Unloaded plugin '$target_id'" } else { "Plugin not found: '$target_id'" }
 }

@@ -1666,6 +1666,9 @@ fn run_tick(
     if s.plugins.plugins.len() > 0u64 {
         let _ = fire_plugin_event(mut s, mut poll, PL_EVT_TICK, -1, 0, s.online_play.to_i32(), s.cfg.max_players, 0, s.tick_count.to_i32(), "", "")
     }
+    if s.plugins.world.edits.len() > 0u64 {
+        flush_plugin_edits(mut s, mut poll)
+    }
     let tp_ent0 = std.sys.Clock.now()
     if s.vehicles.len() > 0u64 || s.sculk_sensors.len() > 0u64 || s.daylight_detectors.len() > 0u64 || s.active_detector_rails.len() > 0u64 || s.timed_resets.len() > 0u64 {
         tick_vehicles_and_tech(mut s, mut poll)
@@ -2082,7 +2085,7 @@ fn run_tick(
         }
     }
     let tp_chk1 = std.sys.Clock.now()
-    if s.online_play > 0u64 && (s.chunk_dirty_fds.len() > 0u64 || s.decor_queue.len() > 0u64 || s.pending_terrain.len() > 0u64 || s.pending_lw.len() > 0u64) {
+    if s.online_play > 0u64 && (s.chunk_dirty_fds.len() > 0u64 || s.decor_queue.len() > 0u64 || s.pending_terrain.len() > 0u64 || s.pending_lw.len() > 0u64) || s.plugins.world.wants.len() > 0u64 {
         pump_async_chunks(mut s, struct_req_ch, req_ch, done_ch)
     }
     if s.chunk_dirty_fds.len() > 0u64 {

@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Answers CrimsonHostApi calls (plugin ABI v2): world access, bulk edits, player state, registries.
+namespace crimson.server
+
+// Request ids. Must match OP_* in csrc/crimson_sys_bridge.c.
+const PL_OP_CHUNK_STATUS: i32 = 1
+const PL_OP_REQUEST_CHUNK: i32 = 2
+const PL_OP_GET_BLOCK: i32 = 3
+const PL_OP_GET_SECTION: i32 = 4
+const PL_OP_SET_SECTION: i32 = 5
+const PL_OP_GET_BIOMES: i32 = 6
+const PL_OP_SET_BIOMES: i32 = 7
+const PL_OP_GET_PLAYER: i32 = 8
+const PL_OP_BLOCK_STATE: i32 = 9
+const PL_OP_STATE_NAME: i32 = 10
+const PL_OP_STATE_FLAGS: i32 = 11
+const PL_OP_BIOME_ID: i32 = 12
+const PL_OP_BIOME_NAME: i32 = 13
+const PL_OP_ITEM_ID: i32 = 14
+const PL_OP_ITEM_NAME: i32 = 15
+const PL_OP_STATE_NAMES: i32 = 16
+
+const PL_PENDING: i32 = -100
+const PL_CRASHED: i32 = -101
+const PL_DEAD: i32 = -102
+
+const PL_ERR_NOT_LOADED: i32 = -1
+const PL_ERR_BUSY: i32 = -2
+const PL_ERR_ARG: i32 = -3
+const PL_ERR_DENIED: i32 = -4
+const PL_ERR_PROPERTY: i32 = -5
+const PL_CHUNK_READY: i32 = 1
+const PL_KEEP: u16 = 0xFFFFu16
+
+const PL_CAP_WORLD_READ: u8 = 1u8
+const PL_CAP_WORLD_WRITE: u8 = 2u8
+const PL_CAP_PLAYER_READ: u8 = 4u8
+
+/// Up to this many changed blocks, a chunk goes out as section updates. Past it, as a whole chunk.
+const PL_MAX_BLOCK_UPDATES: u64 = 1024u64
+/// Chunk loads a plugin can have waiting at once.
+const PL_MAX_CHUNK_WANTS: u64 = 256u64
+const PL_MAX_DIRTY_LIGHT: u64 = 4096u64
+
+/// One chunk edited since the last flush.
+pub struct ChunkEdit {
+    pub dim: i32,
+    pub cx: i32,
+    pub cz: i32,
+    pub relight: bool,
+    pub resend: bool,
+    pub section_y: Vec<i32>,
+    pub packed: Vec<i64>,
+}
+
+pub struct PluginWorld {
+    pub edits: Vec<ChunkEdit>,
+    pub edit_index: Map<str, u64>,
+    pub wants: Vec<i64>,
+    /// Plugin id -> capabilities already looked up (low nibble) and granted (high nibble).
+    pub caps: Map<str, u8>,
+    pub buf: Vec<u16>,
+}
+
+pub fn plugin_world_new() -> PluginWorld {
+    let buf: Vec<u16> = Vec.with_capacity(4096u64)
+    for _ in 0u64..4096u64 { buf.push(0u16) }
+    PluginWorld { edits: [], edit_index: Map.new(), wants: [], caps: Map.new(), buf: move buf }
+}
+
+pub fn plugin_player_info(s: Server, c: Conn) -> Vec<f64> {
+    let held = c.inv.slots[36 + c.held_slot]
+    [
+        c.x, c.y, c.z, c.yaw.to_f64(), c.pitch.to_f64(),
+        c.dim.to_f64(), c.gamemode.to_f64(), (if held.is_empty() { 0 } else { held.item_id }).to_f64(),
+        c.held_slot.to_i32().to_f64(), if is_player_op(s, c) { 4.0 } else { 0.0 }, if c.is_sneaking { 1.0 } else { 0.0 },
+    ]
+}
+
+fn plugin_has_cap(mut s: Server, id: str, cap: u8, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let bits = s.plugins.world.caps.get(id) ?? 0u8
+    if (bits & cap) != 0u8 { return (bits & (cap << 4u8)) != 0u8 }
+    let ok = check_or_record_plugin_permission("${s.plugins.plugins_dir}/$id.permissions.toml", id, name)
+    s.plugins.world.caps.insert(id.clone(), bits | cap | (if ok { cap << 4u8 } else { 0u8 }))
+    ok
+}
+
+fn is_plugin_dim(dim: i32) -> bool {
+    dim == crimson.sim.DIM_OVERWORLD || dim == crimson.sim.DIM_THE_NETHER || dim == crimson.sim.DIM_THE_END
+}
+
+fn plugin_chunk_view(s: Server, dim: i32, key: i64) -> Option<view crimson.chunk.Chunk> {
+    if dim == crimson.sim.DIM_THE_NETHER { return s.nether_chunks.get_view(key) }
+    if dim == crimson.sim.DIM_THE_END { return s.end_chunks.get_view(key) }
+    s.chunks.get_view(key)
+}
+
+fn plugin_chunk_take(mut s: Server, dim: i32, key: i64) -> Option<crimson.chunk.Chunk> {
+    if dim == crimson.sim.DIM_THE_NETHER { return s.nether_chunks.remove(key) }
+    if dim == crimson.sim.DIM_THE_END { return s.end_chunks.remove(key) }
+    s.chunks.remove(key)
+}
+
+fn plugin_chunk_put(mut s: Server, dim: i32, key: i64, move ch: crimson.chunk.Chunk) {
+    if dim == crimson.sim.DIM_THE_NETHER { s.nether_chunks.insert(key, move ch) }
+    else if dim == crimson.sim.DIM_THE_END { s.end_chunks.insert(key, move ch) }
+    else { s.chunks.insert(key, move ch) }
+}
+
+fn plugin_mark_saved_dirty(mut s: Server, dim: i32, key: i64) {
+    if dim == crimson.sim.DIM_THE_NETHER { s.dirty_nether_keys.push(key) }
+    else if dim == crimson.sim.DIM_THE_END { s.dirty_end_keys.push(key) }
+    else { s.dirty_chunk_keys.push(key) }
+}
+
+fn plugin_chunk_status(s: Server, dim: i32, cx: i32, cz: i32) -> i32 {
+    if !is_plugin_dim(dim) || cx < -1875000 || cx > 1875000 || cz < -1875000 || cz > 1875000 { return PL_ERR_ARG }
+    let key = crimson.chunk.chunk_key(cx, cz)
+    if dim == crimson.sim.DIM_OVERWORLD && (s.decor_locked.contains(key) || s.pending_lw.contains(key)) { return PL_ERR_BUSY }
+    if plugin_chunk_view(s, dim, key) is .Some(ch) {
+        if ch.decorated && ch.sections.len() > 0u64 { return PL_CHUNK_READY }
+    }
+    PL_ERR_NOT_LOADED
+}
+
+fn plugin_section_index(dim: i32, sy: i32) -> i32 {
+    let base = if dim == crimson.sim.DIM_OVERWORLD { 4 } else { 0 }
+    let count = if dim == crimson.sim.DIM_OVERWORLD { 24 } else { 16 }
+    if sy < -base || sy >= count - base { -1 } else { sy + base }
+}
+
+/// 1 = ready now, 0 = queued. Overworld chunks load on worker threads; the other dimensions load here.
+fn plugin_request_chunk(mut s: Server, dim: i32, cx: i32, cz: i32) -> i32 needs { std.sys.Fs } {
+    let st = plugin_chunk_status(s, dim, cx, cz)
+    if st == PL_CHUNK_READY || st == PL_ERR_ARG { return st }
+    if dim != crimson.sim.DIM_OVERWORLD {
+        ensure_chunk_loaded_dim(mut s, dim, cx, cz)
+        return if plugin_chunk_status(s, dim, cx, cz) == PL_CHUNK_READY { 1 } else { PL_ERR_NOT_LOADED }
+    }
+    let key = crimson.chunk.chunk_key(cx, cz)
+    if st == PL_ERR_BUSY || s.plugins.world.wants.contains(key) { return 0 }
+    if s.plugins.world.wants.len() >= PL_MAX_CHUNK_WANTS { return PL_ERR_BUSY }
+    s.plugins.world.wants.push(key)
+    0
+}
+
+/// Feeds requested chunks into the same terrain and decoration queues players use.
+fn pump_plugin_chunks(mut s: Server, struct_req_ch: std.sync.Channel<BgStructReq>) needs { std.sys.Fs } {
+    if s.plugins.world.wants.len() == 0u64 { return }
+    let wants = std.mem.replace(mut s.plugins.world.wants, [])
+    let keep: Vec<i64> = []
+    let thr = crimson.proto.COMPRESSION_THRESHOLD
+    for i in 0u64..wants.len() {
+        let key = wants[i]
+        if s.decor_locked.contains(key) || s.decor_queued.contains(key) { keep.push(key); continue }
+        let done = if s.chunks.get_view(key) is .Some(ch) { ch.decorated } else { false }
+        if done { continue }
+        keep.push(key)
+        let cx = crimson.chunk.chunk_key_x(key)
+        let cz = crimson.chunk.chunk_key_z(key)
+        let terrain_ready = true
+        for dx in (-1i32)..=1i32 {
+            for dz in (-1i32)..=1i32 {
+                let tk = crimson.chunk.chunk_key(cx + dx, cz + dz)
+                if s.decor_locked.contains(tk) {
+                    terrain_ready = false
+                } else if !(s.chunks.get_view(tk) is .Some(_)) {
+                    if !try_load_ow_cached(mut s, cx + dx, cz + dz, thr) {
+                        terrain_ready = false
+                        if !s.pending_terrain.contains(tk) && s.pending_terrain.len() < 192u64 {
+                            s.pending_terrain.insert(tk)
+                            let _ = std.sync.Channel.send(struct_req_ch, .CheckTerrain { key: tk })
+                        }
+                    }
+                }
+            }
+        }
+        let now_done = if s.chunks.get_view(key) is .Some(ch) { ch.decorated } else { false }
+        if terrain_ready && !now_done {
+            s.decor_queued.insert(key)
+            s.decor_queue.push(key)
+        }
+    }
+    s.plugins.world.wants = move keep
+}
+
+fn plugin_edit_slot(mut s: Server, dim: i32, cx: i32, cz: i32) -> u64 {
+    let k = "$dim,$cx,$cz"
+    let at = s.plugins.world.edit_index.get(k) ?? 0xFFFF_FFFFu64
+    if at != 0xFFFF_FFFFu64 { return at }
+    let n = s.plugins.world.edits.len()
+    s.plugins.world.edits.push(ChunkEdit { dim: dim, cx: cx, cz: cz, relight: false, resend: false, section_y: [], packed: [] })
+    s.plugins.world.edit_index.insert(move k, n)
+    n
+}
+
+/// Drops the stored contents of a container that a bulk edit replaced, so they cannot reappear later.
+fn plugin_forget_block_entity(mut s: Server, x: i32, y: i32, z: i32) {
+    let pk = crimson.proto.pack_block_pos(x, y, z)
+    let _ = s.chests.remove(pk)
+    let _ = s.furnaces.remove(pk)
+    let _ = s.hoppers.remove(pk)
+    let _ = s.dispensers.remove(pk)
+    let _ = s.brewing_stands.remove(pk)
+    let _ = s.decorated_pots.remove(pk)
+    let _ = s.bookshelves.remove(pk)
+    let _ = s.signs.remove(pk)
+    let _ = s.beacons.remove(pk)
+    let _ = s.campfires.remove(pk)
+    let _ = s.jukeboxes.remove(pk)
+    let _ = s.cmd_blocks.remove(pk)
+}
+
+/// Writes 4096 states (PL_KEEP = leave alone) into one section. Returns how many blocks changed.
+fn plugin_write_section(mut s: Server, dim: i32, cx: i32, sy: i32, cz: i32, data: Vec<u16>) -> i32 {
+    let si = plugin_section_index(dim, sy)
+    if si < 0 { return PL_ERR_ARG }
+    let st = plugin_chunk_status(s, dim, cx, cz)
+    if st != PL_CHUNK_READY { return st }
+    let n_states = s.tables.state_flags.len()
+    for i in 0u64..4096u64 {
+        if data[i] != PL_KEEP && data[i].to_u64() >= n_states { return PL_ERR_ARG }
+    }
+    let key = crimson.chunk.chunk_key(cx, cz)
+    let slot = plugin_edit_slot(mut s, dim, cx, cz)
+    let .Some(ch) = plugin_chunk_take(mut s, dim, key) else { return PL_ERR_NOT_LOADED }
+    let sidx = si.to_u64()
+    if sidx >= ch.sections.len() {
+        plugin_chunk_put(mut s, dim, key, move ch)
+        return PL_ERR_ARG
+    }
+    let sec = std.mem.replace(mut ch.sections[sidx], crimson.chunk.Section.uniform_of(0u16, 0, true, false))
+    crimson.chunk.Section.expand(mut sec)
+
+    let changed: i32 = 0
+    let solid = sec.non_empty.to_i32()
+    let fluids = sec.fluids.to_i32()
+    let relight = false
+    let spawner = false
+    let gone: Vec<u64> = []
+    let track = !s.plugins.world.edits[slot].resend
+    let last_old: u16 = 0u16
+    let last_new: u16 = 0u16
+    let d_solid: i32 = 0
+    let d_fluid: i32 = 0
+    let had_be = false
+    for i in 0u64..4096u64 {
+        let nw = data[i]
+        if nw == PL_KEEP { continue }
+        let old = sec.blocks[i]
+        if old == nw { continue }
+        if changed == 0 || old != last_old || nw != last_new {
+            last_old = old
+            last_new = nw
+            d_solid = (if s.tables.is_air(old) { 1 } else { 0 }) - (if s.tables.is_air(nw) { 1 } else { 0 })
+            d_fluid = (if s.tables.is_fluid(nw) { 1 } else { 0 }) - (if s.tables.is_fluid(old) { 1 } else { 0 })
+            had_be = crimson.chunk.block_entity_type_for_state(old) >= 0 && s.anvil_lut.state_block_name(old) != s.anvil_lut.state_block_name(nw)
+            if !relight && crimson.lighting.light_props_differ(s.light_scratch, old, nw) { relight = true }
+            if nw == 5444u16 || nw == 2341u16 || (nw >= 37624u16 && nw <= 37635u16) { spawner = true }
+        }
+        sec.blocks[i] = nw
+        changed += 1
+        solid += d_solid
+        fluids += d_fluid
+        if had_be { gone.push(i) }
+        if track {
+            s.plugins.world.edits[slot].section_y.push(sy)
+            let at = ((i & 15u64) << 8u64) | (((i >> 4u64) & 15u64) << 4u64) | (i >> 8u64)
+            s.plugins.world.edits[slot].packed.push(((nw.to_u64() << 12u64) | at).to_i64())
+            if s.plugins.world.edits[slot].packed.len() > PL_MAX_BLOCK_UPDATES {
+                s.plugins.world.edits[slot].resend = true
+                s.plugins.world.edits[slot].section_y = []
+                s.plugins.world.edits[slot].packed = []
+                track = false
+            }
+        }
+    }
+    sec.non_empty = solid.to_i16()
+    sec.fluids = fluids.to_i16()
+    crimson.chunk.Section.compact(mut sec)
+    ch.sections[sidx] = move sec
+    let newly_dirty = false
+    if changed > 0 {
+        ch.rt_mask = ch.rt_mask | (1u32 << sidx.to_u32())
+        ch.wire_dirty = true
+        newly_dirty = !ch.disk_dirty
+        ch.disk_dirty = true
+        if spawner { ch.has_spawner = true }
+    }
+    plugin_chunk_put(mut s, dim, key, move ch)
+    if newly_dirty { plugin_mark_saved_dirty(mut s, dim, key) }
+    if relight { s.plugins.world.edits[slot].relight = true }
+    for gi in 0u64..gone.len() {
+        let i = gone[gi]
+        plugin_forget_block_entity(mut s, cx * 16 + (i & 15u64).to_i32(), sy * 16 + (i >> 8u64).to_i32(), cz * 16 + ((i >> 4u64) & 15u64).to_i32())
+    }
+    changed
+}
+
+fn plugin_read_section(mut s: Server, dim: i32, cx: i32, sy: i32, cz: i32, biomes: bool, mut out: Vec<u16>) -> i32 {
+    let si = plugin_section_index(dim, sy)
+    if si < 0 { return PL_ERR_ARG }
+    let st = plugin_chunk_status(s, dim, cx, cz)
+    if st != PL_CHUNK_READY { return st }
+    let .Some(ch) = plugin_chunk_view(s, dim, crimson.chunk.chunk_key(cx, cz)) else { return PL_ERR_NOT_LOADED }
+    if si.to_u64() >= ch.sections.len() { return PL_ERR_ARG }
+    let sec = ch.sections[si.to_u64()]
+    if biomes {
+        for i in 0u64..4096u64 { out[i] = plugin_section_biome(sec, i) }
+        return 0
+    }
+    if sec.uniform >= 0 {
+        let u = sec.uniform.to_u16()
+        for i in 0u64..4096u64 { out[i] = u }
+    } else {
+        for i in 0u64..4096u64 { out[i] = crimson.chunk.Section.get_idx(sec, i) }
+    }
+    0
+}
+
+fn plugin_section_biome(sec: crimson.chunk.Section, i: u64) -> u16 {
+    if sec.biomes.len() == 4096u64 { return sec.biomes[i].to_u16() }
+    if sec.biomes.len() == 64u64 {
+        return sec.biomes[((i >> 10u64) << 4u64) | (((i >> 6u64) & 3u64) << 2u64) | ((i >> 2u64) & 3u64)].to_u16()
+    }
+    sec.biome.to_u16()
+}
+
+fn plugin_write_biomes(mut s: Server, dim: i32, cx: i32, sy: i32, cz: i32, data: Vec<u16>) -> i32 {
+    let si = plugin_section_index(dim, sy)
+    if si < 0 { return PL_ERR_ARG }
+    let st = plugin_chunk_status(s, dim, cx, cz)
+    if st != PL_CHUNK_READY { return st }
+    let n_biomes = s.anvil_lut.biome_name_sid.len()
+    for i in 0u64..4096u64 {
+        if data[i] != PL_KEEP && data[i].to_u64() >= n_biomes { return PL_ERR_ARG }
+    }
+    let key = crimson.chunk.chunk_key(cx, cz)
+    let slot = plugin_edit_slot(mut s, dim, cx, cz)
+    let .Some(ch) = plugin_chunk_take(mut s, dim, key) else { return PL_ERR_NOT_LOADED }
+    let sidx = si.to_u64()
+    if sidx >= ch.sections.len() {
+        plugin_chunk_put(mut s, dim, key, move ch)
+        return PL_ERR_ARG
+    }
+    let full: Vec<u8> = Vec.with_capacity(4096u64)
+    let changed: i32 = 0
+    for i in 0u64..4096u64 {
+        let old = plugin_section_biome(ch.sections[sidx], i)
+        let nw = if data[i] == PL_KEEP { old } else { data[i] }
+        if nw != old { changed += 1 }
+        full.push(nw.to_u8())
+    }
+    let newly_dirty = false
+    if changed > 0 {
+        ch.sections[sidx].biomes = move full
+        ch.sections[sidx].quart_biomes = []
+        crimson.chunk.Section.compact(mut ch.sections[sidx])
+        ch.wire_dirty = true
+        newly_dirty = !ch.disk_dirty
+        ch.disk_dirty = true
+    }
+    plugin_chunk_put(mut s, dim, key, move ch)
+    if newly_dirty { plugin_mark_saved_dirty(mut s, dim, key) }
+    if changed > 0 {
+        s.plugins.world.edits[slot].resend = true
+        s.plugins.world.edits[slot].section_y = []
+        s.plugins.world.edits[slot].packed = []
+    }
+    changed
+}
+
+/// Finishes the edits plugins made since the last tick: heightmap, light and client updates, once per chunk.
+fn flush_plugin_edits(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    let edits = std.mem.replace(mut s.plugins.world.edits, [])
+    s.plugins.world.edit_index = Map.new()
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    for ei in 0u64..edits.len() {
+        let e = edits[ei]
+        if !e.resend && e.packed.len() == 0u64 { continue }
+        let key = crimson.chunk.chunk_key(e.cx, e.cz)
+        if plugin_chunk_take(mut s, e.dim, key) is .Some(ch) {
+            if ch.surface_hm.len() == 256u64 { crimson.chunk.Chunk.recompute_heightmap(mut ch, s.tables) }
+            plugin_chunk_put(mut s, e.dim, key, move ch)
+        }
+        if e.relight && s.dirty_light_chunks.len() < PL_MAX_DIRTY_LIGHT { mark_light_dirty(mut s, e.dim, e.cx, e.cz) }
+        if e.resend {
+            plugin_resend_chunk(mut s, mut poll, e.dim, key)
+        } else {
+            s.bcast.clear()
+            let from: u64 = 0u64
+            while from < e.packed.len() {
+                let to = from + 1u64
+                while to < e.packed.len() && e.section_y[to] == e.section_y[from] { to += 1u64 }
+                crimson.packets.write_section_blocks_update(mut s.bcast, mut s.tx, bthr, e.cx, e.section_y[from], e.cz, e.packed.view_of()[from..to])
+                from = to
+            }
+            broadcast_dim(mut s, mut poll, e.dim, s.bcast.view_of(), -1)
+        }
+    }
+}
+
+/// Puts a chunk back in the send queue of every player who has it. Lighting and compression then run on
+/// the worker threads, as they do for a chunk the player walks up to.
+fn plugin_resend_chunk(mut s: Server, mut poll: std.sys.Poller, dim: i32, key: i64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    for i in 0u64..s.active_fds.len() {
+        let idx = s.active_fds[i].to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        let .Some(c) = held else { continue }
+        if c.state == .Play && c.dim == dim && c.delivered_chunks.contains(key) {
+            let _ = c.delivered_chunks.remove(key)
+            cq_push(mut c, key)
+            mark_chunk_dirty(mut s, mut c)
+            if dim != crimson.sim.DIM_OVERWORLD && !c.awaiting_batch_ack {
+                send_chunk_batch(mut s, mut c, 8u64)
+                flush_or_dirty(mut s, mut poll, mut c)
+            }
+        }
+        let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+    }
+}
+
+fn plugin_state_name(s: Server, st: i32) -> str {
+    let i = st.to_u64()
+    let out = s.anvil_lut.state_block_name(st.to_u16())
+    let n = s.anvil_lut.state_prop_len[i].to_u64()
+    if n == 0u64 { return out }
+    let off = s.anvil_lut.state_prop_off[i].to_u64()
+    out.push("[")
+    for p in 0u64..n {
+        if p > 0u64 { out.push(",") }
+        out.push(s.anvil_lut.strings[s.anvil_lut.prop_key_sid[off + p].to_u64()])
+        out.push("=")
+        out.push(s.anvil_lut.strings[s.anvil_lut.prop_val_sid[off + p].to_u64()])
+    }
+    out.push("]")
+    out
+}
+
+/// "oak_stairs[facing=north]" -> state id. Unlike AnvilLut.resolve_state, a bad property is an error.
+fn plugin_block_state(s: Server, raw: str) -> i32 {
+    let text = raw.trim()
+    let open: u64 = text.find("[") ?? text.len()
+    let head = crimson.cmd_engine.str_slice(text, 0u64, open)
+    let short = strip_mc_prefix(head)
+    let name = "minecraft:$short"
+    if !s.anvil_lut.default_state_of.contains(name) { return PL_ERR_ARG }
+    if open == text.len() { return (s.anvil_lut.default_state_of.get(name) ?? 0u16).to_i32() }
+    if !text.ends_with("]") { return PL_ERR_PROPERTY }
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    let inner = crimson.cmd_engine.str_slice(text, open + 1u64, text.len() - 1u64).trim()
+    if inner.len() > 0u64 {
+        let parts = inner.split(",")
+        for i in 0u64..parts.len() {
+            let kv = parts[i].split("=")
+            if kv.len() != 2u64 { return PL_ERR_PROPERTY }
+            keys.push(kv[0u64].trim())
+            vals.push(kv[1u64].trim())
+        }
+    }
+    let st = s.anvil_lut.resolve_state(name, keys, vals)
+    let i = st.to_u64()
+    let off = s.anvil_lut.state_prop_off[i].to_u64()
+    for k in 0u64..keys.len() {
+        let hit = false
+        for p in 0u64..s.anvil_lut.state_prop_len[i].to_u64() {
+            if s.anvil_lut.strings[s.anvil_lut.prop_key_sid[off + p].to_u64()] == keys[k]
+                && s.anvil_lut.strings[s.anvil_lut.prop_val_sid[off + p].to_u64()] == vals[k] { hit = true }
+        }
+        if !hit { return PL_ERR_PROPERTY }
+    }
+    st.to_i32()
+}
+
+fn reply_text(handle: i64, text: str) -> i32 needs { PluginBridge } {
+    let b = str_to_bytes(text)
+    PluginBridge.pl_reply_bytes(handle, b.view_of())
+    text.len().to_i32()
+}
+
+fn plugin_request_text(handle: i64) -> str needs { PluginBridge } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = PluginBridge.pl_req_text(handle, mut buf)
+    std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+}
+
+fn reply_player(mut s: Server, handle: i64, fd: i32, event_fd: i32, who: Vec<f64>) -> i32 needs { PluginBridge } {
+    let info: Vec<f64> = []
+    if fd == event_fd && who.len() > 0u64 {
+        info = who.clone()
+    } else if fd >= 0 && fd.to_u64() < s.conns.len() {
+        if s.conns[fd.to_u64()] is .Some(c) {
+            if c.state == .Play { info = plugin_player_info(s, c) }
+        }
+    }
+    if info.len() == 0u64 { return PL_ERR_ARG }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..5u64 { b.push_u64_le(info[i].to_bits()) }
+    for i in 5u64..11u64 { b.push_u32_le(info[i].to_i32().to_u32()) }
+    PluginBridge.pl_reply_bytes(handle, b.view_of())
+    0
+}
+
+/// Answers the host call a plugin is parked on. `who` describes the event's player, who is not in s.conns then.
+fn serve_plugin_request(mut s: Server, p: LoadedPlugin, event_fd: i32, who: Vec<f64>) -> i32 needs { std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let a: [i32; 4] = [0; 4]
+    let h = p.native_handle
+    let op = PluginBridge.pl_req(h, mut a)
+    let dim = a[0]
+    if op == PL_OP_BLOCK_STATE { return plugin_block_state(s, plugin_request_text(h)) }
+    if op == PL_OP_STATE_NAME {
+        if a[0] < 0 || a[0].to_u64() >= s.anvil_lut.state_name_sid.len() { return PL_ERR_ARG }
+        return reply_text(h, plugin_state_name(s, a[0]))
+    }
+    if op == PL_OP_STATE_FLAGS {
+        let flags = s.tables.state_flags.clone()
+        for i in 0u64..flags.len() {
+            if s.anvil_lut.is_default_state(i.to_u16()) { flags[i] = flags[i] | 128u8 }
+        }
+        PluginBridge.pl_reply_bytes(h, flags.view_of())
+        return s.tables.state_flags.len().to_i32()
+    }
+    if op == PL_OP_STATE_NAMES {
+        if a[0] < 0 { return PL_ERR_ARG }
+        let out = std.bytes.Bytes.with_capacity(a[1].to_u64())
+        let i = a[0]
+        while i.to_u64() < s.anvil_lut.state_name_sid.len() {
+            let name = plugin_state_name(s, i)
+            if out.len() + name.len() + 1u64 > a[1].to_u64() { break }
+            out.push_str(name)
+            out.push_byte(10u8)
+            i += 1
+        }
+        PluginBridge.pl_reply_bytes(h, out.view_of())
+        return out.len().to_i32()
+    }
+    if op == PL_OP_BIOME_ID { return s.anvil_lut.name_to_biome.get("minecraft:${strip_mc_prefix(plugin_request_text(h).trim())}") ?? PL_ERR_ARG }
+    if op == PL_OP_BIOME_NAME {
+        if a[0] < 0 || a[0].to_u64() >= s.anvil_lut.biome_name_sid.len() { return PL_ERR_ARG }
+        return reply_text(h, s.anvil_lut.biome_name(a[0]))
+    }
+    if op == PL_OP_ITEM_ID { return s.anvil_lut.name_to_item.get("minecraft:${strip_mc_prefix(plugin_request_text(h).trim())}") ?? PL_ERR_ARG }
+    if op == PL_OP_ITEM_NAME {
+        if a[0] < 0 || a[0].to_u64() >= s.anvil_lut.item_name_sid.len() { return PL_ERR_ARG }
+        return reply_text(h, s.anvil_lut.item_name(a[0]))
+    }
+    if op == PL_OP_GET_PLAYER {
+        if !plugin_has_cap(mut s, p.id, PL_CAP_PLAYER_READ, "player_read") { return PL_ERR_DENIED }
+        return reply_player(mut s, h, a[0], event_fd, who)
+    }
+    if op == PL_OP_SET_SECTION || op == PL_OP_SET_BIOMES {
+        if !plugin_has_cap(mut s, p.id, PL_CAP_WORLD_WRITE, "world_write") { return PL_ERR_DENIED }
+        let buf = std.mem.replace(mut s.plugins.world.buf, [])
+        let _ = PluginBridge.pl_req_states(h, mut buf.view_of_mut())
+        let rc = if op == PL_OP_SET_SECTION { plugin_write_section(mut s, dim, a[1], a[2], a[3], buf) } else { plugin_write_biomes(mut s, dim, a[1], a[2], a[3], buf) }
+        s.plugins.world.buf = move buf
+        return rc
+    }
+    if !plugin_has_cap(mut s, p.id, PL_CAP_WORLD_READ, "world_read") { return PL_ERR_DENIED }
+    if op == PL_OP_CHUNK_STATUS { return plugin_chunk_status(s, dim, a[1], a[3]) }
+    if op == PL_OP_REQUEST_CHUNK { return plugin_request_chunk(mut s, dim, a[1], a[3]) }
+    if op == PL_OP_GET_BLOCK {
+        if plugin_section_index(dim, a[2] >> 4) < 0 { return PL_ERR_ARG }
+        let st = plugin_chunk_status(s, dim, a[1] >> 4, a[3] >> 4)
+        return if st == PL_CHUNK_READY { world_get_block_dim(s, dim, a[1], a[2], a[3]).to_i32() } else { st }
+    }
+    if op == PL_OP_GET_SECTION || op == PL_OP_GET_BIOMES {
+        let buf = std.mem.replace(mut s.plugins.world.buf, [])
+        let rc = plugin_read_section(mut s, dim, a[1], a[2], a[3], op == PL_OP_GET_BIOMES, mut buf)
+        if rc == 0 { PluginBridge.pl_reply_states(h, buf.view_of()) }
+        s.plugins.world.buf = move buf
+        return rc
+    }
+    PL_ERR_ARG
+}

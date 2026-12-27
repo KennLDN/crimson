@@ -1798,6 +1798,17 @@ pub fn write_block_update(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, 
     tx.emit(mut out, thr)
 }
 
+/// `packed` entries are state << 12 | x << 8 | z << 4 | y, all relative to the section.
+pub fn write_section_blocks_update(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, cx: i32, sy: i32, cz: i32, packed: [i64]) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 87)
+    let pos = ((cx.to_i64().to_u64() & 0x3F_FFFFu64) << 42u64) | ((cz.to_i64().to_u64() & 0x3F_FFFFu64) << 20u64) | (sy.to_i64().to_u64() & 0xF_FFFFu64)
+    crimson.proto.push_i64_be(mut tx.body, pos.to_i64())
+    crimson.proto.push_varint(mut tx.body, packed.len().to_i32())
+    for i in 0u64..packed.len() { crimson.proto.push_varlong(mut tx.body, packed[i]) }
+    tx.emit(mut out, thr)
+}
+
 pub fn write_block_changed_ack(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, seq: i32) {
     tx.body.clear()
     crimson.proto.push_varint(mut tx.body, 5)
