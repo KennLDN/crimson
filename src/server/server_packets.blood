@@ -105,9 +105,6 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
         if s.tables.is_fluid(in_st) || crimson.sim.is_climbable(in_st) || in_mult < 0.0 || honey_slide {
             c.fall_distance = 0.0
         } else {
-            if dy < 0.0 {
-                c.fall_distance += -dy
-            }
             if on_ground {
                 let below_y_l = floor_coord(ny - 0.05)
                 let below_st = world_get_block_dim(s, c.dim, bx, below_y_l, bz)
@@ -138,6 +135,8 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
                 } else {
                     c.fall_distance = 0.0
                 }
+            } else if dy < 0.0 {
+                c.fall_distance += -dy
             }
         }
         // R58: Frost Walker (ench 14 on boots slot 8) freezes water sources (89) into frosted_ice (17647)!
