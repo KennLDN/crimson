@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/random.h>
 
 #include "../plugins/crimson_plugin.h"
 
@@ -285,4 +286,18 @@ int32_t crimson_gate_poll(int32_t pid) {
 int32_t crimson_gate_kill(int32_t pid, int32_t sig) {
     if (pid <= 0) return -1;
     return kill((pid_t)pid, sig) == 0 ? 0 : -1;
+}
+
+int32_t crimson_random_bytes(uint8_t* out, size_t len) {
+    if (!out || len == 0) return -1;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = getrandom(out + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    return (int32_t)got;
 }

@@ -11,6 +11,7 @@ Package {
             "crimson_gate_spawn",
             "crimson_gate_poll",
             "crimson_gate_kill",
+            "crimson_random_bytes",
         ]
         linux: Link {
             c_sources: ["csrc/crimson_sys_bridge.c"]

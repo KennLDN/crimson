@@ -154,6 +154,7 @@ pub struct Conn {
     pub awaiting_options_applied: bool,
     pub forwarded_ip: str,
     pub bungee_forwarded: bool,
+    pub bridge_authed: bool,
     pub awaiting_velocity: bool,
     pub velocity_msg_id: i32,
     pub awaiting_resource_pack: bool,
@@ -287,6 +288,7 @@ pub fn Conn.new(fd: i32) -> Conn {
         awaiting_options_applied: false,
         forwarded_ip: "",
         bungee_forwarded: false,
+        bridge_authed: false,
         awaiting_velocity: false,
         velocity_msg_id: 0,
         awaiting_resource_pack: false,
@@ -712,6 +714,7 @@ pub struct Server {
     pub online_play: u64,
     pub tick_count: i64,
     pub plugins: PluginManager,
+    pub plugin_bridge_secret: str,
     pub restart_requested: bool,
     pub day_time: i64,
     pub last_raining: bool,
@@ -1075,6 +1078,7 @@ pub fn Server.new(
         online_play: 0u64,
         tick_count: 0i64,
         plugins: plugin_manager_new(),
+        plugin_bridge_secret: "",
         restart_requested: false,
         day_time: 6000i64,
         last_raining: false,
@@ -1656,7 +1660,7 @@ fn run_tick(
     }
     let tp_mob_ns = std.sys.Clock.now() - tp_mob0
     if s.plugins.plugins.len() > 0u64 {
-        let _ = fire_plugin_event(mut s, mut poll, PL_EVT_TICK, -1, 0, 0, 0, 0, s.tick_count.to_i32(), "", "")
+        let _ = fire_plugin_event(mut s, mut poll, PL_EVT_TICK, -1, 0, s.online_play.to_i32(), s.cfg.max_players, 0, s.tick_count.to_i32(), "", "")
     }
     let tp_ent0 = std.sys.Clock.now()
     if s.vehicles.len() > 0u64 || s.sculk_sensors.len() > 0u64 || s.daylight_detectors.len() > 0u64 || s.active_detector_rails.len() > 0u64 || s.timed_resets.len() > 0u64 {
@@ -2332,6 +2336,22 @@ fn disconnect_all_for_shutdown(mut s: Server, mut poll: std.sys.Poller, reason: 
     }
 }
 
+fn gen_csprng_secret() -> str needs { PluginBridge } {
+    let hex_chars = "0123456789abcdef"
+    let rbuf: Vec<u8> = Vec.with_capacity(32)
+    for _ in 0u64..32u64 { rbuf.push(0u8) }
+    let n = sys_random_bytes(mut rbuf.view_of_mut())
+    if n < 32 { return "" }
+    let out = ""
+    for i in 0u64..32u64 {
+        let b = rbuf[i].to_u64()
+        let hi = (b >> 4u64) & 15u64
+        let lo = b & 15u64
+        out = "$out${crimson.cmd_engine.str_slice(hex_chars, hi, hi + 1u64)}${crimson.cmd_engine.str_slice(hex_chars, lo, lo + 1u64)}"
+    }
+    out
+}
+
 pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Signals, PluginBridge } fails { std.sys.IoError } {
     let start_ns = std.sys.Clock.now()
     // Crash-safe world/session.lock (exclusive non-blocking flock prevents double-launch corruption!)
@@ -2597,6 +2617,8 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
     let bg_wg = s.worldgen.clone()
     let bg_fctx = s.wg_pipe.fctx.clone()
     let bg_wp = crimson.worldgen_pipeline.WorldgenPipeline.clone_for_bg(s.wg_pipe)
+    let cs = gen_csprng_secret()
+    if cs.len() >= 64u64 { s.plugin_bridge_secret = cs }
     let pl_cnt = load_plugins_dir(mut s, mut poll)
     if pl_cnt > 0u64 {
         log_line("[crimson] Active plugins: ${format_plugins_list(s)}")

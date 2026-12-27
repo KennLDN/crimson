@@ -32,6 +32,7 @@ pub shareable extern service CrimsonSys {
     fn gate_spawn(argv_buf: [u8]) -> i32 = "crimson_gate_spawn"
     fn gate_poll(pid: i32) -> i32 = "crimson_gate_poll"
     fn gate_kill(pid: i32, sig: i32) -> i32 = "crimson_gate_kill"
+    fn random_bytes(mut out: [u8]) -> i32 = "crimson_random_bytes"
 }
 
 pub service PluginBridge {
@@ -54,6 +55,7 @@ pub service PluginBridge {
     fn gate_spawn(argv_buf: [u8]) -> i32
     fn gate_poll(pid: i32) -> i32
     fn gate_kill(pid: i32, sig: i32) -> i32
+    fn random_bytes(mut out: [u8]) -> i32
 }
 
 pub layer PluginBridge.Live: PluginBridge needs { CrimsonSys } {
@@ -78,6 +80,7 @@ pub layer PluginBridge.Live: PluginBridge needs { CrimsonSys } {
     fn gate_spawn(argv_buf: [u8]) -> i32 { CrimsonSys.gate_spawn(argv_buf) }
     fn gate_poll(pid: i32) -> i32 { CrimsonSys.gate_poll(pid) }
     fn gate_kill(pid: i32, sig: i32) -> i32 { CrimsonSys.gate_kill(pid, sig) }
+    fn random_bytes(mut out: [u8]) -> i32 { CrimsonSys.random_bytes(mut out) }
 }
 
 pub fn sys_gate_spawn(argv_buf: [u8]) -> i32 needs { PluginBridge } {
@@ -88,6 +91,9 @@ pub fn sys_gate_poll(pid: i32) -> i32 needs { PluginBridge } {
 }
 pub fn sys_gate_kill(pid: i32, sig: i32) -> i32 needs { PluginBridge } {
     PluginBridge.gate_kill(pid, sig)
+}
+pub fn sys_random_bytes(mut out: [u8]) -> i32 needs { PluginBridge } {
+    PluginBridge.random_bytes(mut out)
 }
 
 pub struct LoadedPlugin {
@@ -521,6 +527,11 @@ pub fn fire_plugin_event_conn(
     (cancelled, cur_text)
 }
 
+fn plugin_start_meta(s: Server) -> str {
+    let om = if s.cfg.online_mode { "true" } else { "false" }
+    "port=${s.cfg.port}\nbridge_secret=${s.plugin_bridge_secret}\nmotd=${s.cfg.motd}\nmax_players=${s.cfg.max_players}\ngamemode=${s.cfg.default_gamemode}\ndifficulty=${s.cfg.difficulty}\nonline_mode=$om\nworld_dir=${s.cfg.world_dir}\n"
+}
+
 pub fn load_plugin_file(mut s: Server, mut poll: std.sys.Poller, path: str) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
     let stem = path_stem(path)
     if path.ends_with(".wasm") {
@@ -570,7 +581,8 @@ pub fn load_plugin_file(mut s: Server, mut poll: std.sys.Poller, path: str) -> s
             is_wasm: false, native_handle: h, wasm_mod: .None,
             events_handled: 0u64, traps: 0u64,
         }
-        let (acts, alen) = dispatch_single_plugin(mut pl, PL_EVT_SERVER_START, -1, 0, 0, 0, 0, 0, "", "")
+        let start_meta = plugin_start_meta(s)
+        let (acts, alen) = dispatch_single_plugin(mut pl, PL_EVT_SERVER_START, -1, 0, s.cfg.port.to_i32(), s.cfg.max_players, 0, 0, "", start_meta)
         s.plugins.plugins.push(move pl)
         let dummy_t = ""
         if alen > 0u64 { let _ = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut dummy_t) }

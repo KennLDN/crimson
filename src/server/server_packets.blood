@@ -270,8 +270,8 @@ fn handle_handshake_pkt(mut s: Server, mut c: Conn, pid: i32, payload: [u8], mut
             let _port = crimson.proto.read_u16_be(payload, mut r)?
             crimson.proto.read_varint(payload, mut r)?
         } catch { _ => -1 }
-        if (intent == 2 || intent == 3) && (s.cfg.bungeecord || s.cfg.gate_secret.len() > 0u64) {
-            // BungeeCord IP forwarding: host\0ip\0uuid_hex[\0props_json]
+        if (intent == 2 || intent == 3) && (s.cfg.bungeecord || s.cfg.gate_secret.len() > 0u64 || s.plugin_bridge_secret.len() >= 32u64) {
+            // BungeeCord / Gate / Internal Plugin Bridge forwarding: host\0ip\0uuid_hex\0secret
             let segs: Vec<str> = []
             let start: u64 = 0u64
             for bi in 0u64..hs_host.len() {
@@ -281,7 +281,8 @@ fn handle_handshake_pkt(mut s: Server, mut c: Conn, pid: i32, payload: [u8], mut
                 }
             }
             if start <= hs_host.len() { segs.push(crimson.cmd_engine.str_slice(hs_host, start, hs_host.len())) }
-            let gate_ok = s.cfg.bungeecord || (s.cfg.gate_secret.len() > 0u64 && segs.len() >= 4u64 && segs[3] == s.cfg.gate_secret)
+            let bridge_ok = s.plugin_bridge_secret.len() >= 32u64 && segs.len() >= 4u64 && segs[0] == "crimson_bridge" && segs[3] == s.plugin_bridge_secret
+            let gate_ok = bridge_ok || s.cfg.bungeecord || (s.cfg.gate_secret.len() > 0u64 && segs.len() >= 4u64 && segs[3] == s.cfg.gate_secret)
             if gate_ok && segs.len() >= 3u64 {
                 let (uok, uhi, ulo) = parse_uuid_hex_pair(segs[2])
                 if uok {
@@ -289,6 +290,7 @@ fn handle_handshake_pkt(mut s: Server, mut c: Conn, pid: i32, payload: [u8], mut
                     c.uuid_hi = uhi
                     c.uuid_lo = ulo
                     c.bungee_forwarded = true
+                    if bridge_ok { c.bridge_authed = true }
                 }
             }
         }
@@ -330,13 +332,13 @@ fn handle_login_pkt(mut s: Server, mut c: Conn, pid: i32, payload: [u8], mut r: 
             } else if s.srv_state.whitelist_enabled && !vec_contains_name(s.srv_state.whitelist, c.name) {
                 crimson.packets.write_login_disconnect(mut c.outbox, mut s.tx, "{\"text\":\"You are not white-listed on this server!\"}")
                 c.closed = true
-            } else if s.cfg.velocity_forwarding {
+            } else if !c.bridge_authed && s.cfg.velocity_forwarding {
                 let mid = 1000 + c.fd
                 c.awaiting_velocity = true
                 c.velocity_msg_id = mid
                 let vreq: Vec<u8> = [1u8]
                 crimson.packets.write_login_custom_query(mut c.outbox, mut s.tx, mid, "velocity:player_info", vreq.view_of())
-            } else if s.cfg.online_mode || s.cfg.encrypt_no_auth {
+            } else if !c.bridge_authed && (s.cfg.online_mode || s.cfg.encrypt_no_auth) {
                 // MC 26.4.1 X25519 + HKDF-SHA256 + AES-128-CFB8 Login Key Exchange!
                 let sec: [u8; 32] = [0u8; 32]
                 for si in 0..4u64 {
