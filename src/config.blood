@@ -53,7 +53,7 @@ pub fn ServerConfig.defaults() -> ServerConfig {
         rcon_password: "",
         enable_query: false,
         query_port: 25565u16,
-        session_server_url: "https://sessionserver.upstream.com/session/minecraft/hasJoined",
+        session_server_url: "https://sessionserver.mojang.com/session/minecraft/hasJoined",
         tab_header: "",
         tab_footer: "",
         motd: "Crimson — Blood MC 26.4.1 Server",
