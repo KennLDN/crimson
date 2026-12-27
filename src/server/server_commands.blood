@@ -71,7 +71,7 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
     let is_flat_ow = c.dim == crimson.sim.DIM_OVERWORLD && s.cfg.level_type == crimson.wg_density.LEVEL_FLAT
     crimson.packets.write_play_login_dim_ex(mut c.outbox, mut s.tx, thr, c.entity_id, s.cfg.max_players, c.view_dist, c.view_dist, c.gamemode, dim_type, dim_name, is_flat_ow)
     crimson.packets.write_change_difficulty(mut c.outbox, mut s.tx, thr, diff_i)
-    let flags: u8 = if c.gamemode == 1 { 0x0Fu8 } else if c.gamemode == 3 { 0x07u8 } else { 0x00u8 }
+    let flags: u8 = if c.gamemode == 1 { 0x0Du8 } else if c.gamemode == 3 { 0x07u8 } else { 0x00u8 }
     crimson.packets.write_player_abilities(mut c.outbox, mut s.tx, thr, flags, 0.05f32, 0.1f32)
     crimson.packets.write_set_held_slot(mut c.outbox, mut s.tx, thr, c.held_slot.to_i32())
     crimson.packets.write_commands(mut c.outbox, mut s.tx, thr)
@@ -2855,20 +2855,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
         c.ticks_since_rest = tv
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set time_since_rest to $tv ticks")
     } else if cmd == "gamemode" && parts.len() >= 2 {
-        let m = parts[1]
-        let gm: i32 = if m == "survival" || m == "0" { 0 } else if m == "creative" || m == "1" { 1 } else if m == "adventure" || m == "2" { 2 } else if m == "spectator" || m == "3" { 3 } else { -1 }
-        if gm >= 0 {
-            c.gamemode = gm
-            c.fall_distance = 0.0
-            crimson.packets.write_gamemode_event(mut c.outbox, mut s.tx, thr, gm)
-            let flags: u8 = if gm == 1 { 0x0Fu8 } else if gm == 3 { 0x07u8 } else { 0x00u8 }
-            crimson.packets.write_player_abilities(mut c.outbox, mut s.tx, thr, flags, 0.05f32, 0.1f32)
-            s.bcast.clear()
-            crimson.packets.write_player_info_gamemode(mut s.bcast, mut s.tx, bthr, c.uuid_hi, c.uuid_lo, gm)
-            c.outbox.push_bytes(s.bcast.view_of())
-            broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
-            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set own game mode to $m")
-        }
+        handle_gamemode_cmd(mut s, mut poll, mut c, parts)
     } else if cmd == "give" && parts.len() >= 2 {
         let item_arg = if parts.len() >= 3 && (parts[1] == "@s" || parts[1] == "@p" || parts[1] == c.name) { parts[2] } else { parts[1] }
         let cnt_idx: u64 = if parts.len() >= 3 && (parts[1] == "@s" || parts[1] == "@p" || parts[1] == c.name) { 3 } else { 2 }
@@ -3306,17 +3293,8 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
         if !ok {
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Usage: /fill <x1> <y1> <z1> <x2> <y2> <z2> <block>")
         }
-    } else if cmd == "time" && parts.len() >= 3 && parts[1] == "set" {
-        let arg = parts[2]
-        let t = if arg == "day" { 1000i64 } else if arg == "noon" { 6000i64 } else if arg == "sunset" { 12000i64 } else if arg == "night" { 13000i64 } else if arg == "midnight" { 18000i64 } else {
-            try { std.num.parse_i64(arg)? } catch { _ => s.day_time }
-        }
-        s.day_time = t
-        s.bcast.clear()
-        crimson.packets.write_set_time(mut s.bcast, mut s.tx, bthr, s.tick_count, s.day_time)
-        c.outbox.push_bytes(s.bcast.view_of())
-        broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
-        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set the time to ${s.day_time}")
+    } else if cmd == "time" && parts.len() >= 3 {
+        handle_time_cmd(mut s, mut poll, mut c, parts)
     } else if (cmd == "tp" || cmd == "teleport") && parts.len() >= 2 {
         handle_tp_peer_or_self(mut s, mut poll, mut c, parts, -1)
     } else if cmd == "summon" && parts.len() >= 2 {
@@ -3336,15 +3314,13 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
         } else {
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "${c.name} has ${c.xp_level} experience levels (${c.xp_total} total)")
         }
-    } else if cmd == "effect" && parts.len() >= 3 {
+    } else if cmd == "effect" && parts.len() >= 2 {
         handle_effect_cmd(mut s, mut poll, mut c, parts)
     } else if cmd == "seed" {
         let sd = s.world_seed.to_i64()
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Seed: [$sd]")
     } else if cmd == "list" {
-        let names = "${c.name}"
-        let cnt = s.online_play
-        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "There are $cnt of a max of ${s.cfg.max_players} players online: $names")
+        handle_list_cmd(mut s, mut c)
     } else if cmd == "say" && parts.len() >= 2 {
         let txt = join_parts_from(parts, 1u64)
         let line = "[${c.name}] $txt"
@@ -3372,7 +3348,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             let oidx = ofd.to_u64()
             let held_o = std.Vec.replace(mut s.conns, oidx, .None) ?? .None
             if held_o is .Some(other) {
-                if other.state == .Play && (tgt == "@a" || other.name == tgt) {
+                if other.state == .Play && (tgt == "@a" || name_eq_ci(other.name, tgt)) {
                     crimson.packets.write_system_chat(mut other.outbox, mut s.tx, other.compression_threshold, "${c.name} whispers to you: $txt")
                     flush_or_dirty(mut s, mut poll, mut other)
                 }

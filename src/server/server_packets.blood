@@ -83,7 +83,7 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
     let by = floor_coord(ny)
     let bz = floor_coord(nz)
     let in_st = world_get_block_dim(s, c.dim, bx, by, bz)
-    if c.gamemode == 0 && !c.dead {
+    if (c.gamemode == 0 || c.gamemode == 2) && !c.dead {
         let in_bn = s.anvil_lut.state_block_name(in_st)
         let in_mult = crimson.tech_mechanics.fall_damage_multiplier(in_bn, c.is_sneaking)
         // Honey Block wall-slide check (26002u16): sliding down next to honey resets fall distance & fires slide_down_block!
@@ -105,6 +105,9 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
         if s.tables.is_fluid(in_st) || crimson.sim.is_climbable(in_st) || in_mult < 0.0 || honey_slide {
             c.fall_distance = 0.0
         } else {
+            if dy < 0.0 {
+                c.fall_distance += -dy
+            }
             if on_ground {
                 let below_y_l = floor_coord(ny - 0.05)
                 let below_st = world_get_block_dim(s, c.dim, bx, below_y_l, bz)
@@ -115,28 +118,29 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
                 }
                 let below_bn = s.anvil_lut.state_block_name(below_st)
                 let land_mult = crimson.tech_mechanics.fall_damage_multiplier(below_bn, c.is_sneaking)
+                let jb_amp = conn_effect_amp(c, 7)
+                let safe_fall = 3.0 + if jb_amp >= 0 { (jb_amp + 1).to_f64() } else { 0.0 }
                 if c.mace_safe_fall || land_mult <= 0.0 || conn_has_effect(c, 27) {
                     c.mace_safe_fall = false
                     c.fall_distance = 0.0
-                } else if c.fall_distance > 3.0 && gr_bool(s, "fall_damage") {
+                } else if gr_bool(s, "fall_damage") {
                     if c.fall_distance >= 30.0 {
                         fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_FALL_FROM_HEIGHT, "")
                     }
                     let is_stalagmite = below_st >= 35683u16 && below_st <= 35702u16
-                    let dmg = if is_stalagmite {
-                        ((c.fall_distance - 2.0) * 2.0 + 0.999).to_i32().to_f32()
+                    let power = if is_stalagmite {
+                        (c.fall_distance + 1.0e-6 - 2.0) * 2.0
                     } else {
-                        ((c.fall_distance - 3.0) * land_mult + 0.999).to_i32().to_f32()
+                        (c.fall_distance + 1.0e-6 - safe_fall) * land_mult
                     }
                     c.fall_distance = 0.0
-                    if dmg >= 1.0f32 {
+                    if power >= 1.0 {
+                        let dmg = power.to_i32().to_f32()
                         apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_FALL, -1, "hit the ground too hard")
                     }
                 } else {
                     c.fall_distance = 0.0
                 }
-            } else if dy < 0.0 {
-                c.fall_distance += -dy
             }
         }
         // R58: Frost Walker (ench 14 on boots slot 8) freezes water sources (89) into frosted_ice (17647)!
@@ -168,7 +172,7 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
             apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
         }
     }
-    if c.gamemode == 0 && !c.dead {
+    if (c.gamemode == 0 || c.gamemode == 2) && !c.dead {
         let dist_h = std.f64.sqrt(hdx_ex * hdx_ex + hdz_ex * hdz_ex)
         let jumped = c.on_ground && !on_ground && dy > 0.1
         let in_water = in_st >= 89u16 && in_st <= 104u16
@@ -2867,7 +2871,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                 s.vehicles[vi] = v
                                 c.x = ax; c.y = vy; c.z = az; c.yaw = vyaw; c.pitch = vpitch
                                 s.bcast.clear()
-                                crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, v.eid, ax, vy, az, vyaw, vpitch, true)
+                                crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr, v.eid, ax, vy, az, vyaw, vpitch, vyaw, true)
                                 broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
                                 moved_v = true
                                 break
@@ -2882,7 +2886,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                     s.mobs[mi] = mm
                                     c.x = vx; c.y = vy; c.z = vz; c.yaw = vyaw; c.pitch = vpitch
                                     s.bcast.clear()
-                                    crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, mm.eid, vx, vy, vz, vyaw, vpitch, mm.on_ground)
+                                    crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr, mm.eid, vx, vy, vz, vyaw, vpitch, vyaw, mm.on_ground)
                                     broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
                                     break
                                 }
@@ -2919,7 +2923,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                     crimson.packets.write_set_entity_motion(mut c.outbox, mut s.tx, thr, cm.eid, dvx, dvy, dvz)
                                     crimson.packets.write_set_entity_motion(mut c.outbox, mut s.tx, thr, c.entity_id, dvx, dvy, dvz)
                                     s.bcast.clear()
-                                    crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, cm.eid, cm.x, cm.y, cm.z, c.yaw, 0.0f32, false)
+                                    crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr, cm.eid, cm.x, cm.y, cm.z, c.yaw, 0.0f32, c.yaw, false)
                                     c.outbox.push_bytes(s.bcast.view_of())
                                     broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
                                 }

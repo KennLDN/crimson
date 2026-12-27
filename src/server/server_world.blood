@@ -116,7 +116,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
             it.vx *= 0.85; it.vz *= 0.85
             if (it.age % 2) == 0 {
                 s.bcast.clear()
-                crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, thr, it.eid, it.x, it.y, it.z, 0.0f32, 0.0f32, it.on_ground)
+                crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, thr, it.eid, it.x, it.y, it.z, 0.0f32, 0.0f32, 0.0f32, it.on_ground)
                 broadcast_dim(mut s, mut poll, it.dim, s.bcast.view_of(), -1)
             }
         }
@@ -205,7 +205,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
         }
         if moved_it && ((it.age % 4) == 0 || it.on_ground) {
             s.bcast.clear()
-            crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, thr, it.eid, it.x, it.y, it.z, 0.0f32, 0.0f32, it.on_ground)
+            crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, thr, it.eid, it.x, it.y, it.z, 0.0f32, 0.0f32, 0.0f32, it.on_ground)
             broadcast_dim(mut s, mut poll, it.dim, s.bcast.view_of(), -1)
         }
 
@@ -384,6 +384,13 @@ fn conn_has_effect(c: Conn, eff_id: i32) -> bool {
     false
 }
 
+fn conn_effect_amp(c: Conn, eff_id: i32) -> i32 {
+    for i in 0..c.eff_ids.len() {
+        if c.eff_ids[i] == eff_id && c.eff_durs[i] > 0 { return c.eff_amps[i] }
+    }
+    -1
+}
+
 fn conn_give_effect(mut s: Server, mut c: Conn, eff_id: i32, dur_ticks: i32, amp: i32) {
     if eff_id < 0 { return }
     if eff_id == 5 {
@@ -410,6 +417,13 @@ fn conn_give_effect(mut s: Server, mut c: Conn, eff_id: i32, dur_ticks: i32, amp
     }
     // flags: visible(2) | show_icon(4) = 6u8
     crimson.packets.write_update_mob_effect(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, eff_id, amp, dur_ticks, 6u8)
+    if eff_id == 21 {
+        let new_abs = ((amp + 1) * 4).to_f32()
+        if new_abs > c.absorption {
+            c.absorption = new_abs
+            crimson.packets.write_entity_float_meta(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, 17u8, c.absorption)
+        }
+    }
     fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_EFFECTS_CHANGED, "")
     let ectx = crimson_server_core.adv_ctx_empty(c.dim)
     ectx.active_effects = c.eff_ids.clone()
@@ -428,6 +442,10 @@ fn conn_clear_effects(mut s: Server, mut c: Conn, target_eff: i32) {
     for i in 0..c.eff_ids.len() {
         if target_eff < 0 || c.eff_ids[i] == target_eff {
             crimson.packets.write_remove_mob_effect(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, c.eff_ids[i])
+            if c.eff_ids[i] == 21 {
+                c.absorption = 0.0f32
+                crimson.packets.write_entity_float_meta(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, 17u8, 0.0f32)
+            }
         } else {
             nids.push(c.eff_ids[i])
             namps.push(c.eff_amps[i])
@@ -2628,8 +2646,13 @@ fn apply_damage(
                 break
             }
         }
+        let bypass_armor = damage_type == crimson.packets.DAMAGE_FALL
+            || damage_type == crimson.packets.DAMAGE_DROWN
+            || damage_type == crimson.packets.DAMAGE_STARVE
+            || damage_type == crimson.packets.DAMAGE_ON_FIRE
+            || damage_type == crimson.packets.DAMAGE_MAGIC
         let dv_kind = if damage_type == crimson.packets.DAMAGE_FALL { crimson.deep_vanilla.DMG_FALL } else { crimson.deep_vanilla.DMG_GENERIC }
-        if damage_type == crimson.packets.DAMAGE_FALL {
+        if bypass_armor {
             if total_epf > 0 || res_lvl > 0 {
                 final_dmg = crimson.deep_vanilla.compute_final_damage(final_dmg, dv_kind, 0.0f32, 0.0f32, total_epf, res_lvl)
             }
@@ -2656,6 +2679,16 @@ fn apply_damage(
             }
         }
         c.exhaustion = if c.exhaustion + 0.1f32 > 40.0f32 { 40.0f32 } else { c.exhaustion + 0.1f32 }
+    }
+    if c.absorption > 0.0f32 && damage_type != crimson.packets.DAMAGE_OUT_OF_WORLD {
+        if final_dmg <= c.absorption {
+            c.absorption = c.absorption - final_dmg
+            final_dmg = 0.0f32
+        } else {
+            final_dmg = final_dmg - c.absorption
+            c.absorption = 0.0f32
+        }
+        crimson.packets.write_entity_float_meta(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, 17u8, c.absorption)
     }
     c.health = c.health - final_dmg
     if c.health < 0.0f32 { c.health = 0.0f32 }
@@ -3095,6 +3128,12 @@ fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts:
 fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>) needs { std.sys.Poll, std.sys.Net } {
     let thr = c.compression_threshold
     let act = parts[1]
+    if act == "clear" && parts.len() == 2u64 {
+        conn_clear_effects(mut s, mut c, -1)
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Cleared effects from ${c.name}")
+        return
+    }
+    if parts.len() < 3u64 { return }
     let tgt_s = parts[2]
     let pfd = if tgt_s != "@s" && tgt_s != "@p" && tgt_s != c.name { find_peer_fd_by_name(mut s, tgt_s, c.fd) } else { -1 }
     if pfd >= 0 {
@@ -3137,6 +3176,107 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Unknown effect: ${parts[3]}")
         }
     }
+}
+
+fn handle_gamemode_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>) needs { std.sys.Poll, std.sys.Net } {
+    let thr = c.compression_threshold
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let m = parts[1]
+    let gm: i32 = if m == "survival" || m == "0" { 0 }
+        else if m == "creative" || m == "1" { 1 }
+        else if m == "adventure" || m == "2" { 2 }
+        else if m == "spectator" || m == "3" { 3 }
+        else { -1 }
+    if gm < 0 { return }
+    let flags: u8 = if gm == 1 { 0x0Du8 } else if gm == 3 { 0x07u8 } else { 0x00u8 }
+    let target_self = parts.len() < 3u64
+    if !target_self {
+        let t2 = parts[2]
+        if t2 == "@s" || t2 == "@p" || name_eq_ci(c.name, t2) { target_self = true }
+    }
+    if target_self {
+        c.gamemode = gm
+        c.fall_distance = 0.0
+        crimson.packets.write_gamemode_event(mut c.outbox, mut s.tx, thr, gm)
+        crimson.packets.write_player_abilities(mut c.outbox, mut s.tx, thr, flags, 0.05f32, 0.1f32)
+        s.bcast.clear()
+        crimson.packets.write_player_info_gamemode(mut s.bcast, mut s.tx, bthr, c.uuid_hi, c.uuid_lo, gm)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set own game mode to $m")
+        return
+    }
+    let pfd = find_peer_fd_by_name(mut s, parts[2], c.fd)
+    if pfd < 0 {
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "No player was found")
+        return
+    }
+    let oidx = pfd.to_u64()
+    let held_o = std.Vec.replace(mut s.conns, oidx, .None) ?? .None
+    if held_o is .Some(other) {
+        other.gamemode = gm
+        other.fall_distance = 0.0
+        crimson.packets.write_gamemode_event(mut other.outbox, mut s.tx, other.compression_threshold, gm)
+        crimson.packets.write_player_abilities(mut other.outbox, mut s.tx, other.compression_threshold, flags, 0.05f32, 0.1f32)
+        s.bcast.clear()
+        crimson.packets.write_player_info_gamemode(mut s.bcast, mut s.tx, bthr, other.uuid_hi, other.uuid_lo, gm)
+        other.outbox.push_bytes(s.bcast.view_of())
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set ${other.name}'s game mode to $m")
+        flush_or_dirty(mut s, mut poll, mut other)
+        let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
+    }
+}
+
+fn handle_time_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>) needs { std.sys.Poll, std.sys.Net } {
+    let thr = c.compression_threshold
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let sub = parts[1]
+    let arg = parts[2]
+    if sub == "set" {
+        let t = if arg == "day" { 1000i64 } else if arg == "noon" { 6000i64 } else if arg == "sunset" { 12000i64 } else if arg == "night" { 13000i64 } else if arg == "midnight" { 18000i64 } else {
+            try { std.num.parse_i64(arg)? } catch { _ => s.day_time }
+        }
+        s.day_time = t
+        s.bcast.clear()
+        crimson.packets.write_set_time(mut s.bcast, mut s.tx, bthr, s.tick_count, s.day_time)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set the time to ${s.day_time}")
+    } else if sub == "add" {
+        let dt = try { std.num.parse_i64(arg)? } catch { _ => 0i64 }
+        s.day_time = s.day_time + dt
+        s.bcast.clear()
+        crimson.packets.write_set_time(mut s.bcast, mut s.tx, bthr, s.tick_count, s.day_time)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set the time to ${s.day_time}")
+    } else if sub == "query" {
+        let qv = if arg == "gametime" { s.tick_count } else if arg == "day" { s.day_time / 24000i64 } else { s.day_time % 24000i64 }
+        s.last_cmd_result = qv.to_i32()
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "The time is $qv")
+    }
+}
+
+fn handle_list_cmd(mut s: Server, mut c: Conn) {
+    let thr = c.compression_threshold
+    let names = "${c.name}"
+    let cnt: u64 = 1u64
+    for fi in 0..s.active_fds.len() {
+        let ofd = s.active_fds[fi]
+        if ofd == c.fd { continue }
+        let oidx = ofd.to_u64()
+        let held_o = std.Vec.replace(mut s.conns, oidx, .None) ?? .None
+        if held_o is .Some(other) {
+            if other.state == .Play {
+                names = "$names, ${other.name}"
+                cnt += 1u64
+            }
+            let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
+        }
+    }
+    crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "There are $cnt of a max of ${s.cfg.max_players} players online: $names")
 }
 
 
@@ -4151,7 +4291,7 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
     let thr = c.compression_threshold
     crimson.packets.write_respawn(mut c.outbox, mut s.tx, thr, c.gamemode, 0u8)
     crimson.packets.write_change_difficulty(mut c.outbox, mut s.tx, thr, difficulty_id_of(s.srv_state.difficulty))
-    let flags: u8 = if c.gamemode == 1 { 0x0Fu8 } else if c.gamemode == 3 { 0x07u8 } else { 0x00u8 }
+    let flags: u8 = if c.gamemode == 1 { 0x0Du8 } else if c.gamemode == 3 { 0x07u8 } else { 0x00u8 }
     crimson.packets.write_player_abilities(mut c.outbox, mut s.tx, thr, flags, 0.05f32, 0.1f32)
     crimson.packets.write_set_held_slot(mut c.outbox, mut s.tx, thr, c.held_slot.to_i32())
     crimson.packets.write_set_health(mut c.outbox, mut s.tx, thr, c.health, c.food, c.saturation)

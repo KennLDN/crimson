@@ -458,7 +458,7 @@ fn tick_falling_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.
             }
         } else if (fb.age % 2) == 0 {
             s.bcast.clear()
-            crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, thr, fb.eid, fb.x, fb.y, fb.z, 0.0f32, 0.0f32, false)
+            crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, thr, fb.eid, fb.x, fb.y, fb.z, 0.0f32, 0.0f32, 0.0f32, false)
             broadcast_dim(mut s, mut poll, fb.dim, s.bcast.view_of(), -1)
         }
         s.falling_blocks[i] = fb
@@ -700,7 +700,7 @@ fn tick_tnts(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             blasts_z.push(t.z)
         } else if (t.fuse % 2) == 0 {
             s.bcast.clear()
-            crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, thr, t.eid, t.x, t.y, t.z, 0.0f32, 0.0f32, false)
+            crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, thr, t.eid, t.x, t.y, t.z, 0.0f32, 0.0f32, 0.0f32, false)
             broadcast_dim(mut s, mut poll, t.dim, s.bcast.view_of(), -1)
         }
         s.tnts[i] = t

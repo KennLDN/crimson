@@ -653,7 +653,7 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                 let pidx = pfd.to_u64()
                 let pheld = std.Vec.replace(mut s.conns, pidx, .None) ?? .None
                 if pheld is .Some(pc) {
-                    if pc.state == .Play && pc.dim == p.dim && pc.gamemode == 0 && !pc.dead {
+                    if pc.state == .Play && pc.dim == p.dim && (pc.gamemode == 0 || pc.gamemode == 2) && !pc.dead {
                         let phit_ray = false
                         for psub in 1..=6i32 {
                             let pfrac = psub.to_f64() / 6.0
@@ -718,7 +718,7 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                 p.st.in_ground = true
                 p.st.vx = 0.0; p.st.vy = 0.0; p.st.vz = 0.0
                 s.bcast.clear()
-                crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, p.eid, p.st.x, p.st.y, p.st.z, 0.0f32, 0.0f32, true)
+                crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr, p.eid, p.st.x, p.st.y, p.st.z, 0.0f32, 0.0f32, 0.0f32, true)
                 broadcast_dim(mut s, mut poll, p.dim, s.bcast.view_of(), -1)
                 s.projectiles[i] = p
                 continue
@@ -901,7 +901,7 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
             broadcast_dim(mut s, mut poll, p.dim, s.bcast.view_of(), -1)
         } else {
             s.bcast.clear()
-            crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, p.eid, p.st.x, p.st.y, p.st.z, 0.0f32, 0.0f32, false)
+            crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr, p.eid, p.st.x, p.st.y, p.st.z, 0.0f32, 0.0f32, 0.0f32, false)
             broadcast_dim(mut s, mut poll, p.dim, s.bcast.view_of(), -1)
         }
         s.projectiles[i] = p
@@ -1102,7 +1102,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                 let moved = (v.x - ox) * (v.x - ox) + (v.y - oy) * (v.y - oy) + (v.z - oz) * (v.z - oz) > 0.00001
                 if moved {
                     s.bcast.clear()
-                    crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, v.eid, v.x, v.y, v.z, v.yaw, v.pitch, true)
+                    crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr, v.eid, v.x, v.y, v.z, v.yaw, v.pitch, v.yaw, true)
                     broadcast_dim(mut s, mut poll, v.dim, s.bcast.view_of(), -1)
                 }
                 s.vehicles[vi] = v
@@ -1113,7 +1113,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                 }
                 v.vx *= 0.5; v.vz *= 0.5
                 s.bcast.clear()
-                crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, v.eid, v.x, v.y, v.z, v.yaw, v.pitch, true)
+                crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr, v.eid, v.x, v.y, v.z, v.yaw, v.pitch, v.yaw, true)
                 broadcast_dim(mut s, mut poll, v.dim, s.bcast.view_of(), -1)
                 s.vehicles[vi] = v
             }
@@ -1166,7 +1166,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
             if !s.tables.is_solid(next_st) {
                 v.x = nx; v.z = nz
                 s.bcast.clear()
-                crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, v.eid, v.x, v.y, v.z, v.yaw, v.pitch, true)
+                crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr, v.eid, v.x, v.y, v.z, v.yaw, v.pitch, v.yaw, true)
                 if (s.tick_count % 5i64) == 0i64 {
                     crimson.packets.write_level_particles(mut s.bcast, mut s.tx, bthr, 59, true, false, v.x, v.y + 0.8, v.z, 0.1f32, 0.1f32, 0.1f32, 0.02f32, 2)
                 }
@@ -1398,7 +1398,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 pl_x.push(pc.x)
                 pl_y.push(pc.y)
                 pl_z.push(pc.z)
-                pl_surv.push(pc.gamemode == 0 && !pc.dead)
+                pl_surv.push((pc.gamemode == 0 || pc.gamemode == 2) && !pc.dead)
                 pl_eid.push(pc.entity_id)
                 pl_yaw.push(pc.yaw)
                 pl_pitch.push(pc.pitch)
@@ -2209,7 +2209,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             for pi in 0..s.active_fds.len() {
                 let f2 = s.active_fds[pi]
                 if s.conns[f2.to_u64()] is .Some(pc) {
-                    if pc.state == .Play && pc.dim == m.dim && !pc.dead && pc.gamemode == 0 {
+                    if pc.state == .Play && pc.dim == m.dim && !pc.dead && (pc.gamemode == 0 || pc.gamemode == 2) {
                         let d2 = (pc.x - m.x) * (pc.x - m.x) + (pc.z - m.z) * (pc.z - m.z)
                         if d2 < p_d2 { p_d2 = d2; p_fd = f2; ptx = pc.x; pty = pc.y; ptz = pc.z }
                     }
@@ -2862,7 +2862,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 nci
             }
             let off0 = mob_c_bufs[ci].len()
-            crimson.packets.write_entity_position_sync(mut mob_c_bufs[ci], mut s.tx, thr, m.eid, m.x, m.y, m.z, m.vx, m.vy, m.vz, m.yaw, m.pitch, m.on_ground)
+            crimson.packets.write_entity_position_sync(mut mob_c_bufs[ci], mut s.tx, thr, m.eid, m.x, m.y, m.z, m.yaw, m.pitch, m.yaw, m.on_ground)
             crimson.packets.write_rotate_head(mut mob_c_bufs[ci], mut s.tx, thr, m.eid, m.yaw)
             let plen = mob_c_bufs[ci].len() - off0
             let ei = mob_e_x.len().to_i64()
@@ -3091,7 +3091,7 @@ fn switch_dimension_ex(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, tar
     fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_CHANGED_DIMENSION, dname)
     if target_dim == crimson.sim.DIM_OVERWORLD { fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_NETHER_TRAVEL, "") }
     crimson.packets.write_change_difficulty(mut c.outbox, mut s.tx, thr, difficulty_id_of(s.srv_state.difficulty))
-    let flags: u8 = if c.gamemode == 1 { 0x0Fu8 } else if c.gamemode == 3 { 0x07u8 } else { 0x00u8 }
+    let flags: u8 = if c.gamemode == 1 { 0x0Du8 } else if c.gamemode == 3 { 0x07u8 } else { 0x00u8 }
     crimson.packets.write_player_abilities(mut c.outbox, mut s.tx, thr, flags, 0.05f32, 0.1f32)
     crimson.packets.write_set_held_slot(mut c.outbox, mut s.tx, thr, c.held_slot.to_i32())
     crimson.packets.write_set_health(mut c.outbox, mut s.tx, thr, c.health, c.food, c.saturation)

@@ -2,14 +2,20 @@
 // Copyright 2026 Kenn
 namespace crimson.packets
 
+pub const DAMAGE_CAMPFIRE: i32 = 3
 pub const DAMAGE_DRAGON_BREATH: i32 = 5
+pub const DAMAGE_DROWN: i32 = 6
 pub const DAMAGE_FALL: i32 = 10
 pub const DAMAGE_GENERIC: i32 = 18
+pub const DAMAGE_HOT_FLOOR: i32 = 20
+pub const DAMAGE_IN_FIRE: i32 = 21
+pub const DAMAGE_LAVA: i32 = 24
 pub const DAMAGE_MAGIC: i32 = 27
-pub const DAMAGE_SONIC_BOOM: i32 = 36
 pub const DAMAGE_MOB_ATTACK: i32 = 28
+pub const DAMAGE_ON_FIRE: i32 = 31
 pub const DAMAGE_OUT_OF_WORLD: i32 = 32
 pub const DAMAGE_PLAYER_ATTACK: i32 = 34
+pub const DAMAGE_SONIC_BOOM: i32 = 36
 pub const DAMAGE_STARVE: i32 = 40
 
 pub const MENU_GENERIC_9X3: i32 = 2
@@ -2377,24 +2383,23 @@ pub fn write_entity_position_sync(
     x: f64,
     y: f64,
     z: f64,
-    vx: f64,
-    vy: f64,
-    vz: f64,
     yaw: f32,
     pitch: f32,
+    head_yaw: f32,
     on_ground: bool,
 ) {
+    // MC 26.4.1 (Protocol 779) CB 36 ClientboundEntityPositionSyncPacket:
+    //   eid: VarInt, position: PositionPath(VarInt(0) LINEAR + f64 x/y/z), yRot/xRot/yHeadRot: f32, onGround: bool
     tx.body.clear()
     crimson.proto.push_varint(mut tx.body, 36)
     crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_varint(mut tx.body, 0)
     crimson.proto.push_f64_be(mut tx.body, x)
     crimson.proto.push_f64_be(mut tx.body, y)
     crimson.proto.push_f64_be(mut tx.body, z)
-    crimson.proto.push_f64_be(mut tx.body, vx)
-    crimson.proto.push_f64_be(mut tx.body, vy)
-    crimson.proto.push_f64_be(mut tx.body, vz)
     crimson.proto.push_f32_be(mut tx.body, yaw)
     crimson.proto.push_f32_be(mut tx.body, pitch)
+    crimson.proto.push_f32_be(mut tx.body, head_yaw)
     crimson.proto.push_bool(mut tx.body, on_ground)
     tx.emit(mut out, thr)
 }

@@ -184,6 +184,7 @@ pub struct Conn {
     pub on_ground: bool,
     pub moved_this_tick: bool,
     pub health: f32,
+    pub absorption: f32,
     pub food: i32,
     pub saturation: f32,
     pub exhaustion: f32,
@@ -318,6 +319,7 @@ pub fn Conn.new(fd: i32) -> Conn {
         on_ground: false,
         moved_this_tick: false,
         health: 20.0f32,
+        absorption: 0.0f32,
         food: 20,
         saturation: 5.0f32,
         exhaustion: 0.0f32,
@@ -1820,7 +1822,7 @@ fn run_tick(
                     c.awaiting_tp_ticks -= 1
                     if c.awaiting_tp_ticks == 0 { c.awaiting_teleport_id = -1 }
                 }
-                if !c.dead && c.gamemode == 0 {
+                if !c.dead && (c.gamemode == 0 || c.gamemode == 2) {
                     let old_hp = c.health
                     let old_food = c.food
                     let old_sat = c.saturation
@@ -1857,19 +1859,24 @@ fn run_tick(
                             let eid_v = c.eff_ids[ei]
                             let eamp = c.eff_amps[ei]
                             let edur = c.eff_durs[ei] - 1
-                            if eid_v == 9 && (edur % 50) == 0 && c.health < 20.0f32 {
-                                c.health = if c.health + 1.0f32 > 20.0f32 { 20.0f32 } else { c.health + 1.0f32 }
-                                crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
+                            if eid_v == 9 && c.health < 20.0f32 {
+                                let r_iv = if eamp >= 5 { 1 } else { 50 >> eamp }
+                                if (edur % (if r_iv < 1 { 1 } else { r_iv })) == 0 {
+                                    c.health = if c.health + 1.0f32 > 20.0f32 { 20.0f32 } else { c.health + 1.0f32 }
+                                    crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
+                                }
                             } else if eid_v == 18 && c.health > 1.0f32 {
                                 let p_iv = if eamp >= 4 { 1 } else { 25 >> eamp }
                                 if (edur % (if p_iv < 1 { 1 } else { p_iv })) == 0 {
-                                    c.health = if c.health - 1.0f32 < 1.0f32 { 1.0f32 } else { c.health - 1.0f32 }
-                                    crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
+                                    let pdmg = if c.health - 1.0f32 < 1.0f32 { c.health - 1.0f32 } else { 1.0f32 }
+                                    if pdmg > 0.0f32 {
+                                        apply_damage(mut s, mut poll, mut c, pdmg, crimson.packets.DAMAGE_MAGIC, -1, "was poisoned")
+                                    }
                                 }
                             } else if eid_v == 19 {
                                 let w_iv = if eamp >= 5 { 1 } else { 40 >> eamp }
                                 if (edur % (if w_iv < 1 { 1 } else { w_iv })) == 0 {
-                                    apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "withered away")
+                                    apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_MAGIC, -1, "withered away")
                                 }
                             } else if eid_v == 22 {
                                 c.food = if c.food + eamp + 1 > 20 { 20 } else { c.food + eamp + 1 }
@@ -1883,6 +1890,10 @@ fn run_tick(
                                 edurs.push(edur)
                             } else {
                                 crimson.packets.write_remove_mob_effect(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, eid_v)
+                                if eid_v == 21 {
+                                    c.absorption = 0.0f32
+                                    crimson.packets.write_entity_float_meta(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, 17u8, 0.0f32)
+                                }
                             }
                         }
                         c.eff_ids = eids
@@ -1937,27 +1948,28 @@ fn run_tick(
                         || (below_env >= 25095u16 && below_env <= 25126u16 && ((below_env - 25095u16) % 8u16) < 4u16)
                     if feet_water || in_water { c.fire_ticks = 0 }
                     tick_player_wave13_env(mut s, mut poll, mut c, pbx, pby, pbz, feet_st, below_env)
-                    if on_magma && !conn_has_effect(c, 11) && (s.tick_count % 10i64) == 0i64 {
-                        apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "discovered the floor was lava")
+                    let fire_gr = gr_bool(s, "fire_damage")
+                    if on_magma && !conn_has_effect(c, 11) && fire_gr && (s.tick_count % 10i64) == 0i64 {
+                        apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_HOT_FLOOR, -1, "discovered the floor was lava")
                     }
-                    if (in_lit_campfire || in_lit_soul_cf) && !conn_has_effect(c, 11) && (s.tick_count % 10i64) == 0i64 {
+                    if (in_lit_campfire || in_lit_soul_cf) && !conn_has_effect(c, 11) && fire_gr && (s.tick_count % 10i64) == 0i64 {
                         let cf_dmg = if in_lit_soul_cf { 2.0f32 } else { 1.0f32 }
-                        apply_damage(mut s, mut poll, mut c, cf_dmg, crimson.packets.DAMAGE_GENERIC, -1, "went up in flames")
+                        apply_damage(mut s, mut poll, mut c, cf_dmg, crimson.packets.DAMAGE_CAMPFIRE, -1, "went up in flames")
                     }
                     if in_lava && !conn_has_effect(c, 11) {
                         c.fire_ticks = 300
-                        if (s.tick_count % 10i64) == 0i64 {
-                            apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_GENERIC, -1, "tried to swim in lava")
+                        if fire_gr && (s.tick_count % 10i64) == 0i64 {
+                            apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_LAVA, -1, "tried to swim in lava")
                         }
                     } else if in_fire && !conn_has_effect(c, 11) {
                         if c.fire_ticks < 160 { c.fire_ticks = 160 }
-                        if (s.tick_count % 10i64) == 0i64 {
-                            apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "went up in flames")
+                        if fire_gr && (s.tick_count % 10i64) == 0i64 {
+                            apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_IN_FIRE, -1, "went up in flames")
                         }
                     } else if c.fire_ticks > 0 {
                         c.fire_ticks -= 1
-                        if !conn_has_effect(c, 11) && (c.fire_ticks % 20) == 0 {
-                            apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "burned to death")
+                        if !conn_has_effect(c, 11) && fire_gr && (c.fire_ticks % 20) == 0 {
+                            apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_ON_FIRE, -1, "burned to death")
                         }
                     }
                     if in_water && !conn_has_effect(c, 12) {
@@ -1967,7 +1979,9 @@ fn run_tick(
                         }
                         if c.air_supply <= -20 {
                             c.air_supply = 0
-                            apply_damage(mut s, mut poll, mut c, 2.0f32, crimson.packets.DAMAGE_GENERIC, -1, "drowned")
+                            if gr_bool(s, "drowning_damage") {
+                                apply_damage(mut s, mut poll, mut c, 2.0f32, crimson.packets.DAMAGE_DROWN, -1, "drowned")
+                            }
                         }
                     } else if c.air_supply < 300 {
                         c.air_supply = if c.air_supply + 4 > 300 { 300 } else { c.air_supply + 4 }
@@ -1990,7 +2004,7 @@ fn run_tick(
                     }
                 }
                 c.ticks_since_rest += 1i64
-                if (s.tick_count % 40i64) == 0i64 && c.gamemode == 0 && !c.dead {
+                if (s.tick_count % 40i64) == 0i64 && (c.gamemode == 0 || c.gamemode == 2) && !c.dead {
                     if crimson.mob_brain.phantom_eligible(c.ticks_since_rest, s.day_time, s.srv_state.thundering, c.dim, c.y, true) {
                         let ph_near = false
                         for mi in 0..s.mobs.len() {
@@ -2015,7 +2029,7 @@ fn run_tick(
                     }
                     if s.online_play > 1 {
                         let mbuf = std.bytes.Bytes.with_capacity(96)
-                        crimson.packets.write_entity_position_sync(mut mbuf, mut s.tx, bthr, c.entity_id, c.x, c.y, c.z, 0.0, 0.0, 0.0, c.yaw, c.pitch, c.on_ground)
+                        crimson.packets.write_entity_position_sync(mut mbuf, mut s.tx, bthr, c.entity_id, c.x, c.y, c.z, c.yaw, c.pitch, c.yaw, c.on_ground)
                         crimson.packets.write_rotate_head(mut mbuf, mut s.tx, bthr, c.entity_id, c.yaw)
                         movers.push(MoverPkt { fd: fd, dim: c.dim, x: c.x, z: c.z, data: move mbuf })
                     }
