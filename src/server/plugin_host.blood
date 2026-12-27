@@ -218,7 +218,7 @@ fn execute_plugin_actions(
                 if held is .Some(tc) {
                     if tc.state == .Play {
                         crimson.packets.write_system_chat(mut tc.outbox, mut s.tx, tc.compression_threshold, msg)
-                        let _ = flush_conn(mut poll, mut tc)
+                        flush_or_dirty(mut s, mut poll, mut tc)
                     }
                     let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
                 }
@@ -242,7 +242,7 @@ fn execute_plugin_actions(
                         tc.x = tx; tc.y = ty; tc.z = tz
                         let tid = s.next_teleport_id; s.next_teleport_id += 1
                         crimson.packets.write_player_position(mut tc.outbox, mut s.tx, tc.compression_threshold, tid, tc.x, tc.y, tc.z, tc.yaw, tc.pitch)
-                        let _ = flush_conn(mut poll, mut tc)
+                        flush_or_dirty(mut s, mut poll, mut tc)
                     }
                     let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
                 }
@@ -261,7 +261,7 @@ fn execute_plugin_actions(
                         let _ = crimson.survival.Inventory.add_item(mut tc.inv, item_id, cnt8)
                         let st_id = crimson.survival.Inventory.next_state(mut tc.inv)
                         crimson.packets.write_container_set_content(mut tc.outbox, mut s.tx, tc.compression_threshold, 0, st_id, tc.inv.slots, tc.inv.carried)
-                        let _ = flush_conn(mut poll, mut tc)
+                        flush_or_dirty(mut s, mut poll, mut tc)
                     }
                     let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
                 }
@@ -337,7 +337,7 @@ fn execute_plugin_actions_with_conn(
                 if held is .Some(tc) {
                     if tc.state == .Play {
                         crimson.packets.write_system_chat(mut tc.outbox, mut s.tx, tc.compression_threshold, msg)
-                        let _ = flush_conn(mut poll, mut tc)
+                        flush_or_dirty(mut s, mut poll, mut tc)
                     }
                     let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
                 }
@@ -365,7 +365,7 @@ fn execute_plugin_actions_with_conn(
                         tc.x = tx; tc.y = ty; tc.z = tz
                         let tid = s.next_teleport_id; s.next_teleport_id += 1
                         crimson.packets.write_player_position(mut tc.outbox, mut s.tx, tc.compression_threshold, tid, tc.x, tc.y, tc.z, tc.yaw, tc.pitch)
-                        let _ = flush_conn(mut poll, mut tc)
+                        flush_or_dirty(mut s, mut poll, mut tc)
                     }
                     let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
                 }
@@ -389,7 +389,7 @@ fn execute_plugin_actions_with_conn(
                             let _ = crimson.survival.Inventory.add_item(mut tc.inv, item_id, cnt8)
                             let st_id = crimson.survival.Inventory.next_state(mut tc.inv)
                             crimson.packets.write_container_set_content(mut tc.outbox, mut s.tx, tc.compression_threshold, 0, st_id, tc.inv.slots, tc.inv.carried)
-                            let _ = flush_conn(mut poll, mut tc)
+                            flush_or_dirty(mut s, mut poll, mut tc)
                         }
                         let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
                     }

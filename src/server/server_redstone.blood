@@ -604,7 +604,7 @@ fn explode(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f64, 
                     apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_GENERIC, -1, "blew up")
                     let inv_d = if dist > 0.01 { 1.0 / dist } else { 1.0 }
                     crimson.packets.write_set_entity_motion(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, dx * inv_d * impact, 0.4 * impact + 0.15, dz * inv_d * impact)
-                    let _ = flush_conn(mut poll, mut c)
+                    flush_or_dirty(mut s, mut poll, mut c)
                 }
             }
             let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
@@ -1994,6 +1994,7 @@ fn tick_random_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
     let mut_wy: Vec<i32> = Vec.with_capacity(16u64)
     let mut_wz: Vec<i32> = Vec.with_capacity(16u64)
     let mut_st: Vec<u16> = Vec.with_capacity(16u64)
+    let rt_centers: Set<i64> = Set.new()
     for i in 0..s.active_fds.len() {
         let fd = s.active_fds[i]
         let idx = fd.to_u64()
@@ -2008,6 +2009,9 @@ fn tick_random_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
             }
         }
         if p_dim < 0 { continue }
+        let pck = (crimson.chunk.chunk_key(p_cx, p_cz) ^ (p_dim.to_i64() << 56i64)) ^ p_dim.to_i64()
+        if rt_centers.contains(pck) { continue }
+        rt_centers.insert(pck)
         let min_y = if p_dim == crimson.sim.DIM_OVERWORLD { -64 } else { 0 }
         let n_secs = if p_dim == crimson.sim.DIM_OVERWORLD { 24 } else { 16 }
         let is_ne = p_dim == crimson.sim.DIM_THE_NETHER
@@ -2053,7 +2057,7 @@ fn tick_random_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
                                     rti += 1
                                 }
                             }
-                        } else if sec.blocks.len() == 4096u64 {
+                        } else if sec.uniform < 0 {
                             let sy0 = min_y + si * 16
                             let rti = 0
                             while rti < s.random_tick_speed {
@@ -2062,7 +2066,7 @@ fn tick_random_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
                                 let lx_u = (rpos.x & 15).to_u64()
                                 let ly_u = (rpos.y - sy0).to_u64()
                                 let lz_u = (rpos.z & 15).to_u64()
-                                let st = sec.blocks[(ly_u << 8u64) | (lz_u << 4u64) | lx_u]
+                                let st = crimson.chunk.Section.get_idx(sec, (ly_u << 8u64) | (lz_u << 4u64) | lx_u)
                                 if crimson.ws_random_ticks.RtStates.is_tickable(s.rt_states, st) {
                                     hits_x.push(rpos.x); hits_y.push(rpos.y); hits_z.push(rpos.z); hits_st.push(st)
                                 }
@@ -2209,7 +2213,7 @@ fn tick_random_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
                     let _ = world_set_block_dim(mut s, p_dim, wx, wy, wz, nst)
                     s.bcast.clear()
                     crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, wx, wy, wz, nst)
-                    broadcast_dim(mut s, mut poll, p_dim, s.bcast.view_of(), -1)
+                    broadcast_chunk_tracked(mut s, mut poll, p_dim, crimson.chunk.floor_div(wx, 16), crimson.chunk.floor_div(wz, 16), s.bcast.view_of())
                 }
             }
         }

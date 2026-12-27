@@ -22,6 +22,8 @@ pub struct Section {
     pub fluids: i16,
     pub uniform: i32,
     pub blocks: Vec<u16>,
+    pub palette: Vec<u16>,
+    pub packed: Vec<u8>,
     pub biome: i32,
     pub biomes: Vec<u8>,
     pub quart_biomes: Vec<u8>,
@@ -39,6 +41,7 @@ pub struct Chunk {
     pub light_block: Vec<[u8; 2048]>,
     pub wire_cache: std.bytes.Bytes,
     pub wire_dirty: bool,
+    pub wire_last_tick: i64,
     pub rt_mask: u32,
     pub disk_dirty: bool,
     pub decorated: bool,
@@ -153,42 +156,256 @@ pub fn Section.uniform_of(state: u16, biome: i32, is_air: bool, is_fluid: bool) 
         fluids: if is_fluid { 4096i16 } else { 0i16 },
         uniform: state.to_i32(),
         blocks: [],
+        palette: [],
+        packed: [],
         biome: biome,
         biomes: [],
         quart_biomes: [],
     }
 }
 
-pub fn Section.expand(mut sec: Section) {
-    if sec.uniform < 0 {
-        return
-    }
-    let fill = sec.uniform.to_u16()
-    let buf: Vec<u16> = Vec.with_capacity(4096)
-    for _ in 0..4096u64 {
-        buf.push(fill)
-    }
-    sec.blocks = buf
-    sec.uniform = -1
-}
-
-pub fn Section.get(sec: Section, lx: u64, ly: u64, lz: u64) -> u16 {
+pub fn Section.get_idx(sec: Section, idx: u64) -> u16 {
     if sec.uniform >= 0 {
         return sec.uniform.to_u16()
     }
-    sec.blocks[(ly << 8u64) | (lz << 4u64) | lx]
+    if sec.uniform == -2 {
+        let b = sec.packed[idx >> 1u64]
+        let pi = if (idx & 1u64) == 0u64 { b & 15u8 } else { b >> 4u8 }
+        return sec.palette[pi.to_u64()]
+    }
+    if sec.uniform == -3 {
+        return sec.palette[sec.packed[idx].to_u64()]
+    }
+    sec.blocks[idx]
+}
+
+pub fn Section.expand(mut sec: Section) {
+    if sec.uniform == -1 {
+        return
+    }
+    let buf: Vec<u16> = Vec.with_capacity(4096)
+    if sec.uniform >= 0 {
+        let fill = sec.uniform.to_u16()
+        for _ in 0..4096u64 { buf.push(fill) }
+    } else if sec.uniform == -2 {
+        let bi: u64 = 0u64
+        while bi < 2048u64 {
+            let b = sec.packed[bi]
+            buf.push(sec.palette[(b & 15u8).to_u64()])
+            buf.push(sec.palette[(b >> 4u8).to_u64()])
+            bi += 1u64
+        }
+    } else if sec.uniform == -3 {
+        let bi: u64 = 0u64
+        while bi < 4096u64 {
+            buf.push(sec.palette[sec.packed[bi].to_u64()])
+            bi += 1u64
+        }
+    }
+    sec.blocks = buf
+    sec.palette = []
+    sec.packed = []
+    sec.uniform = -1
+}
+
+/// Compacts a section's block storage (4-bit for <=16 states = 2KB, 8-bit for <=256 states = 4KB,
+/// or uniform = 0B) and downsamples uniform/quart-aligned biome arrays. Zero parity loss!
+pub fn Section.compact(mut sec: Section) {
+    // 1. Compact 4096-byte biome arrays when uniform or quart-aligned
+    if sec.biomes.len() == 4096u64 {
+        let b0 = sec.biomes[0u64]
+        let all_same = true
+        let i: u64 = 1u64
+        while i < 4096u64 {
+            if sec.biomes[i] != b0 { all_same = false; break }
+            i += 1u64
+        }
+        if all_same {
+            sec.biome = b0.to_i32()
+            sec.biomes = []
+            sec.quart_biomes = []
+        } else {
+            let quart_ok = true
+            let qy: u64 = 0u64
+            while qy < 4u64 && quart_ok {
+                let qz: u64 = 0u64
+                while qz < 4u64 && quart_ok {
+                    let qx: u64 = 0u64
+                    while qx < 4u64 && quart_ok {
+                        let qb = sec.biomes[((qy * 4u64) << 8u64) | ((qz * 4u64) << 4u64) | (qx * 4u64)]
+                        let dy: u64 = 0u64
+                        while dy < 4u64 && quart_ok {
+                            let row = ((qy * 4u64 + dy) << 8u64)
+                            let dz: u64 = 0u64
+                            while dz < 4u64 && quart_ok {
+                                let zrow = row | ((qz * 4u64 + dz) << 4u64) | (qx * 4u64)
+                                if sec.biomes[zrow] != qb || sec.biomes[zrow + 1u64] != qb || sec.biomes[zrow + 2u64] != qb || sec.biomes[zrow + 3u64] != qb {
+                                    quart_ok = false
+                                }
+                                dz += 1u64
+                            }
+                            dy += 1u64
+                        }
+                        qx += 1u64
+                    }
+                    qz += 1u64
+                }
+                qy += 1u64
+            }
+            if quart_ok {
+                let qb_out: Vec<u8> = Vec.with_capacity(64u64)
+                let qy2: u64 = 0u64
+                while qy2 < 4u64 {
+                    let qz2: u64 = 0u64
+                    while qz2 < 4u64 {
+                        let qx2: u64 = 0u64
+                        while qx2 < 4u64 {
+                            qb_out.push(sec.biomes[((qy2 * 4u64) << 8u64) | ((qz2 * 4u64) << 4u64) | (qx2 * 4u64)])
+                            qx2 += 1u64
+                        }
+                        qz2 += 1u64
+                    }
+                    qy2 += 1u64
+                }
+                sec.biomes = move qb_out
+                sec.quart_biomes = []
+            }
+        }
+    } else if sec.quart_biomes.len() == 64u64 {
+        let qb0 = sec.quart_biomes[0u64]
+        let all_q = true
+        let qi: u64 = 1u64
+        while qi < 64u64 {
+            if sec.quart_biomes[qi] != qb0 { all_q = false; break }
+            qi += 1u64
+        }
+        if all_q {
+            sec.biome = qb0.to_i32()
+            sec.quart_biomes = []
+        }
+    }
+
+    // 2. Compact 8KB raw block arrays -> 0B uniform, 2KB 4-bit, or 4KB 8-bit
+    if sec.uniform != -1 || sec.blocks.len() != 4096u64 {
+        return
+    }
+    let pal: Vec<u16> = Vec.with_capacity(16u64)
+    let ids: [u8; 4096] = [0u8; 4096]
+    let overflow = false
+    let last_st = 65535u16
+    let last_idx = 0u8
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let st = sec.blocks[i]
+        if st == last_st {
+            ids[i] = last_idx
+        } else {
+            let found = -1i32
+            let p: u64 = 0u64
+            while p < pal.len() {
+                if pal[p] == st {
+                    found = p.to_i32()
+                    break
+                }
+                p += 1u64
+            }
+            if found >= 0 {
+                last_st = st
+                last_idx = found.to_u8()
+                ids[i] = last_idx
+            } else if pal.len() < 256u64 {
+                let ni = pal.len().to_u8()
+                pal.push(st)
+                last_st = st
+                last_idx = ni
+                ids[i] = ni
+            } else {
+                overflow = true
+                break
+            }
+        }
+        i += 1u64
+    }
+    if overflow { return }
+    if pal.len() <= 1u64 {
+        sec.uniform = if pal.len() == 1u64 { pal[0u64].to_i32() } else { 0i32 }
+        sec.blocks = []
+        sec.palette = []
+        sec.packed = []
+    } else if pal.len() <= 16u64 {
+        let pk: Vec<u8> = Vec.with_capacity(2048u64)
+        let j: u64 = 0u64
+        while j < 4096u64 {
+            pk.push((ids[j] & 15u8) | ((ids[j + 1u64] & 15u8) << 4u8))
+            j += 2u64
+        }
+        sec.uniform = -2
+        sec.palette = move pal
+        sec.packed = move pk
+        sec.blocks = []
+    } else {
+        let pk: Vec<u8> = Vec.with_capacity(4096u64)
+        let j: u64 = 0u64
+        while j < 4096u64 {
+            pk.push(ids[j])
+            j += 1u64
+        }
+        sec.uniform = -3
+        sec.palette = move pal
+        sec.packed = move pk
+        sec.blocks = []
+    }
+}
+
+pub fn Section.get(sec: Section, lx: u64, ly: u64, lz: u64) -> u16 {
+    Section.get_idx(sec, (ly << 8u64) | (lz << 4u64) | lx)
 }
 
 pub fn Section.set(mut sec: Section, lx: u64, ly: u64, lz: u64, state: u16, tables: crimson.blocks.BlockTables) -> bool {
-    let old = Section.get(sec, lx, ly, lz)
+    let idx = (ly << 8u64) | (lz << 4u64) | lx
+    let old = Section.get_idx(sec, idx)
     if old == state {
         return false
     }
-    if sec.uniform >= 0 {
-        Section.expand(mut sec)
+    if sec.uniform == -2 {
+        let found: i32 = -1i32
+        for p in 0u64..sec.palette.len() {
+            if sec.palette[p] == state { found = p.to_i32(); break }
+        }
+        if found < 0 && sec.palette.len() < 16u64 {
+            found = sec.palette.len().to_i32()
+            sec.palette.push(state)
+        }
+        if found >= 0 {
+            let bi = idx >> 1u64
+            let b = sec.packed[bi]
+            let f = found.to_u8()
+            sec.packed[bi] = if (idx & 1u64) == 0u64 { (b & 0xF0u8) | f } else { (b & 0x0Fu8) | (f << 4u8) }
+        } else {
+            Section.expand(mut sec)
+            sec.blocks[idx] = state
+        }
+    } else if sec.uniform == -3 {
+        let found: i32 = -1i32
+        for p in 0u64..sec.palette.len() {
+            if sec.palette[p] == state { found = p.to_i32(); break }
+        }
+        if found < 0 && sec.palette.len() < 256u64 {
+            found = sec.palette.len().to_i32()
+            sec.palette.push(state)
+        }
+        if found >= 0 {
+            sec.packed[idx] = found.to_u8()
+        } else {
+            Section.expand(mut sec)
+            sec.blocks[idx] = state
+        }
+    } else {
+        if sec.uniform >= 0 {
+            Section.expand(mut sec)
+        }
+        sec.blocks[idx] = state
     }
-    let idx = (ly << 8u64) | (lz << 4u64) | lx
-    sec.blocks[idx] = state
     let old_air = tables.is_air(old)
     let new_air = tables.is_air(state)
     if old_air && !new_air { sec.non_empty += 1i16 }
@@ -319,6 +536,8 @@ pub fn Chunk.generate(
                 fluids: fluids,
                 uniform: -1,
                 blocks: buf,
+                palette: [],
+                packed: [],
                 biome: chunk_biome,
                 biomes: [],
                 quart_biomes: [],
@@ -344,6 +563,7 @@ pub fn Chunk.generate(
         light_block: [],
         wire_cache: std.bytes.Bytes.new(),
         wire_dirty: true,
+        wire_last_tick: 0i64,
         rt_mask: 0xFFFFFFFFu32,
         disk_dirty: false,
         decorated: true,
@@ -468,6 +688,8 @@ pub fn Chunk.generate_nether(
                 fluids: fluids,
                 uniform: -1,
                 blocks: buf,
+                palette: [],
+                packed: [],
                 biome: BIOME_NETHER_WASTES,
                 biomes: [],
                 quart_biomes: [],
@@ -488,6 +710,7 @@ pub fn Chunk.generate_nether(
         light_block: [],
         wire_cache: std.bytes.Bytes.new(),
         wire_dirty: true,
+        wire_last_tick: 0i64,
         rt_mask: 0xFFFFFFFFu32,
         disk_dirty: false,
         decorated: true,
@@ -567,6 +790,8 @@ pub fn Chunk.generate_end(
                     fluids: 0i16,
                     uniform: -1,
                     blocks: buf,
+                    palette: [],
+                    packed: [],
                     biome: BIOME_THE_END,
                     biomes: [],
                     quart_biomes: [],
@@ -586,6 +811,7 @@ pub fn Chunk.generate_end(
         light_block: [],
         wire_cache: std.bytes.Bytes.new(),
         wire_dirty: true,
+        wire_last_tick: 0i64,
         rt_mask: 0xFFFFFFFFu32,
         disk_dirty: false,
         decorated: true,
@@ -650,6 +876,8 @@ pub fn Chunk.from_gen_and_light(
                 fluids: gsec.fluids,
                 uniform: gsec.uniform,
                 blocks: [],
+                palette: [],
+                packed: [],
                 biome: b0,
                 biomes: bvec,
                 quart_biomes: qbvec,
@@ -662,6 +890,8 @@ pub fn Chunk.from_gen_and_light(
                 fluids: gsec.fluids,
                 uniform: -1,
                 blocks: blk,
+                palette: [],
+                packed: [],
                 biome: b0,
                 biomes: bvec,
                 quart_biomes: qbvec,
@@ -695,6 +925,7 @@ pub fn Chunk.from_gen_and_light(
         light_block: blk_arrs,
         wire_cache: std.bytes.Bytes.new(),
         wire_dirty: true,
+        wire_last_tick: 0i64,
         rt_mask: 0xFFFFFFFFu32,
         disk_dirty: false,
         decorated: true,
@@ -751,6 +982,8 @@ pub fn Chunk.from_gen_undecorated(gc: crimson.worldgen.GenChunk) -> Chunk {
                 fluids: gsec.fluids,
                 uniform: gsec.uniform,
                 blocks: [],
+                palette: [],
+                packed: [],
                 biome: b0,
                 biomes: bvec,
                 quart_biomes: qbvec,
@@ -763,6 +996,8 @@ pub fn Chunk.from_gen_undecorated(gc: crimson.worldgen.GenChunk) -> Chunk {
                 fluids: gsec.fluids,
                 uniform: -1,
                 blocks: blk,
+                palette: [],
+                packed: [],
                 biome: b0,
                 biomes: bvec,
                 quart_biomes: qbvec,
@@ -783,6 +1018,7 @@ pub fn Chunk.from_gen_undecorated(gc: crimson.worldgen.GenChunk) -> Chunk {
         light_block: [],
         wire_cache: std.bytes.Bytes.new(),
         wire_dirty: true,
+        wire_last_tick: 0i64,
         rt_mask: 0xFFFFFFFFu32,
         disk_dirty: false,
         decorated: false,
@@ -806,6 +1042,7 @@ pub fn Chunk.from_raw_sections(cx: i32, cz: i32, move sections: Vec<Section>, de
         light_block: [],
         wire_cache: std.bytes.Bytes.new(),
         wire_dirty: true,
+        wire_last_tick: 0i64,
         rt_mask: 0xFFFFFFFFu32,
         disk_dirty: false,
         decorated: decorated,
@@ -828,12 +1065,12 @@ pub fn Chunk.recompute_summary(mut c: Chunk) {
                 let h = base_y + 16
                 for col in 0..256u64 { c.surface_hm[col] = h }
             }
-        } else if sec.blocks.len() == 4096u64 {
+        } else if sec.uniform < 0 {
             for ly in 0..16u64 {
                 let h = base_y + ly.to_i32() + 1
                 let row = ly * 256u64
                 for col in 0..256u64 {
-                    if sec.blocks[row + col] != 0u16 {
+                    if Section.get_idx(sec, row + col) != 0u16 {
                         c.surface_hm[col] = h
                     }
                 }
@@ -1051,6 +1288,64 @@ priv fn push_section_blocks(mut out: std.bytes.Bytes, sec: Section) {
         push_single_palette(mut out, sec.uniform)
         return
     }
+    if sec.uniform == -2 {
+        let plen = sec.palette.len()
+        if plen <= 1u64 {
+            let val = if plen == 1u64 { sec.palette[0u64].to_i32() } else { 0i32 }
+            push_single_palette(mut out, val)
+            return
+        }
+        out.push_byte(4u8)
+        crimson.proto.push_varint(mut out, plen.to_i32())
+        for p in 0u64..plen {
+            crimson.proto.push_varint(mut out, sec.palette[p].to_i32())
+        }
+        // 4 bits/entry -> 16 entries per u64 = 8 packed bytes per u64, 256 longs total!
+        let li: u64 = 0u64
+        while li < 256u64 {
+            let base = li * 8u64
+            let w: u64 = sec.packed[base].to_u64()
+                | (sec.packed[base + 1u64].to_u64() << 8u64)
+                | (sec.packed[base + 2u64].to_u64() << 16u64)
+                | (sec.packed[base + 3u64].to_u64() << 24u64)
+                | (sec.packed[base + 4u64].to_u64() << 32u64)
+                | (sec.packed[base + 5u64].to_u64() << 40u64)
+                | (sec.packed[base + 6u64].to_u64() << 48u64)
+                | (sec.packed[base + 7u64].to_u64() << 56u64)
+            crimson.proto.push_i64_be(mut out, w.to_i64())
+            li += 1u64
+        }
+        return
+    }
+    if sec.uniform == -3 {
+        let plen = sec.palette.len()
+        if plen <= 1u64 {
+            let val = if plen == 1u64 { sec.palette[0u64].to_i32() } else { 0i32 }
+            push_single_palette(mut out, val)
+            return
+        }
+        let bits: u64 = if plen <= 16u64 { 4u64 } else if plen <= 32u64 { 5u64 } else if plen <= 64u64 { 6u64 } else if plen <= 128u64 { 7u64 } else { 8u64 }
+        out.push_byte(bits.to_u8())
+        crimson.proto.push_varint(mut out, plen.to_i32())
+        for p in 0u64..plen {
+            crimson.proto.push_varint(mut out, sec.palette[p].to_i32())
+        }
+        let per = 64u64 / bits
+        let longs = (4096u64 + per - 1u64) / per
+        let mask = (1u64 << bits) - 1u64
+        for li in 0u64..longs {
+            let base = li * per
+            let w: u64 = 0u64
+            for k in 0u64..per {
+                let idx = base + k
+                if idx < 4096u64 {
+                    w = w | ((sec.packed[idx].to_u64() & mask) << (k * bits))
+                }
+            }
+            crimson.proto.push_i64_be(mut out, w.to_i64())
+        }
+        return
+    }
     let palette: Vec<u16> = Vec.with_capacity(16)
     let ids: [u8; 4096] = [0u8; 4096]
     let overflow = false
@@ -1237,9 +1532,17 @@ pub fn Chunk.rebuild_wire(
         if sec.uniform >= 0 {
             continue
         }
+        if sec.uniform == -2 || sec.uniform == -3 {
+            let any_be = false
+            for pi_be in 0u64..sec.palette.len() {
+                let pst = sec.palette[pi_be]
+                if pst >= 122u16 && block_entity_type_for_state(pst) >= 0 { any_be = true; break }
+            }
+            if !any_be { continue }
+        }
         let base_y = min_y_be + s.to_i32() * 16
         for bi in 0..4096u64 {
-            let st = sec.blocks[bi]
+            let st = Section.get_idx(sec, bi)
             if st == 0u16 || st < 122u16 { continue }
             let bt = block_entity_type_for_state(st)
             if bt >= 0 {
@@ -1409,9 +1712,17 @@ pub fn Chunk.build_wire_ro(
     for s in 0..n_secs {
         let sec = sections[s]
         if sec.uniform >= 0 { continue }
+        if sec.uniform == -2 || sec.uniform == -3 {
+            let any_be = false
+            for pi_be in 0u64..sec.palette.len() {
+                let pst = sec.palette[pi_be]
+                if pst >= 122u16 && block_entity_type_for_state(pst) >= 0 { any_be = true; break }
+            }
+            if !any_be { continue }
+        }
         let base_y = min_y_be + s.to_i32() * 16
         for bi in 0..4096u64 {
-            let st = sec.blocks[bi]
+            let st = Section.get_idx(sec, bi)
             if st == 0u16 || st < 122u16 { continue }
             let bt = block_entity_type_for_state(st)
             if bt >= 0 {
@@ -1484,4 +1795,46 @@ test "mutable chunk edits and compressed cache" {
     assert c.wire_cache.len() < 8000
     assert Chunk.get_block(c, 0, -64, 0) == crimson.blocks.BEDROCK
     assert Chunk.get_block(c, 0, 200, 0) == crimson.blocks.AIR
+}
+
+test "section compact 4bit 8bit roundtrip and wire parity" {
+    let tables = crimson.blocks.BlockTables { state_flags: [], item_to_state: [] }
+    let sec = Section.uniform_of(0u16, BIOME_PLAINS, true, false)
+    for i in 0u64..4096u64 {
+        let lx = i & 15u64
+        let lz = (i >> 4u64) & 15u64
+        let ly = (i >> 8u64) & 15u64
+        let st = if (i % 7u64) == 0u64 { crimson.blocks.STONE } else if (i % 5u64) == 0u64 { crimson.blocks.DIRT } else { crimson.blocks.AIR }
+        let _ = Section.set(mut sec, lx, ly, lz, st, tables)
+    }
+    let w_before = std.bytes.Bytes.new()
+    push_section_blocks(mut w_before, sec)
+    Section.compact(mut sec)
+    assert sec.uniform == -2
+    assert sec.blocks.len() == 0u64
+    assert sec.packed.len() == 2048u64
+    for i in 0u64..4096u64 {
+        let expected = if (i % 7u64) == 0u64 { crimson.blocks.STONE } else if (i % 5u64) == 0u64 { crimson.blocks.DIRT } else { crimson.blocks.AIR }
+        assert Section.get_idx(sec, i) == expected
+    }
+    let w_after = std.bytes.Bytes.new()
+    push_section_blocks(mut w_after, sec)
+    assert w_before.len() == w_after.len()
+    for bi in 0u64..w_before.len() {
+        assert w_before.view_of()[bi] == w_after.view_of()[bi]
+    }
+    // Mutate in-place inside 4-bit compacted section
+    assert Section.set(mut sec, 3u64, 4u64, 5u64, crimson.blocks.GRASS_BLOCK, tables)
+    assert sec.uniform == -2
+    assert Section.get(sec, 3u64, 4u64, 5u64) == crimson.blocks.GRASS_BLOCK
+    // Compact >16 states -> 8-bit (-3)
+    for s_i in 0u64..20u64 {
+        let _ = Section.set(mut sec, s_i & 15u64, (s_i >> 4u64), 0u64, (s_i + 10u64).to_u16(), tables)
+    }
+    Section.compact(mut sec)
+    assert sec.uniform == -3
+    assert sec.packed.len() == 4096u64
+    for s_i in 0u64..20u64 {
+        assert Section.get(sec, s_i & 15u64, (s_i >> 4u64), 0u64) == (s_i + 10u64).to_u16()
+    }
 }

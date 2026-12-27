@@ -35,6 +35,9 @@ fn bg_struct_worker(
             },
             .CheckDecorate3x3 { key, cx, cz, seed, force_full, chunks9 } => {
                 if g.level_type == crimson.wg_density.LEVEL_FLAT {
+                    if chunks9.len() > 4u64 {
+                        chunks9[4u64].decorated = true
+                    }
                     let _ = std.sync.Channel.send(done_ch, .Decorate3x3 {
                         key: key, cx: cx, cz: cz, chunks9: move chunks9,
                     })
@@ -150,6 +153,10 @@ fn bg_chunk_worker(
                 })
             },
             .LightWire { key, cx, cz, sections, surface_hm, dim, threshold } => {
+                // Compact all sections off-thread (4-bit/8-bit + biome compaction) before wire encoding!
+                for si_c in 0u64..sections.len() {
+                    crimson.chunk.Section.compact(mut sections[si_c])
+                }
                 let lo = crimson.lighting.propagate_sections_ro(cx, cz, sections, dim, mut ls)
                 let wo = crimson.chunk.Chunk.build_wire_ro(
                     cx, cz, sections, surface_hm,
@@ -165,6 +172,14 @@ fn bg_chunk_worker(
                         let u_r = rsec.uniform.to_u64()
                         if u_r < rt_lut.len() && rt_lut[u_r] != 0u8 {
                             rt_mask = rt_mask | (1u32 << si_r.to_u32())
+                        }
+                    } else if rsec.uniform == -2 || rsec.uniform == -3 {
+                        for pi_r in 0u64..rsec.palette.len() {
+                            let st_r = rsec.palette[pi_r].to_u64()
+                            if st_r < rt_lut.len() && rt_lut[st_r] != 0u8 {
+                                rt_mask = rt_mask | (1u32 << si_r.to_u32())
+                                break
+                            }
                         }
                     } else if rsec.blocks.len() == 4096u64 {
                         let bi_r: u64 = 0u64
@@ -737,11 +752,86 @@ fn world_get_block_dim(s: Server, dim: i32, wx: i32, wy: i32, wz: i32) -> u16 {
     }
 }
 
-fn enqueue_chunks_around(s: Server, mut c: Conn) {
+fn cq_clear(mut c: Conn) {
+    c.chunk_queue.clear()
+    c.queue_head = 0u64
+    c.queue_len = 0u64
+}
+
+fn cq_push(mut c: Conn, key: i64) {
+    let cap = c.chunk_queue.len()
+    if cap == 0u64 {
+        let buf: Vec<i64> = Vec.with_capacity(64u64)
+        for _ in 0u64..64u64 { buf.push(0i64) }
+        c.chunk_queue = move buf
+        c.queue_head = 0u64
+        c.queue_len = 0u64
+        cap = 64u64
+    } else if c.queue_len >= cap {
+        let new_cap = cap * 2u64
+        let buf: Vec<i64> = Vec.with_capacity(new_cap)
+        let mask = cap - 1u64
+        for i in 0u64..c.queue_len {
+            buf.push(c.chunk_queue[(c.queue_head + i) & mask])
+        }
+        while buf.len() < new_cap { buf.push(0i64) }
+        c.chunk_queue = move buf
+        c.queue_head = 0u64
+        cap = new_cap
+    }
+    let mask = cap - 1u64
+    c.chunk_queue[(c.queue_head + c.queue_len) & mask] = key
+    c.queue_len += 1u64
+}
+
+fn cq_push_front(mut c: Conn, key: i64) {
+    let cap = c.chunk_queue.len()
+    if cap == 0u64 || c.queue_len >= cap {
+        let new_cap = if cap == 0u64 { 64u64 } else { cap * 2u64 }
+        let buf: Vec<i64> = Vec.with_capacity(new_cap)
+        buf.push(key)
+        if cap > 0u64 {
+            let mask = cap - 1u64
+            for i in 0u64..c.queue_len {
+                buf.push(c.chunk_queue[(c.queue_head + i) & mask])
+            }
+        }
+        while buf.len() < new_cap { buf.push(0i64) }
+        c.chunk_queue = move buf
+        c.queue_head = 0u64
+        c.queue_len += 1u64
+        return
+    }
+    let mask = cap - 1u64
+    c.queue_head = if c.queue_head == 0u64 { mask } else { c.queue_head - 1u64 }
+    c.chunk_queue[c.queue_head] = key
+    c.queue_len += 1u64
+}
+
+fn cq_pop(mut c: Conn) -> i64 {
+    let mask = c.chunk_queue.len() - 1u64
+    let k = c.chunk_queue[c.queue_head]
+    c.queue_head = (c.queue_head + 1u64) & mask
+    c.queue_len -= 1u64
+    k
+}
+
+fn cq_peek_at(c: Conn, off: u64) -> i64 {
+    let mask = c.chunk_queue.len() - 1u64
+    c.chunk_queue[(c.queue_head + off) & mask]
+}
+
+fn mark_chunk_dirty(mut s: Server, mut c: Conn) {
+    if c.queue_len > 0u64 && !c.in_chunk_dirty {
+        c.in_chunk_dirty = true
+        s.chunk_dirty_fds.push(c.fd)
+    }
+}
+
+fn enqueue_chunks_around(mut s: Server, mut c: Conn) {
     let radius = c.view_dist
-    if c.queue_head >= c.chunk_queue.len() {
-        c.chunk_queue.clear()
-        c.queue_head = 0
+    if c.queue_len == 0u64 {
+        c.queue_head = 0u64
     }
     for i in 0..s.spiral_dx.len() {
         let dx = s.spiral_dx[i]
@@ -754,10 +844,11 @@ fn enqueue_chunks_around(s: Server, mut c: Conn) {
             let key = crimson.chunk.chunk_key(cx, cz)
             if !c.sent_chunks.contains(key) {
                 c.sent_chunks.insert(key)
-                c.chunk_queue.push(key)
+                cq_push(mut c, key)
             }
         }
     }
+    mark_chunk_dirty(mut s, mut c)
 }
 
 fn send_signs_for_chunk_keys(mut s: Server, mut c: Conn, keys: Vec<i64>) {
@@ -780,16 +871,16 @@ fn send_signs_for_chunk_keys(mut s: Server, mut c: Conn, keys: Vec<i64>) {
 }
 
 fn send_chunk_batch(mut s: Server, mut c: Conn, max_batch: u64) needs { std.sys.Fs, std.tasks.Tasks } {
-    if c.awaiting_batch_ack || c.queue_head >= c.chunk_queue.len() {
+    if c.awaiting_batch_ack || c.queue_len == 0u64 {
         return
     }
-    let avail = c.chunk_queue.len() - c.queue_head
+    let avail = c.queue_len
     let count = if avail < max_batch { avail } else { max_batch }
-    if count == 0 { return }
+    if count == 0u64 { return }
     if c.dim == crimson.sim.DIM_OVERWORLD {
         let batch_keys: Vec<i64> = Vec.with_capacity(count)
-        for i in 0..count {
-            batch_keys.push(c.chunk_queue[c.queue_head + i])
+        for i in 0u64..count {
+            batch_keys.push(cq_peek_at(c, i))
         }
         pregen_overworld_parallel(mut s, batch_keys)
     }
@@ -797,9 +888,8 @@ fn send_chunk_batch(mut s: Server, mut c: Conn, max_batch: u64) needs { std.sys.
     crimson.packets.write_chunk_batch_start(mut c.outbox, mut s.tx, thr)
     let sent_n: i32 = 0
     let sent_keys: Vec<i64> = []
-    for _ in 0..count {
-        let key = c.chunk_queue[c.queue_head]
-        c.queue_head += 1
+    for _ in 0u64..count {
+        let key = cq_pop(mut c)
         if !c.sent_chunks.contains(key) { continue }
         let cx = crimson.chunk.chunk_key_x(key)
         let cz = crimson.chunk.chunk_key_z(key)
@@ -811,10 +901,6 @@ fn send_chunk_batch(mut s: Server, mut c: Conn, max_batch: u64) needs { std.sys.
     crimson.packets.write_chunk_batch_finished(mut c.outbox, mut s.tx, thr, sent_n)
     c.awaiting_batch_ack = true
     if sent_keys.len() > 0u64 { send_signs_for_chunk_keys(mut s, mut c, sent_keys) }
-    if c.queue_head >= c.chunk_queue.len() {
-        c.chunk_queue.clear()
-        c.queue_head = 0
-    }
 }
 
 
@@ -874,6 +960,7 @@ fn drain_bg_chunks(mut s: Server, done_ch: std.sync.Channel<BgDone>) -> u64 {
                     ch.has_spawner = has_spawner
                     ch.rt_mask = rt_mask
                     ch.wire_dirty = false
+                    ch.wire_last_tick = s.tick_count
                     ch.wg_hm_ws = []
                     ch.wg_hm_of = []
                     ch.wg_hm_mb = []
@@ -977,23 +1064,26 @@ fn pump_async_chunks(
     let decor_checked: Set<i64> = Set.new()
     let submitted_terrain: u64 = 0u64
 
-    let n_fds = s.active_fds.len()
-    let fd_off = if n_fds > 0u64 { (s.tick_count.to_u64()) % n_fds } else { 0u64 }
-    for fi_raw in 0..n_fds {
+    let n_fds = s.chunk_dirty_fds.len()
+    let fd_off = if n_fds > 0u64 { (s.tick_count.to_u64() * 37u64) % n_fds } else { 0u64 }
+    for fi_raw in 0u64..n_fds {
+        if fi_raw >= 64u64 && look_seen.len() >= 192u64 { break }
         let fi = (fi_raw + fd_off) % n_fds
-        let fd = s.active_fds[fi]
+        let fd = s.chunk_dirty_fds[fi]
         let idx = fd.to_u64()
         let qkeys: Vec<i64> = []
-        if s.conns[idx] is .Some(c) {
-            if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD && c.queue_head < c.chunk_queue.len() {
-                let qi = c.queue_head
-                let picked: u64 = 0u64
-                while qi < c.chunk_queue.len() && picked < 24u64 {
-                    let k = c.chunk_queue[qi]
-                    qi += 1u64
-                    if c.sent_chunks.contains(k) && !c.delivered_chunks.contains(k) {
-                        qkeys.push(k)
-                        picked += 1u64
+        if idx < s.conns.len() {
+            if s.conns[idx] is .Some(c) {
+                if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD && c.queue_len > 0u64 {
+                    let off: u64 = 0u64
+                    let picked: u64 = 0u64
+                    while off < c.queue_len && picked < 24u64 {
+                        let k = cq_peek_at(c, off)
+                        off += 1u64
+                        if c.sent_chunks.contains(k) && !c.delivered_chunks.contains(k) {
+                            qkeys.push(k)
+                            picked += 1u64
+                        }
                     }
                 }
             }
@@ -1175,51 +1265,65 @@ fn pump_async_chunks(
 }
 
 fn flush_ready_chunks_all(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
-    for i in 0..s.active_fds.len() {
-        let fd = s.active_fds[i]
+    if s.chunk_dirty_fds.len() == 0u64 { return }
+    let write_i: u64 = 0u64
+    let n_dirty = s.chunk_dirty_fds.len()
+    for i in 0u64..n_dirty {
+        let fd = s.chunk_dirty_fds[i]
         let idx = fd.to_u64()
+        if idx >= s.conns.len() { continue }
         let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
         let .Some(c) = held else { continue }
-        if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD && !c.awaiting_batch_ack && c.queue_head < c.chunk_queue.len() {
+        if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD && !c.awaiting_batch_ack && c.queue_len > 0u64 {
             let b = c.chunks_per_tick.to_u64()
             let batch = if b < 8u64 { 8u64 } else if b > 64u64 { 64u64 } else { b }
             send_chunk_batch_ready(mut s, mut c, batch)
             if c.outbox.len() > 0u64 {
-                let _ = flush_conn(mut poll, mut c)
+                if c.async_io {
+                    if !c.outbox_dirty {
+                        c.outbox_dirty = true
+                        s.outbox_dirty_fds.push(fd)
+                    }
+                } else {
+                    flush_or_dirty(mut s, mut poll, mut c)
+                }
             }
         }
+        let keep = c.state == .Play && c.queue_len > 0u64
+        if !keep {
+            c.in_chunk_dirty = false
+        } else {
+            s.chunk_dirty_fds[write_i] = fd
+            write_i += 1u64
+        }
         let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+    }
+    while s.chunk_dirty_fds.len() > write_i {
+        let _ = s.chunk_dirty_fds.pop() ?? 0
     }
 }
 
 fn send_chunk_batch_ready(mut s: Server, mut c: Conn, max_batch: u64) needs { std.sys.Fs, std.tasks.Tasks } {
-    if c.awaiting_batch_ack || c.queue_head >= c.chunk_queue.len() {
+    if c.awaiting_batch_ack || c.queue_len == 0u64 {
         return
     }
     if c.dim != crimson.sim.DIM_OVERWORLD {
-        // Non-Overworld (Nether / End): prune forgotten keys and cap to 8/tick so event loop never stalls
-        while c.queue_head < c.chunk_queue.len() && !c.sent_chunks.contains(c.chunk_queue[c.queue_head]) {
-            c.queue_head += 1u64
+        while c.queue_len > 0u64 && !c.sent_chunks.contains(cq_peek_at(c, 0u64)) {
+            let _ = cq_pop(mut c)
         }
         let nb = if max_batch > 8u64 { 8u64 } else { max_batch }
         send_chunk_batch(mut s, mut c, nb)
         return
     }
-    // Overworld: ZERO-BLOCKING send of ready chunks + ZERO resent (drops forgotten keys cleanly!)
+    // Overworld: O(1) ring-buffer scan — ZERO full-queue reallocation, ZERO Set allocation!
     let ready_keys: Vec<i64> = Vec.with_capacity(max_batch)
-    let pending_keys: Vec<i64> = []
-    let qi = c.queue_head
+    let deferred: Vec<i64> = []
     let scanned: u64 = 0u64
-    let skipped_stale: u64 = 0u64
-    let batch_seen: Set<i64> = Set.new()
-    while qi < c.chunk_queue.len() && ready_keys.len() < max_batch && scanned < 48u64 {
-        let key = c.chunk_queue[qi]
-        qi += 1u64
-        if !c.sent_chunks.contains(key) || c.delivered_chunks.contains(key) || batch_seen.contains(key) {
-            skipped_stale += 1u64
-            continue // Forgotten or already delivered — ZERO resent!
+    while c.queue_len > 0u64 && ready_keys.len() < max_batch && scanned < 48u64 {
+        let key = cq_pop(mut c)
+        if !c.sent_chunks.contains(key) || c.delivered_chunks.contains(key) {
+            continue // Forgotten or already delivered — O(1) drop!
         }
-        batch_seen.insert(key)
         scanned += 1u64
         let cx = crimson.chunk.chunk_key_x(key)
         let cz = crimson.chunk.chunk_key_z(key)
@@ -1229,21 +1333,14 @@ fn send_chunk_batch_ready(mut s: Server, mut c: Conn, max_batch: u64) needs { st
         if is_ready && chunk_neighbors_decorated(s, cx, cz) {
             ready_keys.push(key)
         } else {
-            pending_keys.push(key)
+            deferred.push(key)
         }
     }
-    // Only compact queue when we actually sent ready chunks or pruned stale keys!
-    if ready_keys.len() > 0u64 || skipped_stale > 0u64 {
-        let tail_len = if qi < c.chunk_queue.len() { c.chunk_queue.len() - qi } else { 0u64 }
-        let new_q: Vec<i64> = Vec.with_capacity(pending_keys.len() + tail_len)
-        for pi in 0..pending_keys.len() { new_q.push(pending_keys[pi]) }
-        while qi < c.chunk_queue.len() {
-            let k = c.chunk_queue[qi]
-            if c.sent_chunks.contains(k) { new_q.push(k) }
-            qi += 1u64
-        }
-        c.chunk_queue = move new_q
-        c.queue_head = 0u64
+    // Restore unready chunks back to the front of the ring in exact spiral order (O(1) each)
+    let di = deferred.len()
+    while di > 0u64 {
+        di -= 1u64
+        cq_push_front(mut c, deferred[di])
     }
     if ready_keys.len() == 0u64 { return }
     let thr = c.compression_threshold
@@ -1382,8 +1479,17 @@ fn evict_far_ow_chunks(mut s: Server) needs { std.sys.Fs } {
         }
     }
     let to_drop: Vec<i64> = []
+    let wire_evict: Vec<i64> = []
+    let n_chunks = s.chunks.len()
+    let skip_n = if n_chunks > 0u64 { s.evict_cursor % n_chunks } else { 0u64 }
+    let seen_i: u64 = 0u64
+    let checked_n: u64 = 0u64
+    let now_tk = s.tick_count
     for k in s.chunks.keys_view() {
-        if to_drop.len() >= 192u64 { break }
+        if seen_i < skip_n { seen_i += 1u64; continue }
+        seen_i += 1u64
+        checked_n += 1u64
+        if checked_n > 768u64 || to_drop.len() >= 192u64 { break }
         if s.pending_lw.contains(k) || s.decor_queued.contains(k) || s.decor_locked.contains(k) { continue }
         let cx = crimson.chunk.chunk_key_x(k)
         let cz = crimson.chunk.chunk_key_z(k)
@@ -1412,6 +1518,21 @@ fn evict_far_ow_chunks(mut s: Server) needs { std.sys.Fs } {
             if s.chunks.get_view(k) is .Some(ch) {
                 if ch.sections.len() > 0u64 { to_drop.push(k) }
             }
+        } else if wire_evict.len() < 256u64 {
+            if s.chunks.get_view(k) is .Some(ch) {
+                if ch.decorated && !ch.wire_dirty && ch.wire_cache.len() > 0u64 && (now_tk - ch.wire_last_tick) > 600i64 {
+                    wire_evict.push(k)
+                }
+            }
+        }
+    }
+    s.evict_cursor = if seen_i >= n_chunks { 0u64 } else { seen_i }
+    for wi in 0u64..wire_evict.len() {
+        let wk = wire_evict[wi]
+        if s.chunks.remove(wk) is .Some(ch) {
+            ch.wire_cache = std.bytes.Bytes.new()
+            ch.wire_dirty = true
+            s.chunks.insert(wk, move ch)
         }
     }
     for di in 0..to_drop.len() {
@@ -1453,7 +1574,7 @@ fn update_player_chunks(mut s: Server, mut c: Conn, new_cx: i32, new_cz: i32) {
         }
         ri += 1u64
     }
-    enqueue_chunks_around(s, mut c)
+    enqueue_chunks_around(mut s, mut c)
 }
 
 // ---- Dropped Item Entities ----

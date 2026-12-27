@@ -122,26 +122,57 @@ pub fn WorldgenPipeline.new_parallel(seed: u64) -> WorldgenPipeline needs { std.
 }
 
 pub fn WorldgenPipeline.new_parallel_with_type(seed: u64, level_type: u8) -> WorldgenPipeline needs { std.sys.Fs, std.tasks.Tasks } {
-    let fctx_opt: Option<crimson.feat_core.FeatCtx> = .None
-    let sctx_opt: Option<crimson.struct_placement.StructWorldCtx> = .None
-    let cl_opt: Option<(crimson_structures_classic.ClassicStateTables, crimson_structures_classic.TemplateLibrary)> = .None
-    scope(max_concurrency = 3) {
-        let t_f = fork { load_feat_ctx_files() }
-        let t_s = fork { load_struct_ctx_files(seed, level_type) }
-        let t_c = fork { load_classic_tables_pair() }
-        fctx_opt = .Some(std.tasks.Task.join_ok(move t_f))
-        sctx_opt = .Some(std.tasks.Task.join_ok(move t_s))
-        cl_opt = .Some(std.tasks.Task.join_ok(move t_c))
+    let ft_opt: Option<crimson.feat_tables.FeatTables> = .None
+    let st_opt: Option<crimson.struct_tables.StructTables> = .None
+    let bt_opt: Option<crimson.wg_biomes.BiomeTables> = .None
+    let ctbl_opt: Option<crimson_structures_classic.ClassicStateTables> = .None
+    let clib_opt: Option<crimson_structures_classic.TemplateLibrary> = .None
+    scope(max_concurrency = 5) {
+        let t_ft = fork { crimson.feat_tables.FeatTables.load("data/feat_data.bin") }
+        let t_st = fork { crimson.struct_tables.StructTables.load("data/struct_data.bin") }
+        let t_bt = fork { crimson.wg_biomes.BiomeTables.load("data/wg_rtree.bin") }
+        let t_ct = fork { crimson_structures_classic.load_state_tables(read_file_vec("data/classic_state_tables.bin")) }
+        let t_cl = fork { crimson_structures_classic.load_template_library(read_file_vec("data/classic_templates.bin")) }
+        ft_opt = .Some(std.tasks.Task.join_ok(move t_ft))
+        st_opt = .Some(std.tasks.Task.join_ok(move t_st))
+        bt_opt = .Some(std.tasks.Task.join_ok(move t_bt))
+        ctbl_opt = .Some(std.tasks.Task.join_ok(move t_ct))
+        clib_opt = .Some(std.tasks.Task.join_ok(move t_cl))
     }
-    let .Some(fctx) = move fctx_opt else { assert false }
-    let .Some(sctx) = move sctx_opt else { assert false }
-    let .Some((ctbl, clib)) = move cl_opt else { assert false }
+    let .Some(ft) = move ft_opt else { assert false }
+    let .Some(st) = move st_opt else { assert false }
+    let .Some(bt) = move bt_opt else { assert false }
+    let .Some(ctbl) = move ctbl_opt else { assert false }
+    let .Some(clib) = move clib_opt else { assert false }
+    let bt_s = bt.clone()
+    let fctx = crimson.feat_core.FeatCtx.new(move ft, move bt)
+    let sctx = crimson.struct_placement.StructWorldCtx.new_with_type(seed.to_i64(), level_type, move st, move bt_s)
     WorldgenPipeline {
         seed: seed,
         fctx: move fctx,
         sctx: move sctx,
         classic_tbl: move ctbl,
         classic_lib: move clib,
+        ow_starts: Map.new(),
+        ne_starts: Map.new(),
+        en_starts: Map.new(),
+        ow_starts_done: Set.new(),
+        ne_starts_done: Set.new(),
+        en_starts_done: Set.new(),
+        reg_blocks: [],
+        reg_biomes: [],
+        reg_hmaps: [],
+        reg_primed: [],
+    }
+}
+
+pub fn WorldgenPipeline.clone_for_bg(wp: WorldgenPipeline) -> WorldgenPipeline {
+    WorldgenPipeline {
+        seed: wp.seed,
+        fctx: wp.fctx.clone(),
+        sctx: wp.sctx.clone(),
+        classic_tbl: wp.classic_tbl.clone(),
+        classic_lib: wp.classic_lib.clone(),
         ow_starts: Map.new(),
         ne_starts: Map.new(),
         en_starts: Map.new(),
@@ -1163,7 +1194,7 @@ pub fn WorldgenPipeline.ensure_chunk_full_ex(
                             }
                             lx += 1u64
                         }
-                    } else if sec.blocks.len() == 4096u64 {
+                    } else if sec.uniform < 0 {
                         let ly: u64 = 0u64
                         while ly < 16u64 {
                             let row = ly * 256u64
@@ -1172,7 +1203,7 @@ pub fn WorldgenPipeline.ensure_chunk_full_ex(
                                 let zrow = row + lz * 16u64
                                 let lx: u64 = 0u64
                                 while lx < 16u64 {
-                                    blocks_buf[((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0 + ly] = sec.blocks[zrow + lx]
+                                    blocks_buf[((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0 + ly] = crimson.chunk.Section.get_idx(sec, zrow + lx)
                                     lx += 1u64
                                 }
                                 lz += 1u64
@@ -1437,9 +1468,13 @@ pub fn WorldgenPipeline.ensure_chunk_full_ex(
                         if single >= 0 {
                             ch.sections[si].uniform = single
                             ch.sections[si].blocks = []
+                            ch.sections[si].palette = []
+                            ch.sections[si].packed = []
                         } else {
                             ch.sections[si].uniform = -1
                             ch.sections[si].blocks = blks
+                            ch.sections[si].palette = []
+                            ch.sections[si].packed = []
                         }
                     }
                     si += 1u64
@@ -1664,7 +1699,7 @@ pub fn decorate_ow_3x3_with_structs(
                         let src_base = lz * 16u64 + lx
                         let ly: u64 = 0u64
                         while ly < 16u64 {
-                            blocks_buf[dst_base + ly] = sec.blocks[ly * 256u64 + src_base]
+                            blocks_buf[dst_base + ly] = crimson.chunk.Section.get_idx(sec, ly * 256u64 + src_base)
                             ly += 1u64
                         }
                         lz += 1u64
@@ -1841,9 +1876,13 @@ pub fn decorate_ow_3x3_with_structs(
                 if single >= 0 {
                     chunks9[ci].sections[si].uniform = single
                     chunks9[ci].sections[si].blocks = []
+                    chunks9[ci].sections[si].palette = []
+                    chunks9[ci].sections[si].packed = []
                 } else {
                     chunks9[ci].sections[si].uniform = -1
                     chunks9[ci].sections[si].blocks = blks
+                    chunks9[ci].sections[si].palette = []
+                    chunks9[ci].sections[si].packed = []
                 }
             }
             si += 1u64
@@ -1979,7 +2018,7 @@ pub fn decorate_ow_3x3_nostruct(
                         let src_base = lz * 16u64 + lx
                         let ly: u64 = 0u64
                         while ly < 16u64 {
-                            blocks_buf[dst_base + ly] = sec.blocks[ly * 256u64 + src_base]
+                            blocks_buf[dst_base + ly] = crimson.chunk.Section.get_idx(sec, ly * 256u64 + src_base)
                             ly += 1u64
                         }
                         lz += 1u64
@@ -2097,9 +2136,13 @@ pub fn decorate_ow_3x3_nostruct(
                 if single >= 0 {
                     chunks9[ci].sections[si].uniform = single
                     chunks9[ci].sections[si].blocks = []
+                    chunks9[ci].sections[si].palette = []
+                    chunks9[ci].sections[si].packed = []
                 } else {
                     chunks9[ci].sections[si].uniform = -1
                     chunks9[ci].sections[si].blocks = blks
+                    chunks9[ci].sections[si].palette = []
+                    chunks9[ci].sections[si].packed = []
                 }
             }
             si += 1u64

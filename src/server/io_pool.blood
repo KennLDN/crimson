@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.server
+
+pub enum IoMsg {
+    Send { fd: i32, data: std.bytes.Bytes },
+    EnableEnc { fd: i32, enc_tx: crimson.crypto_mc.Aes128Cfb8 },
+    Close { fd: i32 },
+    Shutdown,
+}
+
+struct IoConnState {
+    buf: std.bytes.Bytes,
+    encrypted: bool,
+    enc_tx: crimson.crypto_mc.Aes128Cfb8,
+    watched: bool,
+}
+
+fn io_watch_writable(mut wpoll: std.sys.Poller, fd: i32, enable: bool) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: (fd.to_u64() + 1u64) }
+    if enable {
+        try {
+            std.sys.Poll.register(mut wpoll, fd, tok, std.sys.Interest.of(.Writable))?
+            true
+        } catch { _ => false }
+    } else {
+        std.sys.Poll.deregister(mut wpoll, fd) ?? ()
+        true
+    }
+}
+
+fn io_try_drain_buf(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0u64) {
+        if at == buf.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, buf, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            if n > 0u64 {
+                if n == buf.len() {
+                    buf = std.bytes.Bytes.new()
+                } else {
+                    buf.consume(n)
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn io_handle_msg(
+    mut wpoll: std.sys.Poller,
+    mut conns: Map<i32, IoConnState>,
+    mut blocked_cnt: u64,
+    dead_ch: std.sync.Channel<i32>,
+    move msg: IoMsg,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    match move msg {
+        .Shutdown => {
+            return true
+        },
+        .EnableEnc { fd, enc_tx } => {
+            let st = if conns.remove(fd) is .Some(prev) {
+                prev
+            } else {
+                IoConnState {
+                    buf: std.bytes.Bytes.new(),
+                    encrypted: false,
+                    enc_tx: crimson.crypto_mc.Aes128Cfb8.empty(),
+                    watched: false,
+                }
+            }
+            st.encrypted = true
+            st.enc_tx = enc_tx
+            conns.insert(fd, move st)
+            false
+        },
+        .Close { fd } => {
+            if conns.remove(fd) is .Some(st) {
+                if st.buf.len() > 0u64 {
+                    let _ = io_try_drain_buf(fd, mut st.buf)
+                }
+                if st.watched {
+                    let _ = io_watch_writable(mut wpoll, fd, false)
+                    if blocked_cnt > 0u64 { blocked_cnt -= 1u64 }
+                }
+            }
+            close_fd(fd)
+            false
+        },
+        .Send { fd, data } => {
+            if data.len() == 0u64 { return false }
+            let st = if conns.remove(fd) is .Some(prev) {
+                prev
+            } else {
+                IoConnState {
+                    buf: std.bytes.Bytes.new(),
+                    encrypted: false,
+                    enc_tx: crimson.crypto_mc.Aes128Cfb8.empty(),
+                    watched: false,
+                }
+            }
+            if st.encrypted {
+                crimson.crypto_mc.Aes128Cfb8.encrypt_bytes_range(mut st.enc_tx, mut data, 0u64, data.len())
+            }
+            if st.buf.len() == 0u64 {
+                let ok = io_try_drain_buf(fd, mut data)
+                if !ok || data.len() > MAX_CLIENT_OUTBOX {
+                    if st.watched {
+                        let _ = io_watch_writable(mut wpoll, fd, false)
+                        if blocked_cnt > 0u64 { blocked_cnt -= 1u64 }
+                    }
+                    let _ = std.sync.Channel.send(dead_ch, fd)
+                    return false
+                }
+                if data.len() > 0u64 {
+                    st.buf = move data
+                    if !st.watched {
+                        if io_watch_writable(mut wpoll, fd, true) {
+                            st.watched = true
+                            blocked_cnt += 1u64
+                        }
+                    }
+                }
+                if st.encrypted || st.buf.len() > 0u64 || st.watched {
+                    conns.insert(fd, move st)
+                }
+            } else {
+                if st.buf.len() + data.len() > MAX_CLIENT_OUTBOX {
+                    if st.watched {
+                        let _ = io_watch_writable(mut wpoll, fd, false)
+                        if blocked_cnt > 0u64 { blocked_cnt -= 1u64 }
+                    }
+                    let _ = std.sync.Channel.send(dead_ch, fd)
+                    return false
+                }
+                st.buf.push_bytes(data.view_of())
+                let ok = io_try_drain_buf(fd, mut st.buf)
+                if !ok {
+                    if st.watched {
+                        let _ = io_watch_writable(mut wpoll, fd, false)
+                        if blocked_cnt > 0u64 { blocked_cnt -= 1u64 }
+                    }
+                    let _ = std.sync.Channel.send(dead_ch, fd)
+                    return false
+                }
+                if st.buf.len() == 0u64 && st.watched {
+                    let _ = io_watch_writable(mut wpoll, fd, false)
+                    st.watched = false
+                    if blocked_cnt > 0u64 { blocked_cnt -= 1u64 }
+                }
+                if st.encrypted || st.buf.len() > 0u64 || st.watched {
+                    conns.insert(fd, move st)
+                }
+            }
+            false
+        },
+    }
+}
+
+pub fn io_writer_worker(
+    rx_ch: std.sync.Channel<IoMsg>,
+    dead_ch: std.sync.Channel<i32>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let wpoll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let .Some(wpoll) = move wpoll_opt else { return }
+    let conns: Map<i32, IoConnState> = Map.new()
+    let blocked_cnt: u64 = 0u64
+    let wready = Vec.with_capacity(64u64)
+    let batch: Vec<IoMsg> = Vec.with_capacity(64u64)
+    let running = true
+
+    while running {
+        if blocked_cnt == 0u64 {
+            let first: Option<IoMsg> = try { .Some(std.sync.Channel.recv(rx_ch)?) } catch { _ => .None }
+            let .Some(m0) = move first else { break }
+            if io_handle_msg(mut wpoll, mut conns, mut blocked_cnt, dead_ch, move m0) {
+                running = false
+                break
+            }
+            batch.clear()
+            let _ = std.sync.Channel.drain(rx_ch, mut batch)
+            let bi: u64 = 0u64
+            while bi < batch.len() {
+                let item = std.Vec.replace(mut batch, bi, .Shutdown) ?? .Shutdown
+                if io_handle_msg(mut wpoll, mut conns, mut blocked_cnt, dead_ch, move item) {
+                    running = false
+                    break
+                }
+                bi += 1u64
+            }
+        } else {
+            wready.clear()
+            let _ = try { std.sys.Poll.wait(mut wpoll, mut wready, .Some(500_000u64))? } catch { _ => 0u64 }
+            for ri in 0u64..wready.len() {
+                let ev = wready[ri]
+                let fd = (ev.token.raw - 1u64).to_i32()
+                if conns.remove(fd) is .Some(st) {
+                    let ok = if ev.error || ev.hangup { false } else { io_try_drain_buf(fd, mut st.buf) }
+                    if !ok {
+                        if st.watched {
+                            let _ = io_watch_writable(mut wpoll, fd, false)
+                            if blocked_cnt > 0u64 { blocked_cnt -= 1u64 }
+                        }
+                        let _ = std.sync.Channel.send(dead_ch, fd)
+                    } else {
+                        if st.buf.len() == 0u64 && st.watched {
+                            let _ = io_watch_writable(mut wpoll, fd, false)
+                            st.watched = false
+                            if blocked_cnt > 0u64 { blocked_cnt -= 1u64 }
+                        }
+                        if st.encrypted || st.buf.len() > 0u64 || st.watched {
+                            conns.insert(fd, move st)
+                        }
+                    }
+                }
+            }
+            batch.clear()
+            let _ = std.sync.Channel.drain(rx_ch, mut batch)
+            let bi: u64 = 0u64
+            while bi < batch.len() {
+                let item = std.Vec.replace(mut batch, bi, .Shutdown) ?? .Shutdown
+                if io_handle_msg(mut wpoll, mut conns, mut blocked_cnt, dead_ch, move item) {
+                    running = false
+                    break
+                }
+                bi += 1u64
+            }
+        }
+    }
+
+    // Best-effort final drain on shutdown
+    let rem_fds: Vec<i32> = []
+    for k in conns.keys_view() { rem_fds.push(k) }
+    for fi in 0u64..rem_fds.len() {
+        let fd = rem_fds[fi]
+        if conns.remove(fd) is .Some(st) {
+            if st.buf.len() > 0u64 {
+                let _ = io_try_drain_buf(fd, mut st.buf)
+            }
+            if st.watched {
+                let _ = io_watch_writable(mut wpoll, fd, false)
+            }
+        }
+    }
+    std.sys.Poll.close(mut wpoll) ?? ()
+}
+
+pub fn io_send_shard(
+    fd: i32,
+    move msg: IoMsg,
+    tx0: std.sync.Channel<IoMsg>,
+    tx1: std.sync.Channel<IoMsg>,
+    tx2: std.sync.Channel<IoMsg>,
+    tx3: std.sync.Channel<IoMsg>,
+) {
+    let sh = fd.to_u64() & 3u64
+    if sh == 0u64 {
+        let _ = std.sync.Channel.send(tx0, move msg)
+    } else if sh == 1u64 {
+        let _ = std.sync.Channel.send(tx1, move msg)
+    } else if sh == 2u64 {
+        let _ = std.sync.Channel.send(tx2, move msg)
+    } else {
+        let _ = std.sync.Channel.send(tx3, move msg)
+    }
+}
+
+pub fn flush_conn_io(
+    mut c: Conn,
+    tx0: std.sync.Channel<IoMsg>,
+    tx1: std.sync.Channel<IoMsg>,
+    tx2: std.sync.Channel<IoMsg>,
+    tx3: std.sync.Channel<IoMsg>,
+) {
+    c.outbox_dirty = false
+    if c.pending_enable_enc {
+        c.pending_enable_enc = false
+        let split = c.outbox_enc_pos
+        if split > 0u64 && split <= c.outbox.len() {
+            let pre = std.bytes.Bytes.with_capacity(split)
+            pre.push_bytes(c.outbox.view_of()[0u64..split])
+            io_send_shard(c.fd, .Send { fd: c.fd, data: move pre }, tx0, tx1, tx2, tx3)
+            c.outbox.consume(split)
+        }
+        c.outbox_enc_pos = 0u64
+        io_send_shard(c.fd, .EnableEnc { fd: c.fd, enc_tx: c.enc_tx }, tx0, tx1, tx2, tx3)
+    }
+    if c.outbox.len() > 0u64 {
+        let prev_n = c.outbox.len()
+        let batch = move c.outbox
+        c.outbox = if prev_n >= 1024u64 {
+            let cap = if prev_n > 16384u64 { 16384u64 } else { prev_n }
+            std.bytes.Bytes.with_capacity(cap)
+        } else {
+            std.bytes.Bytes.new()
+        }
+        c.outbox_enc_pos = 0u64
+        io_send_shard(c.fd, .Send { fd: c.fd, data: move batch }, tx0, tx1, tx2, tx3)
+    }
+}
+
+pub fn flush_io_queues(
+    mut s: Server,
+    tx0: std.sync.Channel<IoMsg>,
+    tx1: std.sync.Channel<IoMsg>,
+    tx2: std.sync.Channel<IoMsg>,
+    tx3: std.sync.Channel<IoMsg>,
+) {
+    // 1. Flush any dirty outboxes queued outside run_tick (e.g., on_client, broadcast, flush_ready_chunks_all)
+    if s.outbox_dirty_fds.len() > 0u64 {
+        let di: u64 = 0u64
+        while di < s.outbox_dirty_fds.len() {
+            let fd = s.outbox_dirty_fds[di]
+            let idx = fd.to_u64()
+            if idx < s.conns.len() {
+                let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+                if held is .Some(c) {
+                    flush_conn_io(mut c, tx0, tx1, tx2, tx3)
+                    let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+                }
+            }
+            di += 1u64
+        }
+        s.outbox_dirty_fds.clear()
+    }
+    // 2. Dispatch final disconnect packets before their .Close messages (exact FIFO!)
+    while s.pending_final_sends.len() > 0u64 {
+        let got: Option<(i32, std.bytes.Bytes)> = try { .Some(s.pending_final_sends.pop()?) } catch { _ => .None }
+        if got is .Some((fd, data)) {
+            if data.len() > 0u64 {
+                io_send_shard(fd, .Send { fd: fd, data: move data }, tx0, tx1, tx2, tx3)
+            }
+        }
+    }
+    // 3. Dispatch deferred fd closes to writer threads
+    if s.pending_close_fds.len() > 0u64 {
+        for ci in 0u64..s.pending_close_fds.len() {
+            let fd = s.pending_close_fds[ci]
+            io_send_shard(fd, .Close { fd: fd }, tx0, tx1, tx2, tx3)
+        }
+        s.pending_close_fds.clear()
+    }
+}
+
+pub fn drain_io_dead(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    dead_ch: std.sync.Channel<i32>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let dead_fds: Vec<i32> = []
+    let n = std.sync.Channel.drain(dead_ch, mut dead_fds)
+    if n == 0u64 { return }
+    for i in 0u64..dead_fds.len() {
+        drop_conn(mut s, mut poll, dead_fds[i])
+    }
+}
+
+@overflow(wrap)
+pub fn dim_cell_key64(dim: i32, cx: i32, cz: i32) -> i64 {
+    let d = ((dim + 2).to_u64() & 0xFFu64) << 56u64
+    let x = (cx.to_i64().to_u64() & 0x0FFF_FFFFu64) << 28u64
+    let z = cz.to_i64().to_u64() & 0x0FFF_FFFFu64
+    (d | x | z).to_i64()
+}
+

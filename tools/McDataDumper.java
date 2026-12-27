@@ -1369,7 +1369,38 @@ public class McDataDumper {
     }
 
     // 11. ref/java_facts.json (for Python extractors: gen_recipes, gen_struct_data, gen_feat_data)
-    static void dumpJavaFacts(Path outJson, Map<String, Set<String>> blockTags) throws Exception {
+    static void dumpJavaFacts(Path outJson, Map<String, Set<String>> blockTags, net.minecraft.core.HolderLookup.Provider fullLookup, Path innerJar) throws Exception {
+        // Load context_int_provider values (MC 26.4.1 data-driven fuel/brewing/compostable) from innerJar
+        Map<String, Integer> cipVals = new HashMap<>();
+        try (ZipFile zf = new ZipFile(innerJar.toFile())) {
+            Enumeration<? extends ZipEntry> en = zf.entries();
+            String pref = "data/minecraft/context_int_provider/";
+            while (en.hasMoreElements()) {
+                ZipEntry ze = en.nextElement();
+                String nm = ze.getName();
+                if (!nm.startsWith(pref) || !nm.endsWith(".json")) continue;
+                String key = "minecraft:" + nm.substring(pref.length(), nm.length() - 5);
+                String body = new String(zf.getInputStream(ze).readAllBytes(), StandardCharsets.UTF_8).trim();
+                int val = 0;
+                if (key.contains("compostable/")) {
+                    if (body.equals("1")) {
+                        val = 100;
+                    } else {
+                        int d1 = body.indexOf("\"data\": 1");
+                        if (d1 < 0) d1 = body.indexOf("\"data\":1");
+                        if (d1 >= 0) {
+                            int wi = body.indexOf("\"weight\"", d1);
+                            if (wi >= 0) val = extractFirstInt(body.substring(wi));
+                        }
+                    }
+                } else {
+                    int li = body.indexOf("\"left\"");
+                    if (li >= 0) val = extractFirstInt(body.substring(li));
+                    else val = extractFirstInt(body);
+                }
+                if (val > 0) cipVals.put(key, val);
+            }
+        }
         StringBuilder sb = new StringBuilder(1_000_000);
         sb.append("{\n");
         // Item metadata for recipe_tables (ItemBeMeta)
@@ -1397,22 +1428,25 @@ public class McDataDumper {
             if (cf != null) {
                 try {
                     String s = cf.burnTime().toString();
-                    int d = extractFirstInt(s);
+                    int d = resolveCip(s, cipVals);
+                    if (d <= 0) d = extractFirstInt(s);
                     if (d > 0) fuel = d;
                 } catch (Throwable ignored) {}
             }
             int brewUses = 0;
             BrewingFuel bf = cm.get(DataComponents.BREWING_FUEL);
             if (bf != null) {
-                int d = extractFirstInt(bf.uses().toString());
+                String bs = bf.uses().toString();
+                int d = resolveCip(bs, cipVals);
+                if (d <= 0) d = extractFirstInt(bs);
                 if (d > 0) brewUses = d;
             }
             int compPct = 0;
             Compostable comp = cm.get(DataComponents.COMPOSTABLE);
             if (comp != null) {
                 String cs = comp.layers().toString();
-                // Extract probability float if present (e.g. "0.3", "0.65", "0.85", "1.0")
-                int pct = extractCompostPct(cs);
+                int pct = resolveCip(cs, cipVals);
+                if (pct <= 0) pct = extractCompostPct(cs);
                 if (pct > 0) compPct = pct;
             }
             int dyeId = 0;
@@ -1525,9 +1559,59 @@ public class McDataDumper {
             if (sid > 0) sb.append(',');
             sb.append(e);
         }
+        sb.append("],\n  \"dim_step_features\": [");
+        {
+            var biomeLookup = fullLookup.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+            var pfLookup = fullLookup.lookupOrThrow(net.minecraft.core.registries.Registries.PLACED_FEATURE);
+            var mnLookup = fullLookup.lookupOrThrow(net.minecraft.core.registries.Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
+            java.util.IdentityHashMap<net.minecraft.world.level.levelgen.placement.PlacedFeature, String> pfToKey = new java.util.IdentityHashMap<>();
+            pfLookup.listElements().forEach(h -> pfToKey.put(h.value(), h.key().identifier().toString()));
+            net.minecraft.world.level.biome.BiomeSource[] dimSources = new net.minecraft.world.level.biome.BiomeSource[] {
+                net.minecraft.world.level.biome.MultiNoiseBiomeSource.createFromPreset(mnLookup.getOrThrow(net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists.OVERWORLD)),
+                net.minecraft.world.level.biome.MultiNoiseBiomeSource.createFromPreset(mnLookup.getOrThrow(net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists.NETHER)),
+                net.minecraft.world.level.biome.TheEndBiomeSource.create(biomeLookup)
+            };
+            for (int di = 0; di < 3; di++) {
+                if (di > 0) sb.append(',');
+                sb.append('[');
+                List<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> blist = new ArrayList<>(dimSources[di].possibleBiomes());
+                var steps = net.minecraft.world.level.biome.FeatureSorter.buildFeaturesPerStep(
+                    blist,
+                    b -> b.value().getGenerationSettings().features(),
+                    true
+                );
+                for (int si = 0; si < 11; si++) {
+                    if (si > 0) sb.append(',');
+                    sb.append('[');
+                    if (si < steps.size()) {
+                        var feats = steps.get(si).features();
+                        for (int fi = 0; fi < feats.size(); fi++) {
+                            if (fi > 0) sb.append(',');
+                            String k = pfToKey.get(feats.get(fi));
+                            sb.append('"').append(k != null ? k : "").append('"');
+                        }
+                    }
+                    sb.append(']');
+                }
+                sb.append(']');
+            }
+        }
         sb.append("]\n}\n");
         Files.writeString(outJson, sb.toString(), StandardCharsets.UTF_8);
         System.out.println("Wrote " + outJson + " (" + sb.length() + " B)");
+    }
+
+    static int resolveCip(String s, Map<String, Integer> cipVals) {
+        int slash = s.indexOf(" / ");
+        if (slash >= 0) {
+            int end = s.indexOf(']', slash + 3);
+            if (end > slash + 3) {
+                String k = s.substring(slash + 3, end).trim();
+                Integer v = cipVals.get(k);
+                if (v != null) return v;
+            }
+        }
+        return 0;
     }
 
     static int extractFirstInt(String s) {
@@ -1606,6 +1690,6 @@ public class McDataDumper {
         dumpBlockMeta(blockTags, tblDir.resolve("block_meta.bin"), propNames);
         dumpItemTables(innerJar, itemTags, tblDir.resolve("item_tables.bin"));
         dumpEntityReg(tblDir.resolve("entity_reg.bin"));
-        dumpJavaFacts(root.resolve("ref/java_facts.json"), blockTags);
+        dumpJavaFacts(root.resolve("ref/java_facts.json"), blockTags, fullLookup, innerJar);
     }
 }

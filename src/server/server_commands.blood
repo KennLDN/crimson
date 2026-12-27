@@ -35,7 +35,18 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
             }
         },
         .None => {
-            let sy = surface_y_at(mut s, s.spawn_x, s.spawn_z) + 1
+            let sp_cx = crimson.chunk.floor_div(s.spawn_x, 16)
+            let sp_cz = crimson.chunk.floor_div(s.spawn_z, 16)
+            let sp_lx = crimson.chunk.floor_mod(s.spawn_x, 16).to_u64()
+            let sp_lz = crimson.chunk.floor_mod(s.spawn_z, 16).to_u64()
+            let sp_key = crimson.chunk.chunk_key(sp_cx, sp_cz)
+            let sy = if s.chunks.get_view(sp_key) is .Some(sp_ch) {
+                if sp_ch.surface_hm.len() == 256u64 {
+                    let top_sp = sp_ch.surface_hm[sp_lz * 16u64 + sp_lx] + crimson.chunk.MIN_Y
+                    let clamped_sp = if s.cfg.level_type == crimson.wg_density.LEVEL_FLAT { top_sp } else if top_sp < crimson.chunk.SEA_LEVEL { crimson.chunk.SEA_LEVEL + 1 } else { top_sp }
+                    clamped_sp + 1
+                } else { s.spawn_y }
+            } else { s.spawn_y }
             c.x = s.spawn_x.to_f64() + 0.5
             c.y = sy.to_f64()
             c.z = s.spawn_z.to_f64() + 0.5
@@ -155,13 +166,13 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
                     send_player_equipment_to(mut c.outbox, mut s.tx, thr, other.entity_id, other.inv, other.held_slot)
                 }
                 other.outbox.push_bytes(s.bcast.view_of())
-                let _ = flush_conn(mut poll, mut other)
+                flush_or_dirty(mut s, mut poll, mut other)
             }
             let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
         }
     }
 
-    enqueue_chunks_around(s, mut c)
+    enqueue_chunks_around(mut s, mut c)
 
     c.awaiting_teleport_id = 1
     c.awaiting_tp_ticks = 25
@@ -2098,7 +2109,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                             crimson.packets.write_container_set_slot(mut other.outbox, mut s.tx, other.compression_threshold, 0, ost_id, use_idx.to_i16(), nst)
                             if use_idx >= 5 && use_idx <= 8 { sync_player_armor_attributes(mut s, mut other) }
                             broadcast_player_equipment(mut s, mut poll, other)
-                            let _ = flush_conn(mut poll, mut other)
+                            flush_or_dirty(mut s, mut poll, mut other)
                             let onm = other.name.clone()
                             let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
                             s.last_cmd_result = 1
@@ -2712,7 +2723,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             let held = std.Vec.replace(mut s.conns, oidx, .None) ?? .None
             if held is .Some(other) {
                 apply_damage(mut s, mut poll, mut other, 1000.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
-                let _ = flush_conn(mut poll, mut other)
+                flush_or_dirty(mut s, mut poll, mut other)
                 let onm = other.name.clone()
                 let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
                 s.last_cmd_result = 1
@@ -3363,7 +3374,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             if held_o is .Some(other) {
                 if other.state == .Play && (tgt == "@a" || other.name == tgt) {
                     crimson.packets.write_system_chat(mut other.outbox, mut s.tx, other.compression_threshold, "${c.name} whispers to you: $txt")
-                    let _ = flush_conn(mut poll, mut other)
+                    flush_or_dirty(mut s, mut poll, mut other)
                 }
                 let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
             }
@@ -3384,7 +3395,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                 if held_o is .Some(other) {
                     if other.state == .Play && other.name == tgt {
                         other.outbox.push_bytes(s.bcast.view_of())
-                        let _ = flush_conn(mut poll, mut other)
+                        flush_or_dirty(mut s, mut poll, mut other)
                     }
                     let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
                 }
@@ -3437,7 +3448,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                 if other.state == .Play && other.name == tgt {
                     crimson.packets.write_play_disconnect(mut other.outbox, mut s.tx, other.compression_threshold, reason)
                     other.closed = true
-                    let _ = flush_conn(mut poll, mut other)
+                    flush_or_dirty(mut s, mut poll, mut other)
                 }
                 let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
             }
@@ -3457,7 +3468,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                 if other.state == .Play && other.name == tgt {
                     crimson.packets.write_play_disconnect(mut other.outbox, mut s.tx, other.compression_threshold, "You are banned from this server: $reason")
                     other.closed = true
-                    let _ = flush_conn(mut poll, mut other)
+                    flush_or_dirty(mut s, mut poll, mut other)
                 }
                 let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
             }

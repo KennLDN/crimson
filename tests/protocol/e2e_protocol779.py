@@ -3878,8 +3878,12 @@ def run_all_tests(srv: ServerRunner) -> Tuple[List[TestResult], List[str]]:
                 else:
                     bot.send_command(f"setblock {px + dx} {base_y} {pz + dz} air")
         bot.pump(0.3)
-        # Place water at (px, base_y, pz - 4) using /setblock or bucket! Let's use water_bucket for live fluid scheduling!
-        bot.send_move_pos(px + 2.5, float(base_y), pz - 2.5, True)
+        # Stand cleanly at (px+2.5, base_y, pz-1.5) in open air beside the dz=-3 channel wall (not inside dz=-3 wall!)
+        bot.send_command(f"setblock {px + 2} {base_y - 1} {pz - 2} stone")
+        bot.send_command(f"setblock {px + 2} {base_y} {pz - 2} air")
+        bot.send_command(f"setblock {px + 2} {base_y + 1} {pz - 2} air")
+        bot.pump(0.15)
+        bot.send_move_pos(px + 2.5, float(base_y), pz - 1.5, True)
         bot.pump(0.1)
         bot.clear_and_give_hotbar(7, "water_bucket", 1, ITEM_WATER_BUCKET)
         bot.send_use_item_on(px, base_y - 1, pz - 4, face=1)
@@ -4269,7 +4273,7 @@ def run_all_tests(srv: ServerRunner) -> Tuple[List[TestResult], List[str]]:
             time.sleep(0.5)
             bot2 = McBot("PersistBot")
             bot2.login_and_enter_play()
-            bot2.pump(2.0, stop_fn=lambda: len(bot2.player_positions) > 0 and len(bot2.chunks) >= 9)
+            bot2.pump(2.5, stop_fn=lambda: len(bot2.player_positions) > 0 and len(bot2.chunks) >= 9 and (marker_x >> 4, marker_z >> 4) in bot2.chunks)
             ov_pos_ok = abs(bot2.x - (opx + 0.25)) <= 0.05 and abs(bot2.y - float(opy)) <= 0.05 and abs(bot2.z - (opz + 0.75)) <= 0.05
             ov_rot_ok = abs(bot2.yaw - 123.5) <= 0.5 and abs(bot2.pitch - (-17.25)) <= 0.5
             ov_gm_ok = (bot2.gamemode == 1)

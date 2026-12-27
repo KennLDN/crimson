@@ -4,14 +4,14 @@
 
 <p align="center">
   <strong>Minecraft 26.4.1 (Protocol 779 · DataVersion 5141)</strong> ·
-  <strong>6.2 MB Native Binary</strong> ·
+  <strong>6.3 MB Native Binary</strong> · <strong>0.10s Cold Boot</strong> ·
   <strong>Zero GC</strong> ·
   <strong>1:1 Vanilla Parity</strong>
 </p>
 
 ---
 
-**Crimson** is a ground-up, zero-GC Minecraft 26.4.1 server written in [Blood](https://blood-lang.org) (`~105k LOC`). It compiles to a single **6.2 MB** native binary with multi-threaded chunk generation, lighting, and compression—delivering **20.0 TPS at 500 concurrent players with 1,300+ live mobs** while matching Official Vanilla Java 26.4.1 across worldgen, redstone, mobs, commands, and Anvil persistence.
+**Crimson** is a ground-up, zero-GC Minecraft 26.4.1 server written in [Blood](https://blood-lang.org) (`~105k LOC`). It compiles to a single **6.3 MB** native binary that cold-boots in **0.10s** (`92 MB` idle RAM) with off-thread I/O writers, multi-threaded chunk generation, lighting, and compression—delivering **20.0 TPS at 500 concurrent players with 1,500+ live mobs** (`1.09 GB` RAM) while matching Official Vanilla Java 26.4.1 across worldgen, redstone, mobs, commands, and Anvil persistence.
 
 ## Performance at a Glance (7-Way Benchmark)
 
@@ -21,26 +21,26 @@ Benchmarked uncontended on identical hardware (Ryzen 5 5600G, `taskset` 4c/8t se
 
 | Workload | **Crimson (Blood)** | Calcite (Calx) | Horizon (Rust) | Pumpkin (Rust) | Paper (Java 25) | Fabric + Lithium | Vanilla 26.4.1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Binary / Idle RAM** | **7.0 MB · 108 MB** | 127 MB · 103 MB | 241 MB · 317 MB | 245 MB · 96 MB | 53 MB* · 2.7 GB | 62 MB* · 1.7 GB | 61 MB* · 1.8 GB |
-| **100 Mixed — MSPT (TPS)** | **4.17 ms (20.0)** | 64.56 ms (15.5)‡ | 27.17 ms (20.0) | 31.59 ms (20.0) | 40.72 ms (20.0) | 90.57 ms (11.0) | 101.20 ms (9.9) |
-| **100 Mixed — P99 / RAM** | **11.2 ms · 596 MB** | 91.7 ms · 1.12 GB‡ | 35.7 ms · 872 MB | 56.1 ms · 705 MB | 70.0 ms · 4.4 GB | 117.9 ms · 3.9 GB | 121.3 ms · 3.9 GB |
-| **100 Mixed — Join P50 / Max** | **20 / 29 ms** | 159 / 444 ms‡ | 65 / 860 ms | 24 / 352 ms | 107 / 2813 ms | 136 / 2327 ms | 136 / 2425 ms |
+| **Binary / Cold Boot / Idle RAM** | **6.3 MB · 0.10s · 92.5 MB** | 127 MB · — · 103 MB | 241 MB · 5.89s · 234 MB | 245 MB · 0.62s · 219 MB | 53 MB* · 14.1s · 1.46 GB | 62 MB* · 12.6s · 1.37 GB | 61 MB* · 12.7s · 1.39 GB |
+| **100 Mixed — MSPT (TPS)** | **2.33 ms (20.0)** | 64.56 ms (15.5)‡ | 27.17 ms (20.0) | 31.59 ms (20.0) | 40.72 ms (20.0) | 90.57 ms (11.0) | 101.20 ms (9.9) |
+| **100 Mixed — P99 / RAM** | **6.35 ms · 426 MB** | 91.7 ms · 1.12 GB‡ | 35.7 ms · 872 MB | 56.1 ms · 705 MB | 70.0 ms · 4.4 GB | 117.9 ms · 3.9 GB | 121.3 ms · 3.9 GB |
+| **100 Mixed — Join P50 / Max** | **20 / 30 ms** | 159 / 444 ms‡ | 65 / 860 ms | 24 / 352 ms | 107 / 2813 ms | 136 / 2327 ms | 136 / 2425 ms |
 | **25 Explore — MSPT (TPS)** | **2.72 ms (20.0)**‡ | 38.72 ms (20.0)‡ | 51.80 ms (19.3) | 65.44 ms (15.3) | 22.62 ms (20.0) | 21.88 ms (20.0) | 25.63 ms (20.0) |
 | **25 Explore — Chunks/s** | **1,393 /s**‡ | 1,133 /s‡ | 548 /s | 748 /s† | 70 /s | 179 /s | 150 /s |
 
-### 7-Way Stress Torture Suite (`v2.4.0`)
+### 7-Way Stress Torture Suite (`v2.6.0`)
 
-| Torture Scenario | **Crimson `v2.4.0`** | Calcite (Calx) | Horizon (Rust) | Pumpkin (Rust) | Paper (Java 25) | Fabric + Lithium | Vanilla 26.4.1 |
+| Torture Scenario | **Crimson `v2.6.0`** | Calcite (Calx) | Horizon (Rust) | Pumpkin (Rust) | Paper (Java 25) | Fabric + Lithium | Vanilla 26.4.1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **250 Mixed Bots** | **15.94 ms (20.0)** | 167.98 ms (6.0) | 135.74 ms (7.4) | 168.23 ms (5.9) | 186.65 ms (5.4) | 66.35 ms (15.1) | Stall (0.0) |
-| **500 Mixed Bots** | **39.90 ms (20.0)** | 348.88 ms (2.9) | 324.26 ms (3.1) | 300.91 ms (3.3) | 238.85 ms (4.2) | — | — |
-| **750 / 1,000 Mixed Ceiling** | **70.0 (14.3) / 100.8 (9.9)** | — | — | — | — | — | — |
-| **60 Explore Blitz (22 blk/s)** | **5.14 ms (20.0)** | 65.20 ms (15.3) | 59.36 ms (16.8) | 81.00 ms (12.3) | 22.74 ms (20.0) | 24.34 ms (20.0) | 29.08 ms (20.0) |
-| **100 Builders @ 20 blk/s** | **2.06 ms (20.0)** | 29.62 ms (20.0) | 26.62 ms (20.0) | 13.19 ms (20.0) | 66.48 ms (15.0) | 59.52 ms (16.8) | 58.86 ms (17.0) |
-| **1,500 Live Mobs (AI)** | **2.90 ms (20.0)** | —§ | —§ | —§ | 22.86 ms (20.0) | —§ | —§ |
-| **50 Mixed + 4 Hostile Flooders** | **2.64 ms (20.0)** | 43.30 ms (20.0) | 27.44 ms (20.0) | 36.74 ms (20.0) | 44.50 ms (20.0) | 28.10 ms (20.0) | 35.32 ms (20.0) |
+| **250 Mixed Bots** | **17.98 ms (20.0 · 937 MB)** | 167.98 ms (6.0) | 135.74 ms (7.4) | 168.23 ms (5.9) | 186.65 ms (5.4) | 66.35 ms (15.1) | Stall (0.0) |
+| **500 Mixed Bots** | **37.24 ms (20.0 · 1.10 GB)** | 348.88 ms (2.9) | 324.26 ms (3.1) | 300.91 ms (3.3) | 238.85 ms (4.2) | — | — |
+| **750 / 1,000 Mixed Ceiling** | **55.25 (18.1) / 88.17 (11.3)** | — | — | — | — | — | — |
+| **60 Explore Blitz (22 blk/s)** | **6.80 ms (20.0 · 681 MB)** | 65.20 ms (15.3) | 59.36 ms (16.8) | 81.00 ms (12.3) | 22.74 ms (20.0) | 24.34 ms (20.0) | 29.08 ms (20.0) |
+| **100 Builders @ 20 blk/s** | **4.70 ms (20.0 · 272 MB)** | 29.62 ms (20.0) | 26.62 ms (20.0) | 13.19 ms (20.0) | 66.48 ms (15.0) | 59.52 ms (16.8) | 58.86 ms (17.0) |
+| **1,500 Live Mobs (AI)** | **1.02 ms (20.0 · 175 MB)** | —§ | —§ | —§ | 22.86 ms (20.0) | —§ | —§ |
+| **50 Mixed + 4 Hostile Flooders** | **4.08 ms (20.0 · 522 MB)** | 43.30 ms (20.0) | 27.44 ms (20.0) | 36.74 ms (20.0) | 44.50 ms (20.0) | 28.10 ms (20.0) | 35.32 ms (20.0) |
 
-<sub>*Java JARs exclude the OpenJDK 25 runtime (~300 MB). †Pumpkin omits full 26.4.1 structures/aquifers/3D noise caves and drops to 15.3 TPS. ‡Calcite (`5067d40c`, 2026-12-27 nightly) was benchmarked head-to-head against Crimson `v2.4.0` (`--join-every 0.1` for 100 mixed where Crimson scored `6.06 ms` / `20.0 TPS` / `957 MB`, and `25_explore` where Crimson delivered `34,815` vs `28,329` chunks in 25s at `2.72 ms` vs `38.72 ms`). §In `S4`, only Crimson (`2.90 ms`) and Paper (`22.86 ms`) executed bot `/summon` and ticked 1,500 live mobs.</sub>
+<sub>*Java JARs exclude the OpenJDK 25 runtime (~300 MB). †Pumpkin omits full 26.4.1 structures/aquifers/3D noise caves and drops to 15.3 TPS. ‡Calcite (`5067d40c`, 2026-12-27 nightly) was benchmarked head-to-head against Crimson `v2.4.0` (`--join-every 0.1` for 100 mixed where Crimson scored `6.06 ms` / `20.0 TPS` / `957 MB`, and `25_explore` where Crimson delivered `34,815` vs `28,329` chunks in 25s at `2.72 ms` vs `38.72 ms`). §In `S4`, only Crimson (`1.02 ms`) and Paper (`22.86 ms`) executed bot `/summon` and ticked 1,500 live mobs.</sub>
 
 ---
 
@@ -53,7 +53,7 @@ Requires the [Blood](https://blood-lang.org) toolchain (`v0.0.20+`), **JDK 25+**
 #    (Crimson distributes zero Mojang code, worldgen rule expressions, or copyrighted game assets.)
 python3 tools/setup_mc_data.py /path/to/server-26.4.1.jar
 
-# 2. Build native release binary (full LTO, ~6.2 MB)
+# 2. Build native release binary (full LTO, ~6.3 MB)
 blood build --release --opt=3 --lto=full
 
 # 3. Run server (reads server.properties, writes Anvil world/)
@@ -65,7 +65,7 @@ blood build --release --opt=3 --lto=full
 # Headless parallel chunk pregenerator (e.g. ±512 blocks = 4,225 full Vanilla chunks in ~15.5s, 307 MB RSS)
 ./crimson --pregen 512 --threads 12
 
-# Run release unit test suite (84/84 tests)
+# Run release unit test suite (85/85 tests)
 blood test --release
 ```
 
@@ -98,6 +98,12 @@ In-game or console profiling: run `/crimson profile` for a live Spark-style per-
 - **Technical Redstone & Physics:** Sub-tick wire/repeater/comparator/observer/piston/slime-block/crafter/copper-bulb/sculk-sensor updates, fluid currents, full minecart rail physics, entity cramming, and exact Vanilla Armor/Toughness/EPF/Crit/Sweeping combat.
 - **Complete Protocol 779 Surface:** **123 / 123** item data components, **94 / 94** Vanilla commands (Brigadier tree + `/execute`, `/data`, `/item`, `/loot`, `/schedule`, `/return`, `/attribute`), **1,919 / 1,919** advancements with all 51 triggers, crafting/smelting/brewing/enchanting/villager trading.
 
+### Performance Architecture (`v2.6.0`)
+- **4-Thread Sharded Async Network I/O Pool (`io_pool.blood`):** Non-blocking socket writes, FIFO AES-128-CFB8 encryption, deferred safe `close_fd`, shared per-tick packet pre-encoding, and `32×32` cell-aggregated mover batching.
+- **Compacted Chunk Sections & O(1) Ring Queues:** Off-thread 4-bit (`2 KB`, ≤16 states) and 8-bit (`4 KB`, ≤256 states) section compaction + quart biome compaction + idle `wire_cache` eviction cut 500–1,000 bot RAM by **55–58%** (`2.47 GB` → `1.10 GB` at 500 bots, `946 MB` at 25 explore).
+- **Sub-100ms Cold Startup (`50.7 ms` fresh / `35.6 ms` existing):** Parallelized data table & worldgen pipeline loaders, early `level.dat` seed resolution, cloned background pipeline tables, and async spawn warm-up.
+- **Two-Level Mob Spatial Index & Parallel Cramming:** `16×16` fine + `128×128` coarse player lookup, `32×32` cell-aggregated mob broadcasts, and 4-thread parallel cramming repulsion (**`1.02 ms` for 1,500 live AI mobs**, `3%` CPU).
+
 ### Platform & Ecosystem (`v2.5.0`)
 - **Unified Plugin API (Native `.so` + Sandboxed `.wasm`):** Single C/WASM ABI (`plugins/crimson_plugin.h`) supporting bare-metal native `.so` plugins (`dlopen`) and sandboxed `.wasm` plugins (built-in pure-Blood WASM 1.0 interpreter) with live `/crimson plugins list|reload|unload` hot-reload. Denied WASM capabilities automatically populate `plugins/permissions.toml` as `false` for one-edit admin approval.
 - **Zero-Downtime Restart & Crash-Surviving Gate (`./crimson --gate`):** Holds MC 26.4.1 TCP connections across graceful `/crimson restart` and hard `kill -9` backend crashes via Protocol 779 Configuration Re-entry (`CB 121` → `CB 4` keep-alives → seamless re-attach).
@@ -114,7 +120,7 @@ In-game or console profiling: run `/crimson profile` for a live Spark-style per-
 
 | Suite | Result | What It Verifies |
 |---|---:|---|
-| **Release Unit Tests (`blood test --release`)** | **84 / 84 PASS** | Noise, density, biomes, presets, redstone, NBT, packets, WASM, permissions |
+| **Release Unit Tests (`blood test --release`)** | **85 / 85 PASS** | Noise, density, biomes, presets, redstone, NBT, packets, WASM, permissions |
 | **Plugin API + Zero-Downtime Gate (`v2.5.0`)** | **13 / 13 PASS** | Native `.so` + WASM sandbox + hot-reload (`8/8`), Gate restart & `kill -9` (`5/5`) |
 | **Bidirectional Vanilla 26.4.1 World Round-Trip** | **100% PASS** | Crimson ↔ Mojang `server-26.4.1.jar` `.mca` / `level.dat` / `playerdata` (`0` errors) |
 | **Real MC 26.4.1 Client Harness (Suites 1–15)** | **270 / 270 PASS** | Live official Minecraft 26.4.1 client gameplay, UI, combat, physics, audio |

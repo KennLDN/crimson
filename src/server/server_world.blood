@@ -232,7 +232,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
                             if taken > 0u8 {
                                 let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                                 crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, c.compression_threshold, 0, st_id, c.inv.slots, c.inv.carried)
-                                let _ = flush_conn(mut poll, mut c)
+                                flush_or_dirty(mut s, mut poll, mut c)
 
                                 s.bcast.clear()
                                 crimson.packets.write_take_item_entity(mut s.bcast, mut s.tx, thr, it.eid, c.entity_id, taken.to_i32())
@@ -1609,7 +1609,7 @@ fn tick_raids_and_trials(mut s: Server, mut poll: std.sys.Poller) needs { std.sy
                             crimson.packets.write_boss_event_add(mut s.bcast, mut s.tx, thr, s.raid_boss_hi, s.raid_boss_lo, "Raid", 1.0f32, 2, 0, 0u8)
                             pc.outbox.push_bytes(s.bcast.view_of())
                             broadcast_dim(mut s, mut poll, crimson.sim.DIM_OVERWORLD, s.bcast.view_of(), pc.fd)
-                            let _ = flush_conn(mut poll, mut pc)
+                            flush_or_dirty(mut s, mut poll, mut pc)
                             let _ = std.Vec.replace(mut s.conns, pidx, .Some(move pc)) ?? .None
                             spawn_raid_wave(mut s, mut poll)
                             return
@@ -1677,7 +1677,7 @@ fn tick_raids_and_trials(mut s: Server, mut poll: std.sys.Poller) needs { std.sy
                     if convert_bo {
                         conn_clear_effects(mut s, mut pc, 30)
                         conn_give_effect(mut s, mut pc, 33, 18000, 0) // Trial Omen (33)
-                        let _ = flush_conn(mut poll, mut pc)
+                        flush_or_dirty(mut s, mut poll, mut pc)
                     }
                 }
                 let _ = std.Vec.replace(mut s.conns, pidx, .Some(move pc)) ?? .None
@@ -1731,7 +1731,7 @@ fn tick_breath_clouds(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
                     let dx = pc.x - bc.x; let dy = pc.y - bc.y; let dz = pc.z - bc.z
                     if dx * dx + dz * dz <= r2 && dy >= -1.0 && dy <= 2.5 {
                         apply_damage(mut s, mut poll, mut pc, 3.0f32, crimson.packets.DAMAGE_DRAGON_BREATH, bc.eid, "was roasted in dragon breath")
-                        let _ = flush_conn(mut poll, mut pc)
+                        flush_or_dirty(mut s, mut poll, mut pc)
                     }
                 }
                 let _ = std.Vec.replace(mut s.conns, pidx, .Some(move pc)) ?? .None
@@ -2082,7 +2082,7 @@ fn tick_thunder_lightning(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                 let dz = pc.z - (sz.to_f64() + 0.5)
                 if dx * dx + dy * dy + dz * dz <= 9.0 {
                     apply_damage(mut s, mut poll, mut pc, 5.0f32, crimson.packets.DAMAGE_GENERIC, eid, "was struck by lightning")
-                    let _ = flush_conn(mut poll, mut pc)
+                    flush_or_dirty(mut s, mut poll, mut pc)
                 }
             }
             let _ = std.Vec.replace(mut s.conns, pidx, .Some(move pc)) ?? .None
@@ -2118,7 +2118,7 @@ fn tick_beacons_and_campfires(mut s: Server, mut poll: std.sys.Poller) needs { s
                                     }
                                     if frame_cnt >= 16i32 {
                                         conn_give_effect(mut s, mut pc, 28, 260, 0)
-                                        let _ = flush_conn(mut poll, mut pc)
+                                        flush_or_dirty(mut s, mut poll, mut pc)
                                     }
                                     found_c = true; break
                                 }
@@ -2159,7 +2159,7 @@ fn tick_beacons_and_campfires(mut s: Server, mut poll: std.sys.Poller) needs { s
                                 if lvl >= 4 && bd.secondary_eff >= 0 && bd.secondary_eff != bd.primary_eff {
                                     conn_give_effect(mut s, mut c, bd.secondary_eff, dur, 0)
                                 }
-                                let _ = flush_conn(mut poll, mut c)
+                                flush_or_dirty(mut s, mut poll, mut c)
                             }
                         }
                         let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
@@ -2222,7 +2222,7 @@ fn tick_brewing_stands(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.
                         crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, c.compression_threshold, c.open_container_id, 0i16, bt)
                         crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, c.compression_threshold, c.open_container_id, 1i16, fl)
                         if bt == 0i16 { sync_active_container(mut s, mut c) }
-                        let _ = flush_conn(mut poll, mut c)
+                        flush_or_dirty(mut s, mut poll, mut c)
                     }
                     let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
                 }
@@ -2524,7 +2524,7 @@ fn tick_furnaces(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
                             crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, cid, st_id, 1i16, f_fuel)
                             crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, cid, st_id, 2i16, f_out)
                         }
-                        let _ = flush_conn(mut poll, mut c)
+                        flush_or_dirty(mut s, mut poll, mut c)
                     }
                     let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
                 }
@@ -2760,7 +2760,7 @@ fn sync_other_container_viewers(mut s: Server, mut poll: std.sys.Poller, pk: i64
                 let same = other.open_block_pos == pk || (pk2 != 0i64 && other.open_block_pos == pk2) || (other.open_block_pos2 != 0i64 && other.open_block_pos2 == pk)
                 if same {
                     sync_active_container(mut s, mut other)
-                    let _ = flush_conn(mut poll, mut other)
+                    flush_or_dirty(mut s, mut poll, mut other)
                 }
             }
             let _ = std.Vec.replace(mut s.conns, idx, .Some(move other)) ?? .None
@@ -2904,7 +2904,7 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
                     if c.dim == other.dim { c.outbox.push_bytes(s.bcast.view_of()) }
                     broadcast_dim(mut s, mut poll, other.dim, s.bcast.view_of(), other.fd)
                 }
-                let _ = flush_conn(mut poll, mut other)
+                flush_or_dirty(mut s, mut poll, mut other)
                 true
             } catch { _ => false }
             let onm = other.name.clone()
@@ -2973,7 +2973,7 @@ fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts:
                 crimson.packets.write_container_set_content(mut other.outbox, mut s.tx, other.compression_threshold, 0, st_id, other.inv.slots, other.inv.carried)
                 sync_player_armor_attributes(mut s, mut other)
                 broadcast_player_equipment(mut s, mut poll, other)
-                let _ = flush_conn(mut poll, mut other)
+                flush_or_dirty(mut s, mut poll, mut other)
                 let onm = other.name.clone()
                 let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
                 s.last_cmd_result = cleared
@@ -3009,7 +3009,7 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
             if act == "clear" {
                 let eff_id = if parts.len() >= 4 { mob_effect_id_from_name(parts[3]) } else { -1 }
                 conn_clear_effects(mut s, mut other, eff_id)
-                let _ = flush_conn(mut poll, mut other)
+                flush_or_dirty(mut s, mut poll, mut other)
                 crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Cleared effects from ${other.name}")
             } else if act == "give" && parts.len() >= 4 {
                 let eff_id = mob_effect_id_from_name(parts[3])
@@ -3018,7 +3018,7 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
                 if eff_id >= 0 {
                     let dur = if secs <= 0 { 600 } else { secs * 20 }
                     conn_give_effect(mut s, mut other, eff_id, dur, amp)
-                    let _ = flush_conn(mut poll, mut other)
+                    flush_or_dirty(mut s, mut poll, mut other)
                     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Applied effect ${parts[3]} to ${other.name}")
                 }
             }
@@ -4050,8 +4050,7 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
     c.center_cz = crimson.chunk.floor_div(rz, 16)
     c.sent_chunks = Set.new()
     c.delivered_chunks = Set.new()
-    c.chunk_queue.clear()
-    c.queue_head = 0
+    cq_clear(mut c)
     c.awaiting_batch_ack = false
 
     let thr = c.compression_threshold
@@ -4077,7 +4076,7 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
     c.awaiting_teleport_id = tid
     c.awaiting_tp_ticks = 25
     crimson.packets.write_player_position(mut c.outbox, mut s.tx, thr, tid, c.x, c.y, c.z, c.yaw, c.pitch)
-    enqueue_chunks_around(s, mut c)
+    enqueue_chunks_around(mut s, mut c)
     send_chunk_batch_ready(mut s, mut c, 25u64)
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
     s.bcast.clear()
@@ -4093,7 +4092,7 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
                 crimson.packets.write_add_player_entity(mut c.outbox, mut s.tx, thr, other.entity_id, other.uuid_hi, other.uuid_lo, other.x, other.y, other.z, other.yaw, other.pitch)
                 send_player_equipment_to(mut c.outbox, mut s.tx, thr, other.entity_id, other.inv, other.held_slot)
                 other.outbox.push_bytes(s.bcast.view_of())
-                let _ = flush_conn(mut poll, mut other)
+                flush_or_dirty(mut s, mut poll, mut other)
             }
             let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
         }

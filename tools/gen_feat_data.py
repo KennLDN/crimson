@@ -2179,9 +2179,13 @@ def main():
 
     dim_step_off = []
     dim_step_cnt = []
+    java_dim_steps = facts.get("dim_step_features")
     for dim in range(3):
         for s in range(11):
-            seq = topo_sort_step(dim_biomes[dim], s)
+            if java_dim_steps is not None:
+                seq = [compile_placed(norm_id(x)) for x in java_dim_steps[dim][s] if x]
+            else:
+                seq = topo_sort_step(dim_biomes[dim], s)
             off = len(pool)
             pool.extend(seq)
             dim_step_off.append(off)

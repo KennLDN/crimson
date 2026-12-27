@@ -2405,7 +2405,7 @@ priv fn encode_chunk_nbt_be(
             let last_st: u16 = 0xFFFFu16
             let last_pidx: u32 = 0u32
             for i in 0u64..4096u64 {
-                let st = sec.blocks[i]
+                let st = crimson.chunk.Section.get_idx(sec, i)
                 if st == last_st {
                     indices.push(last_pidx)
                 } else {
@@ -2726,26 +2726,34 @@ priv fn decode_chunk_nbt(
                                     fluids: fluids,
                                     uniform: uniform,
                                     blocks: [],
+                                    palette: [],
+                                    packed: [],
                                     biome: biome,
                                     biomes: sec_biomes,
                                     quart_biomes: sec_qbiomes,
                                 }
                             } else if blocks.len() == 4096 {
-                                crimson.chunk.Section {
+                                let s_raw = crimson.chunk.Section {
                                     non_empty: non_empty,
                                     fluids: fluids,
                                     uniform: -1,
                                     blocks: blocks,
+                                    palette: [],
+                                    packed: [],
                                     biome: biome,
                                     biomes: sec_biomes,
                                     quart_biomes: sec_qbiomes,
                                 }
+                                crimson.chunk.Section.compact(mut s_raw)
+                                move s_raw
                             } else {
                                 crimson.chunk.Section {
                                     non_empty: 0i16,
                                     fluids: 0i16,
                                     uniform: 0,
                                     blocks: [],
+                                    palette: [],
+                                    packed: [],
                                     biome: biome,
                                     biomes: sec_biomes,
                                     quart_biomes: sec_qbiomes,
@@ -2774,8 +2782,9 @@ priv fn decode_chunk_nbt(
             light_block_mask: 0u64,
             light_sky: [],
             light_block: [],
-            wire_cache: std.bytes.Bytes.with_capacity(8192),
+            wire_cache: std.bytes.Bytes.new(),
             wire_dirty: true,
+            wire_last_tick: 0i64,
             rt_mask: 0xFFFFFFFFu32,
             disk_dirty: false,
             decorated: true,

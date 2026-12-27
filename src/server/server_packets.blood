@@ -405,6 +405,9 @@ fn handle_login_pkt(mut s: Server, mut c: Conn, pid: i32, payload: [u8], mut r: 
         c.awaiting_options_applied = false
         c.outbox_enc_pos = c.outbox.len()
         c.encrypted = true
+        if c.async_io {
+            c.pending_enable_enc = true
+        }
         crimson.packets.write_setup_compression(mut c.outbox, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD)
         crimson.packets.write_login_finished(mut c.outbox, mut s.tx, c.uuid_hi, c.uuid_lo, c.name, c.profile_props, 2u8)
     } else if pid == 2 && c.awaiting_velocity {
@@ -552,10 +555,13 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                 c.awaiting_batch_ack = false
                 let clamped = if rate < 1.0f32 { 1.0f32 } else if rate > 64.0f32 { 64.0f32 } else { rate }
                 c.chunks_per_tick = clamped
-                if c.dim == crimson.sim.DIM_OVERWORLD && c.queue_head < c.chunk_queue.len() {
-                    let b = clamped.to_u64()
-                    let batch = if b < 8u64 { 8u64 } else if b > 64u64 { 64u64 } else { b }
-                    send_chunk_batch_ready(mut s, mut c, batch)
+                if c.queue_len > 0u64 {
+                    if c.dim == crimson.sim.DIM_OVERWORLD {
+                        let b = clamped.to_u64()
+                        let batch = if b < 8u64 { 8u64 } else if b > 64u64 { 64u64 } else { b }
+                        send_chunk_batch_ready(mut s, mut c, batch)
+                    }
+                    mark_chunk_dirty(mut s, mut c)
                 }
             } else if pid == 30 {
                 // MovePlayerPos
@@ -3254,7 +3260,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                                 victim.outbox.push_bytes(s.bcast.view_of())
                                                 broadcast_play(mut s, mut poll, s.bcast.view_of(), victim.fd)
                                             }
-                                            let _ = flush_conn(mut poll, mut victim)
+                                            flush_or_dirty(mut s, mut poll, mut victim)
                                         } else {
                                             apply_damage(mut s, mut poll, mut victim, dmg, crimson.packets.DAMAGE_PLAYER_ATTACK, attacker_eid, "was slain by $attacker_name")
                                             let v_kb_res = crimson.tech_mechanics.netherite_kb_resistance(
@@ -3264,7 +3270,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                             let (kx, ky, kz) = crimson.tech_mechanics.compute_vanilla_knockback(dx, dz, c.is_sprinting, kb_lvl, v_kb_res)
                                             if c.is_sprinting { c.is_sprinting = false }
                                             crimson.packets.write_set_entity_motion(mut victim.outbox, mut s.tx, victim.compression_threshold, victim.entity_id, kx, ky, kz)
-                                            let _ = flush_conn(mut poll, mut victim)
+                                            flush_or_dirty(mut s, mut poll, mut victim)
                                         }
                                     }
                                 }

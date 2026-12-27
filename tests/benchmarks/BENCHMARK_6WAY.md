@@ -1,5 +1,39 @@
 # Crimson MC 26.4.1 — 6-Way Competitive Server Benchmark
 
+## Crimson `v2.6.0` Uncontended Performance Update (`--opt=3 --lto=full`)
+
+Fresh uncontended benchmark (`tests/benchmarks/crimson_v260_mixed.json`, `crimson_v260_explore.json`, `stress_v260.json`) on identical hardware (`desktop`, Ryzen 5 5600G, `taskset` 4c/8t server · 2c/4t bots, seed `12345`, `view-distance=10`) with all 5 `v2.6.0` architecture optimizations active (4-thread sharded async I/O pool + cell-aggregated mover batching, O(1) ring-buffer chunk queues + dirty-player tracking, off-thread 4-bit/8-bit section & biome compaction + wire eviction, parallelized `<100 ms` cold startup, and two-level mob spatial index + 4-thread parallel cramming):
+
+### Standard 6-Way Workloads (`v2.6.0`)
+
+| Workload | **Crimson `v2.6.0`** | Crimson `v2.3.0` | Horizon (Rust) | Pumpkin (Rust) | Paper (Java) | Fabric+Lithium | Vanilla Java |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Cold Startup (Fresh / Existing)** | **`0.10 s`** (`51 / 36 ms`) | `2.15 s` | `5.89 s` | `0.62 s` | `14.12 s` | `12.63 s` | `12.71 s` |
+| **0 Bots Idle (MSPT / RSS)** | **`0.0 ms` / `92.5 MB`** | `0.0 ms` / `113.7 MB` | `0.0 ms` / `234 MB` | `0.1 ms` / `219 MB` | `0.4 ms` / `1463 MB` | `0.3 ms` / `1369 MB` | `0.4 ms` / `1389 MB` |
+| **100 Mixed MSPT (TPS)** | **`2.33 ms` (20.0)** | `3.43 ms` (20.0) | `27.17 ms` (20.0) | `31.59 ms` (20.0) | `40.72 ms` (20.0) | `90.57 ms` (11.0) | `101.20 ms` (9.9) |
+| **100 Mixed P99 (wP99)** | **`6.35 ms` (`6.7`)** | `7.52 ms` (`11.8`) | `36.33 ms` | `55.67 ms` | `69.95 ms` | `117.87 ms` | `121.28 ms` |
+| **100 Mixed RSS (Mean / Max)** | **`425.5 / 489.9 MB`** | `561.3 / 652.1 MB` | `872 MB` | `710 MB` | `4408 MB` | `3851 MB` | `3876 MB` |
+| **100 Mixed Join P50 / Max** | **`20 / 30 ms`** | `20 / 26 ms` | `65 / 862 ms` | `24 / 352 ms` | `107 / 2813 ms` | `136 / 2327 ms` | `136 / 2425 ms` |
+| **25 Explore MSPT (TPS)** | **`5.85 ms` (20.0)** | `5.10 ms` (20.0) | `51.80 ms` (19.3) | `65.44 ms` (15.3) | `22.62 ms` (20.0) | `21.88 ms` (20.0) | `25.63 ms` (20.0) |
+| **25 Explore Chk/s (`New/s`)** | **`785.9` (`614.3`)** | `808.5` (`625.8`) | `548.4` (`496.6`) | `747.7`* (`672.4`*) | `69.5` (`66.6`) | `178.7` (`181.1`) | `149.8` (`148.0`) |
+| **25 Explore RSS (Mean / Max)** | **`946.5 / 1107.1 MB`** | `1124.0 / 1228.0 MB` | `1185 / 1349 MB` | `1038 / 1179 MB` | `4707 / 4940 MB` | `4041 / 4448 MB` | `3989 / 4340 MB` |
+
+### Stress & Torture Suite (`v2.6.0`, `stress_v260.json`)
+
+| Scenario | MSPT (P50 / P99) | TPS | Mean / Max RSS | CPU | Live State (`/crimson profile`) |
+|---|---:|---:|---:|---:|---|
+| **S1a: 250 Mixed Bots** | **`17.98 ms`** (`16.4 / 46.7`) | **20.0** | **`936.7 / 1141.1 MB`** | 702% | `9,030` chunks · `1,345` mobs |
+| **S1b: 500 Mixed Bots** | **`37.24 ms`** (`34.8 / 98.5`) | **20.0** | **`1097.4 / 1280.6 MB`** | 716% | `10,219` chunks · `1,507` mobs (**-55.6% RAM**) |
+| **S1c: 750 Mixed Bots** | **`55.25 ms`** (`52.4 / 141.2`) | **18.1** | **`1133.2 / 1315.2 MB`** | 700% | `9,586` chunks · `1,255` mobs (**-58.3% RAM**) |
+| **S1c: 1,000 Mixed Bots** | **`88.17 ms`** (`86.1 / 200.9`) | **11.3** | **`1254.4 / 1482.3 MB`** | 638% | **-57.5% RAM** vs `v2.3.0` (`2,953 MB`) |
+| **S2: 60 Explore Blitz (22 blk/s)** | **`6.80 ms`** (`5.9 / 32.6`) | **20.0** | **`681.2 / 910.0 MB`** | 700% | `7,359` chunks · `688` mobs (**-55.5% RAM**) |
+| **S3: 100 Build Storm (2k blk/s)** | **`4.70 ms`** (`4.5 / 9.5`) | **20.0** | **`272.0 / 272.7 MB`** | 121% | `900` chunks · `250` mobs |
+| **S4a: 500 Live AI Mobs** | **`0.34 ms`** (`0.30 / 1.20`) | **20.0** | **`173.6 / 175.4 MB`** | 1% | `mobs=0.26 ms` |
+| **S4b: 1,500 Live AI Mobs** | **`1.02 ms`** (`1.04 / 3.12`) | **20.0** | **`175.2 / 175.2 MB`** | 3% | `mobs=0.84 ms` (**2.8× faster** vs `2.90 ms`) |
+| **S5: 50 Mixed + 4 Abusers** | **`4.08 ms`** (`3.7 / 10.0`) | **20.0** | **`521.5 / 688.9 MB`** | 694% | `4,167` chunks · `755` mobs · `0` drops |
+
+---
+
 ## Crimson `v2.3.0` Uncontended Update (`--opt=3 --lto=full`, All 6 Roadmap Buckets Active)
 
 Fresh uncontended benchmark (`tests/benchmarks/crimson_v230_mixed.json` + `crimson_v230_explore.json`) on identical hardware (`desktop`, Ryzen 5 5600G, 4c/8t server, 2c/4t bots, seed `12345`, `view-distance=10`) with 9-module server refactor, 3-dim chunk eviction, `session.lock`, `SIGTERM` + atomic persistence, Velocity/BungeeCord/RP, `/crimson profile` + `/metrics`, technical redstone, recursive nested components, and full external datapacks active:

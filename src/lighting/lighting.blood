@@ -126,11 +126,11 @@ pub fn propagate_sections_ro(cx: i32, cz: i32, sections: Vec<crimson.chunk.Secti
         if sec.uniform >= 0i32 {
             col.sections[si].non_empty = sec.non_empty
             col.sections[si].uniform = sec.uniform
-        } else if sec.blocks.len() == 4096u64 {
+        } else if sec.uniform < 0i32 {
             let blks: Vec<u16> = Vec.with_capacity(4096u64)
             let non_air: i16 = 0i16
             for i in 0..4096u64 {
-                let st = sec.blocks[i]
+                let st = crimson.chunk.Section.get_idx(sec, i)
                 blks.push(st)
                 if !crimson_lighting.tables.prop_is_air(s.tables.props(st)) {
                     non_air += 1i16
@@ -264,11 +264,11 @@ pub fn propagate_neighborhood(
             if sec.uniform >= 0i32 {
                 col.sections[si].non_empty = sec.non_empty
                 col.sections[si].uniform = sec.uniform
-            } else if sec.blocks.len() == 4096u64 {
+            } else if sec.uniform < 0i32 {
                 let blks: Vec<u16> = Vec.with_capacity(4096u64)
                 let non_air: i16 = 0i16
                 for i in 0..4096u64 {
-                    let st = sec.blocks[i]
+                    let st = crimson.chunk.Section.get_idx(sec, i)
                     blks.push(st)
                     if !crimson_lighting.tables.prop_is_air(s.tables.props(st)) {
                         non_air += 1i16
@@ -398,8 +398,8 @@ test "f3 cross-chunk torch light and roof sky occlusion" {
     let s0: Vec<crimson.chunk.Section> = []
     let s1: Vec<crimson.chunk.Section> = []
     for _ in 0..24u64 {
-        s0.push(crimson.chunk.Section { non_empty: 0i16, fluids: 0i16, uniform: 0i32, blocks: [], biome: 1, biomes: [], quart_biomes: [] })
-        s1.push(crimson.chunk.Section { non_empty: 0i16, fluids: 0i16, uniform: 0i32, blocks: [], biome: 1, biomes: [], quart_biomes: [] })
+        s0.push(crimson.chunk.Section { non_empty: 0i16, fluids: 0i16, uniform: 0i32, blocks: [], palette: [], packed: [], biome: 1, biomes: [], quart_biomes: [] })
+        s1.push(crimson.chunk.Section { non_empty: 0i16, fluids: 0i16, uniform: 0i32, blocks: [], palette: [], packed: [], biome: 1, biomes: [], quart_biomes: [] })
     }
     // Put a light-15 lava block at (15, 70, 8) in chunk (0,0) — right on the border with chunk (1,0)!
     let sec_idx = ((70i32 + 64i32) / 16i32).to_u64()
@@ -407,7 +407,7 @@ test "f3 cross-chunk torch light and roof sky occlusion" {
     let blk0: Vec<u16> = []
     for _ in 0..4096u64 { blk0.push(0u16) }
     blk0[ly * 256u64 + 8u64 * 16u64 + 15u64] = crimson.worldgen.LAVA
-    s0[sec_idx] = crimson.chunk.Section { non_empty: 1i16, fluids: 0i16, uniform: -1i32, blocks: blk0, biome: 1, biomes: [], quart_biomes: [] }
+    s0[sec_idx] = crimson.chunk.Section { non_empty: 1i16, fluids: 0i16, uniform: -1i32, blocks: blk0, palette: [], packed: [], biome: 1, biomes: [], quart_biomes: [] }
 
     // Put a solid stone roof at y=80 across chunk (0,0)
     let roof_sec = ((80i32 + 64i32) / 16i32).to_u64()
@@ -419,7 +419,7 @@ test "f3 cross-chunk torch light and roof sky occlusion" {
             rblk[rly * 256u64 + z * 16u64 + x] = crimson.worldgen.STONE
         }
     }
-    s0[roof_sec] = crimson.chunk.Section { non_empty: 256i16, fluids: 0i16, uniform: -1i32, blocks: rblk, biome: 1, biomes: [], quart_biomes: [] }
+    s0[roof_sec] = crimson.chunk.Section { non_empty: 256i16, fluids: 0i16, uniform: -1i32, blocks: rblk, palette: [], packed: [], biome: 1, biomes: [], quart_biomes: [] }
 
     let res = propagate_neighborhood([0, 1], [0, 0], [s0.clone(), s1.clone()], 0, mut scratch)
     assert res.len() == 2u64
@@ -428,14 +428,14 @@ test "f3 cross-chunk torch light and roof sky occlusion" {
         cx: 0, cz: 0, sections: s0, surface_hm: [],
         has_light: true, light_sky_mask: res[0].out.sky_mask, light_block_mask: res[0].out.block_mask,
         light_sky: res[0].out.sky.clone(), light_block: res[0].out.block.clone(),
-        wire_cache: std.bytes.Bytes.new(), wire_dirty: true, rt_mask: 0xFFFFFFFFu32, disk_dirty: false, decorated: true,
+        wire_cache: std.bytes.Bytes.new(), wire_dirty: true, wire_last_tick: 0i64, rt_mask: 0xFFFFFFFFu32, disk_dirty: false, decorated: true,
         wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [], has_spawner: false,
     }
     let ch1 = crimson.chunk.Chunk {
         cx: 1, cz: 0, sections: s1, surface_hm: [],
         has_light: true, light_sky_mask: res[1].out.sky_mask, light_block_mask: res[1].out.block_mask,
         light_sky: res[1].out.sky.clone(), light_block: res[1].out.block.clone(),
-        wire_cache: std.bytes.Bytes.new(), wire_dirty: true, rt_mask: 0xFFFFFFFFu32, disk_dirty: false, decorated: true,
+        wire_cache: std.bytes.Bytes.new(), wire_dirty: true, wire_last_tick: 0i64, rt_mask: 0xFFFFFFFFu32, disk_dirty: false, decorated: true,
         wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [], has_spawner: false,
     }
     assert chunk_light_equals(ch0, res[0].out)

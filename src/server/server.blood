@@ -240,6 +240,8 @@ pub struct Conn {
     pub delivered_chunks: Set<i64>,
     pub chunk_queue: Vec<i64>,
     pub queue_head: u64,
+    pub queue_len: u64,
+    pub in_chunk_dirty: bool,
     pub advs: crimson_server_core.PlayerAdvancements,
     pub stats: crimson_server_core.StatsCounter,
     pub profile_props: Vec<crimson.auth.ProfileProperty>,
@@ -266,6 +268,9 @@ pub struct Conn {
     pub brushing_z: i32,
     pub brushing_ticks: i32,
     pub closed: bool,
+    pub async_io: bool,
+    pub outbox_dirty: bool,
+    pub pending_enable_enc: bool,
 }
 
 pub fn Conn.new(fd: i32) -> Conn {
@@ -292,8 +297,8 @@ pub fn Conn.new(fd: i32) -> Conn {
         enc_tx: crimson.crypto_mc.Aes128Cfb8.empty(),
         enc_rx: crimson.crypto_mc.Aes128Cfb8.empty(),
         outbox_enc_pos: 0u64,
-        inbox: std.bytes.Bytes.with_capacity(8192),
-        outbox: std.bytes.Bytes.with_capacity(65536),
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
         pkts_this_tick: 0u32,
         actions_this_tick: 0u32,
         entity_id: 0,
@@ -368,6 +373,8 @@ pub fn Conn.new(fd: i32) -> Conn {
         delivered_chunks: Set.new(),
         chunk_queue: [],
         queue_head: 0u64,
+        queue_len: 0u64,
+        in_chunk_dirty: false,
         advs: crimson_server_core.player_advancements_new(),
         stats: crimson_server_core.stats_new(),
         profile_props: Vec.new(),
@@ -394,6 +401,9 @@ pub fn Conn.new(fd: i32) -> Conn {
         brushing_z: 0,
         brushing_ticks: 0,
         closed: false,
+        async_io: false,
+        outbox_dirty: false,
+        pending_enable_enc: false,
     }
 }
 
@@ -537,6 +547,12 @@ struct BreathCloud {
 pub struct Server {
     pub conns: Vec<Option<Conn>>,
     pub active_fds: Vec<i32>,
+    pub async_io_enabled: bool,
+    pub outbox_dirty_fds: Vec<i32>,
+    pub pending_final_sends: Vec<(i32, std.bytes.Bytes)>,
+    pub pending_close_fds: Vec<i32>,
+    pub chunk_dirty_fds: Vec<i32>,
+    pub evict_cursor: u64,
     pub chunks: Map<i64, crimson.chunk.Chunk>,
     pub nether_chunks: Map<i64, crimson.chunk.Chunk>,
     pub end_chunks: Map<i64, crimson.chunk.Chunk>,
@@ -775,6 +791,40 @@ fn rand_unit(mut s: Server) -> f64 {
     ((next_rand(mut s) >> 11u64).to_f64()) / 9007199254740992.0
 }
 
+
+struct BootRd {
+    db: crimson_entities.recipe_tables.RecipeDb,
+    ur: std.bytes.Bytes,
+}
+struct BootG1 {
+    bm: crimson_gameplay.block_meta.BlockMetaTables,
+    lt: crimson_gameplay.loot.LootTables,
+    pt: crimson_gameplay.placement_tables.PlacementTables,
+    rtb: crimson_gameplay.redstone_tables.RedstoneTables,
+}
+struct BootG2 {
+    ff: crimson_entities.fluids_fire_tables.FluidsFireTables,
+    adv: crimson_server_core.AdvancementRegistry,
+    col: crimson_entities.collision_tables.CollisionTables,
+    itm: crimson_entities.item_tables.ItemTables,
+}
+struct BootG3 {
+    er: crimson_mobs.entity_tables.EntityRegistry,
+    el: crimson_mobs.entity_tables.EntityLootDb,
+    ai: crimson_mobs.mob_ai_tables.MobAiDb,
+    pth: crimson_mobs.path_tables.PathTables,
+}
+struct BootG4 {
+    rts: crimson.ws_random_ticks.RtStates,
+    wl: crimson.world_mechanics.WaterlogLut,
+    alv: crimson.anvil_lut.AnvilLut,
+    dp: crimson.cmd_engine.DatapackStore,
+}
+struct BootSpawnXZ {
+    x: i32,
+    z: i32,
+}
+
 pub fn Server.new(
     move cfg: crimson.config.ServerConfig,
     move config_burst_comp: std.bytes.Bytes,
@@ -789,32 +839,93 @@ pub fn Server.new(
     for _ in 0..100u64 { samples.push(0u64) }
     let wg_opt: Option<crimson.worldgen.Generator> = .None
     let wp_opt: Option<crimson.worldgen_pipeline.WorldgenPipeline> = .None
-    let rdb_opt: Option<crimson_entities.recipe_tables.RecipeDb> = .None
-    scope(max_concurrency = 4) {
+    let rdb_opt: Option<BootRd> = .None
+    let g1_opt: Option<BootG1> = .None
+    let g2_opt: Option<BootG2> = .None
+    let g3_opt: Option<BootG3> = .None
+    let g4_opt: Option<BootG4> = .None
+    let wdir_dp = "${cfg.world_dir}"
+    scope(max_concurrency = 7) {
         let lt_init = cfg.level_type
         let t_wg = fork { crimson.worldgen.Generator.new_with_type(seed, lt_init) }
         let t_wp = fork { crimson.worldgen_pipeline.WorldgenPipeline.new_parallel_with_type(seed, lt_init) }
-        let t_rd = fork { crimson_entities.recipe_tables.load_recipe_db() }
+        let t_rd = fork {
+            let db = crimson_entities.recipe_tables.load_recipe_db()
+            let ur = std.bytes.Bytes.with_capacity(8192)
+            let tx_r = crimson.packets.PacketTx.new()
+            crimson.packets.write_update_recipes_from_db(mut ur, mut tx_r, crimson.proto.COMPRESSION_THRESHOLD, db)
+            BootRd { db: move db, ur: move ur }
+        }
+        let t_g1 = fork {
+            BootG1 {
+                bm: crimson_gameplay.block_meta.BlockMetaTables.new(),
+                lt: crimson_gameplay.loot.LootTables.new(),
+                pt: crimson_gameplay.placement_tables.PlacementTables.new(),
+                rtb: crimson_gameplay.redstone_tables.build_redstone_tables(),
+            }
+        }
+        let t_g2 = fork {
+            BootG2 {
+                ff: crimson_entities.fluids_fire_tables.load_fluids_fire_tables(),
+                adv: crimson_server_core.load_all_advancements(),
+                col: crimson_entities.collision_tables.load_collision_tables(),
+                itm: crimson_entities.item_tables.load_item_tables(),
+            }
+        }
+        let t_g3 = fork {
+            BootG3 {
+                er: crimson_mobs.entity_tables.load_entity_registry(),
+                el: crimson_mobs.entity_tables.load_entity_loot_db(),
+                ai: crimson_mobs.mob_ai_tables.load_mob_ai_db(),
+                pth: crimson_mobs.path_tables.load_path_tables(),
+            }
+        }
+        let t_g4 = fork {
+            BootG4 {
+                rts: crimson.ws_random_ticks.RtStates.load("data/rt_states.bin"),
+                wl: crimson.world_mechanics.WaterlogLut.load("data/waterlog_lut.bin"),
+                alv: crimson.anvil_lut.AnvilLut.load("data/anvil_lut.bin"),
+                dp: crimson.cmd_engine.load_datapacks(wdir_dp),
+            }
+        }
         wg_opt = .Some(std.tasks.Task.join_ok(move t_wg))
         wp_opt = .Some(std.tasks.Task.join_ok(move t_wp))
         rdb_opt = .Some(std.tasks.Task.join_ok(move t_rd))
+        g1_opt = .Some(std.tasks.Task.join_ok(move t_g1))
+        g2_opt = .Some(std.tasks.Task.join_ok(move t_g2))
+        g3_opt = .Some(std.tasks.Task.join_ok(move t_g3))
+        g4_opt = .Some(std.tasks.Task.join_ok(move t_g4))
     }
     let .Some(init_wg) = move wg_opt else { assert false }
     let .Some(init_wp) = move wp_opt else { assert false }
-    let .Some(rdb) = move rdb_opt else { assert false }
-    let ur_comp = std.bytes.Bytes.with_capacity(8192)
-    crimson.packets.write_update_recipes_from_db(mut ur_comp, mut tx, crimson.proto.COMPRESSION_THRESHOLD, rdb)
+    let .Some(rd_b) = move rdb_opt else { assert false }
+    let rdb = move rd_b.db
+    let ur_comp = move rd_b.ur
+    let .Some(g1_b) = move g1_opt else { assert false }
+    let init_bm = move g1_b.bm; let init_lt = move g1_b.lt; let init_pt = move g1_b.pt; let init_rtb = move g1_b.rtb
+    let .Some(g2_b) = move g2_opt else { assert false }
+    let init_ff = move g2_b.ff; let init_adv = move g2_b.adv; let init_col = move g2_b.col; let init_itm = move g2_b.itm
+    let .Some(g3_b) = move g3_opt else { assert false }
+    let init_er = move g3_b.er; let init_el = move g3_b.el; let init_ai = move g3_b.ai; let init_pth = move g3_b.pth
+    let .Some(g4_b) = move g4_opt else { assert false }
+    let init_rts = move g4_b.rts; let init_wl = move g4_b.wl; let init_alv = move g4_b.alv; let init_dp = move g4_b.dp
     let th_init = "${cfg.tab_header}"
     let tf_init = "${cfg.tab_footer}"
     Server {
         conns: [],
         active_fds: [],
+        async_io_enabled: false,
+        outbox_dirty_fds: [],
+        pending_final_sends: [],
+        pending_close_fds: [],
+        chunk_dirty_fds: [],
+        evict_cursor: 0u64,
         chunks: Map.new(),
         nether_chunks: Map.new(),
         end_chunks: Map.new(),
         worldgen: move init_wg,
         wg_pipe: move init_wp,
-        rt_states: crimson.ws_random_ticks.RtStates.load("data/rt_states.bin"),
+        rt_states: move init_rts,
         tickets: crimson.ws_spawn_chunks.TicketManager.new(),
         rt_visited: Set.new(),
         rand_tick_lcg: 1234567,
@@ -832,22 +943,22 @@ pub fn Server.new(
         vehicles: [],
         tables: move tables,
         survival: move survival,
-        block_meta: crimson_gameplay.block_meta.BlockMetaTables.new(),
-        loot_tables: crimson_gameplay.loot.LootTables.new(),
-        place_tables: crimson_gameplay.placement_tables.PlacementTables.new(),
-        redstone_tables: crimson_gameplay.redstone_tables.build_redstone_tables(),
-        ff_tables: crimson_entities.fluids_fire_tables.load_fluids_fire_tables(),
+        block_meta: move init_bm,
+        loot_tables: move init_lt,
+        place_tables: move init_pt,
+        redstone_tables: move init_rtb,
+        ff_tables: move init_ff,
         ff_rng: crimson_entities.fluids_fire.legacy_rng_new(seed.to_i64() ^ 0xF17E_F100i64),
         loot_rng: crimson_gameplay.loot.LegacyRng.new(seed.to_i64() ^ 0x1007_7AB1i64),
         srv_state: crimson_server_core.server_state_new(seed.to_i64()),
-        adv_reg: crimson_server_core.load_all_advancements(),
-        collision_tables: crimson_entities.collision_tables.load_collision_tables(),
-        item_tables: crimson_entities.item_tables.load_item_tables(),
-        recipe_db: rdb,
-        entity_reg: crimson_mobs.entity_tables.load_entity_registry(),
-        entity_loot_db: crimson_mobs.entity_tables.load_entity_loot_db(),
-        mob_ai_db: crimson_mobs.mob_ai_tables.load_mob_ai_db(),
-        path_tables: crimson_mobs.path_tables.load_path_tables(),
+        adv_reg: move init_adv,
+        collision_tables: move init_col,
+        item_tables: move init_itm,
+        recipe_db: move rdb,
+        entity_reg: move init_er,
+        entity_loot_db: move init_el,
+        mob_ai_db: move init_ai,
+        path_tables: move init_pth,
         mob_paths: Map.new(),
         mob_path_idx: Map.new(),
         mob_path_cd: Map.new(),
@@ -867,10 +978,10 @@ pub fn Server.new(
         fox_brains: Map.new(),
         mob_tags: Map.new(),
         mob_leashes: Map.new(),
-        datapacks: crimson.cmd_engine.load_datapacks(cfg.world_dir),
+        datapacks: move init_dp,
         custom_bossbars: Map.new(),
-        waterlog_lut: crimson.world_mechanics.WaterlogLut.load("data/waterlog_lut.bin"),
-        anvil_lut: crimson.anvil_lut.AnvilLut.load("data/anvil_lut.bin"),
+        waterlog_lut: move init_wl,
+        anvil_lut: move init_alv,
         bookshelves: Map.new(),
         decorated_pots: Map.new(),
         conduits: Map.new(),
@@ -1078,6 +1189,9 @@ fn flush_conn(mut poll: std.sys.Poller, mut c: Conn) -> bool needs { std.sys.Pol
     if c.outbox.len() == 0 {
         return true
     }
+    if c.async_io {
+        return true
+    }
     if c.encrypted && c.outbox_enc_pos < c.outbox.len() {
         crimson.crypto_mc.Aes128Cfb8.encrypt_bytes_range(mut c.enc_tx, mut c.outbox, c.outbox_enc_pos, c.outbox.len())
         c.outbox_enc_pos = c.outbox.len()
@@ -1111,6 +1225,17 @@ fn flush_conn(mut poll: std.sys.Poller, mut c: Conn) -> bool needs { std.sys.Pol
     }
 }
 
+fn flush_or_dirty(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.sys.Poll, std.sys.Net } {
+    if c.async_io {
+        if !c.outbox_dirty {
+            c.outbox_dirty = true
+            s.outbox_dirty_fds.push(c.fd)
+        }
+    } else {
+        let _ = flush_conn(mut poll, mut c)
+    }
+}
+
 fn broadcast_play(mut s: Server, mut poll: std.sys.Poller, data: [u8], skip_fd: i32) needs { std.sys.Poll, std.sys.Net } {
     if data.len() == 0 { return }
     for i in 0..s.active_fds.len() {
@@ -1124,9 +1249,43 @@ fn broadcast_play(mut s: Server, mut poll: std.sys.Poller, data: [u8], skip_fd: 
                     other.closed = true
                 } else {
                     other.outbox.push_bytes(data)
-                    if !s.in_tick && !other.write_watched {
+                    if other.async_io {
+                        if !other.outbox_dirty {
+                            other.outbox_dirty = true
+                            s.outbox_dirty_fds.push(other.fd)
+                        }
+                    } else if !s.in_tick && !other.write_watched {
                         let _ = watch_client(mut poll, other.fd, true)
                         other.write_watched = true
+                    }
+                }
+            }
+            let _ = std.Vec.replace(mut s.conns, idx, .Some(move other)) ?? .None
+        }
+    }
+}
+
+fn broadcast_chunk_tracked(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: i32, cz: i32, data: [u8]) needs { std.sys.Poll, std.sys.Net } {
+    if data.len() == 0 { return }
+    for i in 0..s.active_fds.len() {
+        let fd = s.active_fds[i]
+        let idx = fd.to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(other) {
+            if other.state == .Play && other.dim == dim {
+                let dx = cx - other.center_cx
+                let dz = cz - other.center_cz
+                let adx = if dx < 0 { -dx } else { dx }
+                let adz = if dz < 0 { -dz } else { dz }
+                if adx <= other.view_dist && adz <= other.view_dist {
+                    other.outbox.push_bytes(data)
+                    if other.async_io {
+                        if !other.outbox_dirty {
+                            other.outbox_dirty = true
+                            s.outbox_dirty_fds.push(fd)
+                        }
+                    } else {
+                        let _ = flush_conn(mut poll, mut other)
                     }
                 }
             }
@@ -1151,7 +1310,12 @@ fn broadcast_dim(mut s: Server, mut poll: std.sys.Poller, dim: i32, data: [u8], 
                     other.closed = true
                 } else {
                     other.outbox.push_bytes(data)
-                    if !s.in_tick && !other.write_watched {
+                    if other.async_io {
+                        if !other.outbox_dirty {
+                            other.outbox_dirty = true
+                            s.outbox_dirty_fds.push(other.fd)
+                        }
+                    } else if !s.in_tick && !other.write_watched {
                         let _ = watch_client(mut poll, other.fd, true)
                         other.write_watched = true
                     }
@@ -1193,9 +1357,18 @@ fn notify_player_left(mut s: Server, mut poll: std.sys.Poller, eid: i32, uuid_hi
 
 fn drop_conn(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
     let idx = fd.to_u64()
+    let had_conn = false
+    let was_async = false
     if idx < s.conns.len() {
         let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
         if held is .Some(c) {
+            had_conn = true
+            was_async = c.async_io
+            if was_async && c.outbox.len() > 0u64 {
+                let fin = move c.outbox
+                c.outbox = std.bytes.Bytes.new()
+                s.pending_final_sends.push((fd, move fin))
+            }
             if c.state == .Play {
                 // Save player position, gamemode, health, inventory to playerdata/<uuid>.dat!
                 save_conn_playerdata(mut s, c)
@@ -1205,9 +1378,14 @@ fn drop_conn(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.P
             }
         }
     }
+    if !had_conn { return }
     remove_active_fd(mut s.active_fds, fd)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
-    close_fd(fd)
+    if was_async {
+        s.pending_close_fds.push(fd)
+    } else {
+        close_fd(fd)
+    }
 }
 
 fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener_fd: i32) needs { std.sys.Poll, std.sys.Net } {
@@ -1233,6 +1411,7 @@ fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener_fd: i32) needs {
         let nc = Conn.new(fd)
         nc.view_dist = s.cfg.view_distance
         nc.gamemode = s.cfg.default_gamemode
+        nc.async_io = s.async_io_enabled
         let _ = std.Vec.replace(mut s.conns, idx, .Some(move nc)) ?? .None
         s.active_fds.push(fd)
     }
@@ -1277,10 +1456,20 @@ fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, readable: bool, w
             }
         }
     }
-    if alive && (writable || c.outbox.len() > 0) {
-        if !flush_conn(mut poll, mut c) { alive = false }
+    if c.async_io {
+        if alive && (c.outbox.len() > 0u64 || c.pending_enable_enc) && !c.closed {
+            if !c.outbox_dirty {
+                c.outbox_dirty = true
+                s.outbox_dirty_fds.push(fd)
+            }
+        }
+        if c.closed { alive = false }
+    } else {
+        if alive && (writable || c.outbox.len() > 0) {
+            if !flush_conn(mut poll, mut c) { alive = false }
+        }
+        if c.closed && c.outbox.len() == 0 { alive = false }
     }
-    if c.closed && c.outbox.len() == 0 { alive = false }
 
     let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
     if !alive {
@@ -1399,6 +1588,10 @@ fn run_tick(
     struct_req_ch: std.sync.Channel<BgStructReq>,
     req_ch: std.sync.Channel<BgReq>,
     done_ch: std.sync.Channel<BgDone>,
+    io_tx0: std.sync.Channel<IoMsg>,
+    io_tx1: std.sync.Channel<IoMsg>,
+    io_tx2: std.sync.Channel<IoMsg>,
+    io_tx3: std.sync.Channel<IoMsg>,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks , PluginBridge} {
     let t0 = std.sys.Clock.now()
     s.in_tick = true
@@ -1492,7 +1685,7 @@ fn run_tick(
                 for di in 0u64..due_fns.len() {
                     let _ = run_datapack_fn(mut s, mut poll, mut c0, due_fns[di])
                 }
-                let _ = flush_conn(mut poll, mut c0)
+                flush_or_dirty(mut s, mut poll, mut c0)
                 let _ = std.Vec.replace(mut s.conns, idx0, .Some(move c0)) ?? .None
             }
         }
@@ -1806,7 +1999,7 @@ fn run_tick(
                         if !ph_near {
                             let pm = spawn_mob_world(mut s, mut poll, c.dim, crimson.sim.ENTITY_PHANTOM, c.x + 2.0, c.y + 20.0, c.z + 2.0, -1)
                             crimson.packets.write_add_entity(mut c.outbox, mut s.tx, c.compression_threshold, pm.eid, pm.uuid_hi, pm.uuid_lo, pm.kind, pm.x, pm.y, pm.z, pm.yaw, pm.pitch, 0, 0.0, 0.0, 0.0)
-                            let _ = flush_conn(mut poll, mut c)
+                            flush_or_dirty(mut s, mut poll, mut c)
                         }
                     }
                 }
@@ -1860,8 +2053,11 @@ fn run_tick(
         }
     }
     let tp_chk1 = std.sys.Clock.now()
-    if s.online_play > 0u64 {
+    if s.online_play > 0u64 && (s.chunk_dirty_fds.len() > 0u64 || s.decor_queue.len() > 0u64 || s.pending_terrain.len() > 0u64 || s.pending_lw.len() > 0u64) {
         pump_async_chunks(mut s, struct_req_ch, req_ch, done_ch)
+    }
+    if s.chunk_dirty_fds.len() > 0u64 {
+        flush_ready_chunks_all(mut s, mut poll)
     }
     if (s.tick_count % 20i64) == 2i64 {
         evict_far_ow_chunks(mut s)
@@ -1869,26 +2065,54 @@ fn run_tick(
 
     let tp_chk_ns2 = tp_chk_ns + (std.sys.Clock.now() - tp_chk1)
     let tp_net0 = std.sys.Clock.now()
-    // Build O(M) 128x128-block spatial hash for movers (eliminates O(P^2) MoverPkt scan!)
-    let mv_cell_head: Map<i64, i64> = Map.new()
+    // Pre-encode shared tick packets ONCE per tick instead of O(P) times!
+    let shared_tick_pkt = std.bytes.Bytes.with_capacity(64)
+    let bthr_tick = crimson.proto.COMPRESSION_THRESHOLD
+    if send_time {
+        crimson.packets.write_set_time(mut shared_tick_pkt, mut s.tx, bthr_tick, s.tick_count, s.day_time)
+    }
+    if send_ka {
+        crimson.packets.write_keep_alive(mut shared_tick_pkt, mut s.tx, bthr_tick, s.tick_count)
+    }
+    // 32x32 cell-aggregated mover batching: turns O(P^2) per-mover push_bytes into O(P) bulk memcpys!
+    let mv_cell_idx_map: Map<i64, u64> = Map.new()
+    let mv_cell_bufs: Vec<std.bytes.Bytes> = []
+    let mv_cell_head: Vec<i64> = []
     let mv_cell_next: Vec<i64> = Vec.with_capacity(movers.len())
     let mv_fd: Vec<i32> = Vec.with_capacity(movers.len())
-    let mv_dim: Vec<i32> = Vec.with_capacity(movers.len())
     let mv_x: Vec<f64> = Vec.with_capacity(movers.len())
     let mv_z: Vec<f64> = Vec.with_capacity(movers.len())
+    let mv_off_s: Vec<u64> = Vec.with_capacity(movers.len())
+    let mv_off_e: Vec<u64> = Vec.with_capacity(movers.len())
+    let mv_by_fd: Map<i32, u64> = Map.new()
     for mi in 0..movers.len() {
         let mv = movers[mi]
         mv_fd.push(mv.fd)
-        mv_dim.push(mv.dim)
         mv_x.push(mv.x)
         mv_z.push(mv.z)
-        let mck = crimson.chunk.chunk_key(
-            crimson.chunk.floor_div(floor_coord(mv.x), 128),
-            crimson.chunk.floor_div(floor_coord(mv.z), 128),
+        let mck = dim_cell_key64(
+            mv.dim,
+            crimson.chunk.floor_div(floor_coord(mv.x), 32),
+            crimson.chunk.floor_div(floor_coord(mv.z), 32),
         )
-        let prev_mv = mv_cell_head.get(mck) ?? -1i64
-        mv_cell_next.push(prev_mv)
-        mv_cell_head.insert(mck, mi.to_i64())
+        let existing_ci = mv_cell_idx_map.get(mck) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+        let ci: u64 = if existing_ci != 0xFFFF_FFFF_FFFF_FFFFu64 {
+            existing_ci
+        } else {
+            let nci = mv_cell_bufs.len()
+            mv_cell_idx_map.insert(mck, nci)
+            mv_cell_bufs.push(std.bytes.Bytes.with_capacity(256))
+            mv_cell_head.push(-1i64)
+            nci
+        }
+        let s0 = mv_cell_bufs[ci].len()
+        mv_cell_bufs[ci].push_bytes(mv.data.view_of())
+        let e0 = mv_cell_bufs[ci].len()
+        mv_off_s.push(s0)
+        mv_off_e.push(e0)
+        mv_cell_next.push(mv_cell_head[ci])
+        mv_cell_head[ci] = mi.to_i64()
+        mv_by_fd.insert(mv.fd, mi)
     }
     let dead_fds: Vec<i32> = []
     for i in 0..s.active_fds.len() {
@@ -1898,43 +2122,80 @@ fn run_tick(
         let .Some(c) = held else { continue }
         let ok = true
         if c.state == .Play {
-            if send_time {
-                crimson.packets.write_set_time(mut c.outbox, mut s.tx, c.compression_threshold, s.tick_count, s.day_time)
-            }
-            if send_ka {
-                crimson.packets.write_keep_alive(mut c.outbox, mut s.tx, c.compression_threshold, s.tick_count)
+            if shared_tick_pkt.len() > 0u64 {
+                c.outbox.push_bytes(shared_tick_pkt.view_of())
             }
             if movers.len() > 0u64 {
-                let ccx128 = crimson.chunk.floor_div(floor_coord(c.x), 128)
-                let ccz128 = crimson.chunk.floor_div(floor_coord(c.z), 128)
-                for ox in (-1i32)..=1i32 {
-                    for oz in (-1i32)..=1i32 {
-                        let cur_mv = mv_cell_head.get(crimson.chunk.chunk_key(ccx128 + ox, ccz128 + oz)) ?? -1i64
-                        while cur_mv >= 0i64 {
-                            let mi = cur_mv.to_u64()
-                            if mv_fd[mi] != fd && mv_dim[mi] == c.dim {
-                                let mdx = mv_x[mi] - c.x
-                                let mdz = mv_z[mi] - c.z
-                                if mdx * mdx + mdz * mdz <= 16384.0 {
-                                    c.outbox.push_bytes(movers[mi].data.view_of())
+                let ccx32 = crimson.chunk.floor_div(floor_coord(c.x), 32)
+                let ccz32 = crimson.chunk.floor_div(floor_coord(c.z), 32)
+                for ox in (-4i32)..=4i32 {
+                    let ncx = ccx32 + ox
+                    let bx0 = (ncx * 32).to_f64()
+                    let bx1 = bx0 + 32.0
+                    let min_dx = if c.x < bx0 { bx0 - c.x } else if c.x > bx1 { c.x - bx1 } else { 0.0 }
+                    if min_dx > 128.0 { continue }
+                    let dxa = if c.x > bx0 { c.x - bx0 } else { bx0 - c.x }
+                    let dxb = if c.x > bx1 { c.x - bx1 } else { bx1 - c.x }
+                    let max_dx = if dxa > dxb { dxa } else { dxb }
+                    for oz in (-4i32)..=4i32 {
+                        let ncz = ccz32 + oz
+                        let ckey = dim_cell_key64(c.dim, ncx, ncz)
+                        let ci = mv_cell_idx_map.get(ckey) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+                        if ci == 0xFFFF_FFFF_FFFF_FFFFu64 { continue }
+                        if ox == 0 && oz == 0 {
+                            let cb = mv_cell_bufs[ci].view_of()
+                            let my_mi = mv_by_fd.get(fd) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+                            if my_mi != 0xFFFF_FFFF_FFFF_FFFFu64 {
+                                let s0 = mv_off_s[my_mi]
+                                let e0 = mv_off_e[my_mi]
+                                if s0 > 0u64 { c.outbox.push_bytes(cb[0u64..s0]) }
+                                if e0 < cb.len() { c.outbox.push_bytes(cb[e0..cb.len()]) }
+                            } else {
+                                c.outbox.push_bytes(cb)
+                            }
+                        } else {
+                            let bz0 = (ncz * 32).to_f64()
+                            let bz1 = bz0 + 32.0
+                            let min_dz = if c.z < bz0 { bz0 - c.z } else if c.z > bz1 { c.z - bz1 } else { 0.0 }
+                            if min_dx * min_dx + min_dz * min_dz > 16384.0 { continue }
+                            let dza = if c.z > bz0 { c.z - bz0 } else { bz0 - c.z }
+                            let dzb = if c.z > bz1 { c.z - bz1 } else { bz1 - c.z }
+                            let max_dz = if dza > dzb { dza } else { dzb }
+                            if max_dx * max_dx + max_dz * max_dz <= 16384.0 {
+                                c.outbox.push_bytes(mv_cell_bufs[ci].view_of())
+                            } else {
+                                let cur_mv = mv_cell_head[ci]
+                                while cur_mv >= 0i64 {
+                                    let mi = cur_mv.to_u64()
+                                    if mv_fd[mi] != fd {
+                                        let mdx = mv_x[mi] - c.x
+                                        let mdz = mv_z[mi] - c.z
+                                        if mdx * mdx + mdz * mdz <= 16384.0 {
+                                            c.outbox.push_bytes(movers[mi].data.view_of())
+                                        }
+                                    }
+                                    cur_mv = mv_cell_next[mi]
                                 }
                             }
-                            cur_mv = mv_cell_next[mi]
                         }
                     }
                 }
             }
-            if !c.awaiting_batch_ack && c.queue_head < c.chunk_queue.len() {
+            if !c.awaiting_batch_ack && c.queue_len > 0u64 && c.dim != crimson.sim.DIM_OVERWORLD {
                 let b = c.chunks_per_tick.to_u64()
                 let batch = if b < 4 { 4 } else if b > 24 { 24 } else { b }
                 send_chunk_batch_ready(mut s, mut c, batch)
             }
             if c.closed || c.outbox.len() > MAX_CLIENT_OUTBOX {
                 ok = false
-            } else if c.outbox.len() > 0 {
-                ok = flush_conn(mut poll, mut c)
-                if ok && c.outbox.len() > MAX_CLIENT_OUTBOX {
-                    ok = false
+            } else if c.outbox.len() > 0u64 || c.pending_enable_enc {
+                if c.async_io {
+                    flush_conn_io(mut c, io_tx0, io_tx1, io_tx2, io_tx3)
+                } else {
+                    ok = flush_conn(mut poll, mut c)
+                    if ok && c.outbox.len() > MAX_CLIENT_OUTBOX {
+                        ok = false
+                    }
                 }
             }
         }
@@ -1944,6 +2205,7 @@ fn run_tick(
     for i in 0..dead_fds.len() {
         drop_conn(mut s, mut poll, dead_fds[i])
     }
+    flush_io_queues(mut s, io_tx0, io_tx1, io_tx2, io_tx3)
     s.in_tick = false
 
     // Periodic autosave (every 30s)
@@ -2056,7 +2318,14 @@ fn disconnect_all_for_shutdown(mut s: Server, mut poll: std.sys.Poller, reason: 
         if held is .Some(c) {
             if c.state == .Play {
                 crimson.packets.write_play_disconnect(mut c.outbox, mut s.tx, c.compression_threshold, reason)
-                let _ = flush_conn(mut poll, mut c)
+                if c.async_io {
+                    if !c.outbox_dirty {
+                        c.outbox_dirty = true
+                        s.outbox_dirty_fds.push(fd)
+                    }
+                } else {
+                    let _ = flush_conn(mut poll, mut c)
+                }
             }
             let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
         }
@@ -2092,36 +2361,68 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
     let wdir_init = cfg.world_dir
     crimson.persist.ensure_world_dirs(wdir_init)
 
-    let raw_burst = crimson.registries.load_config_burst()?
-    let tables = crimson.blocks.BlockTables.load()?
-    let survival = crimson.survival.SurvivalTables.load()?
+    // Read level.dat FIRST (takes <1ms) so seed is exact before worldgen tables initialize!
+    let pre_isc = std.compress.deflate.InflateScratch.new()
+    let pre_ibuf: Vec<u8> = Vec.with_capacity(4096)
+    let lvl_opt = crimson.persist.load_level(wdir_init, mut pre_isc, mut pre_ibuf)
+    let had_level = lvl_opt is .Some(_)
+    if lvl_opt is .Some(lv0) {
+        cfg.seed = lv0.seed
+    }
+    let boot_seed = cfg.seed
+    let boot_lt = cfg.level_type
+
+    // Parallelize config burst compression + BlockTables + SurvivalTables + SpawnFinder!
+    let cb_opt: Option<std.bytes.Bytes> = .None
+    let tb_opt: Option<crimson.blocks.BlockTables> = .None
+    let sv_opt: Option<crimson.survival.SurvivalTables> = .None
+    let sp_x_init: i32 = 0
+    let sp_z_init: i32 = 0
+    scope(max_concurrency = 4) {
+        let t_cb = fork {
+            let rb = try { crimson.registries.load_config_burst()? } catch { _ => std.bytes.Bytes.new() }
+            let tx_c = crimson.packets.PacketTx.new()
+            crimson.proto.reframe_uncompressed_burst(rb, crimson.proto.COMPRESSION_THRESHOLD, mut tx_c.cs, mut tx_c.cbuf)
+        }
+        let t_tb = fork { try { crimson.blocks.BlockTables.load()? } catch { _ => crimson.blocks.BlockTables { state_flags: [], item_to_state: [] } } }
+        let t_sv = fork {
+            let r: Option<crimson.survival.SurvivalTables> = try { .Some(crimson.survival.SurvivalTables.load()?) } catch { _ => .None }
+            move r
+        }
+        let t_sp = fork {
+            if !had_level {
+                let sp = crimson.ws_spawn_chunks.find_overworld_spawn_with_type(boot_seed, boot_lt)
+                BootSpawnXZ { x: sp.x, z: sp.z }
+            } else { BootSpawnXZ { x: 0i32, z: 0i32 } }
+        }
+        cb_opt = .Some(std.tasks.Task.join_ok(move t_cb))
+        tb_opt = .Some(std.tasks.Task.join_ok(move t_tb))
+        sv_opt = std.tasks.Task.join_ok(move t_sv)
+        let sxz = std.tasks.Task.join_ok(move t_sp)
+        sp_x_init = sxz.x
+        sp_z_init = sxz.z
+    }
+    let .Some(comp_burst) = move cb_opt else { return false }
+    let .Some(tables) = move tb_opt else { return false }
+    let .Some(survival) = move sv_opt else { return false }
     let tx = crimson.packets.PacketTx.new()
-    let comp_burst = crimson.proto.reframe_uncompressed_burst(raw_burst, crimson.proto.COMPRESSION_THRESHOLD, mut tx.cs, mut tx.cbuf)
 
     let s = Server.new(move cfg, move comp_burst, move tables, move survival, move tx)
 
-    // Load world/level.dat if it exists
-    let had_level = false
     // Sync initial difficulty from server.properties into ServerState
     let dstr = if s.cfg.difficulty == 0 { "peaceful" } else if s.cfg.difficulty == 1 { "easy" } else if s.cfg.difficulty == 3 { "hard" } else { "normal" }
     s.srv_state.difficulty.clear()
     for di in 0..dstr.len() { s.srv_state.difficulty.push(dstr.byte(di)) }
 
-    if crimson.persist.load_level(s.cfg.world_dir, mut s.rx_isc, mut s.rx_ibuf) is .Some(lvl) {
-        had_level = true
-        if lvl.seed != s.world_seed {
-            s.world_seed = lvl.seed
-            s.worldgen = crimson.worldgen.Generator.new_with_type(s.world_seed, s.cfg.level_type)
-            s.wg_pipe = crimson.worldgen_pipeline.WorldgenPipeline.new_parallel_with_type(s.world_seed, s.cfg.level_type)
-        }
+    if lvl_opt is .Some(lvl) {
         s.tick_count = lvl.game_time
         s.day_time = lvl.day_time
         s.spawn_x = lvl.spawn_x
         s.spawn_y = lvl.spawn_y
         s.spawn_z = lvl.spawn_z
-        let dstr = if lvl.difficulty == 0 { "peaceful" } else if lvl.difficulty == 1 { "easy" } else if lvl.difficulty == 3 { "hard" } else { "normal" }
+        let dstr_l = if lvl.difficulty == 0 { "peaceful" } else if lvl.difficulty == 1 { "easy" } else if lvl.difficulty == 3 { "hard" } else { "normal" }
         let dbytes: Vec<u8> = []
-        for di in 0..dstr.len() { dbytes.push(dstr.byte(di)) }
+        for di in 0..dstr_l.len() { dbytes.push(dstr_l.byte(di)) }
         s.srv_state.difficulty = dbytes
         s.srv_state.raining = lvl.raining
         s.srv_state.rain_level = if lvl.raining { 1.0f32 } else { 0.0f32 }
@@ -2132,6 +2433,9 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
             s.srv_state.border.lerp_from = lvl.border_size
             s.srv_state.border.lerp_to = lvl.border_size
         }
+    } else {
+        s.spawn_x = sp_x_init
+        s.spawn_z = sp_z_init
     }
 
     // Load saved chests & furnaces
@@ -2150,25 +2454,19 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
         })
     }
 
-    // Exact MC 26.4.1 NoiseSpawnFinder for fresh worlds!
-    if !had_level {
-        let sp = crimson.ws_spawn_chunks.find_overworld_spawn_with_type(s.world_seed, s.cfg.level_type)
-        s.spawn_x = sp.x
-        s.spawn_z = sp.z
-    }
     let scx = crimson.chunk.floor_div(s.spawn_x, 16)
     let scz = crimson.chunk.floor_div(s.spawn_z, 16)
     let _ = s.tickets.add_with_radius(crimson.ws_spawn_chunks.TT_FORCED, scx, scz, 2)
-    // Pre-warm 3x3 spawn chunks in parallel for instant 9-chunk login & zero spawn decor_locked contention
-    let spawn_keys: Vec<i64> = Vec.with_capacity(9)
-    for dz in (-1i32)..=1i32 {
-        for dx in (-1i32)..=1i32 {
-            spawn_keys.push(crimson.chunk.chunk_key(scx + dx, scz + dz))
-        }
-    }
-    pregen_overworld_parallel(mut s, spawn_keys)
+    // Fast sub-250ms boot: compute exact spawn_y from 1 center terrain chunk (~8ms) and warm 3x3 async on bg workers!
     if !had_level {
-        s.spawn_y = surface_y_at(mut s, s.spawn_x, s.spawn_z) + 1
+        s.worldgen.generate_into(scx, scz, mut s.gen_buf)
+        let ch0 = crimson.chunk.Chunk.from_gen_undecorated(s.gen_buf)
+        let slx = crimson.chunk.floor_mod(s.spawn_x, 16).to_u64()
+        let slz = crimson.chunk.floor_mod(s.spawn_z, 16).to_u64()
+        let top0 = if ch0.surface_hm.len() == 256u64 { ch0.surface_hm[slz * 16u64 + slx] + crimson.chunk.MIN_Y } else { 80 }
+        let sy0 = if s.cfg.level_type == crimson.wg_density.LEVEL_FLAT { top0 } else if top0 < crimson.chunk.SEA_LEVEL { crimson.chunk.SEA_LEVEL + 1 } else { top0 }
+        s.spawn_y = sy0 + 1
+        s.chunks.insert(crimson.chunk.chunk_key(scx, scz), move ch0)
     }
 
     let l_opt: Option<std.os.Fd> = try {
@@ -2295,32 +2593,10 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
         s.stdin_active = true
     }
 
-    let bg_wg_opt: Option<crimson.worldgen.Generator> = .None
-    let bg_fctx_opt: Option<crimson.feat_core.FeatCtx> = .None
-    let bg_wp_opt: Option<crimson.worldgen_pipeline.WorldgenPipeline> = .None
-    let bg_seed = s.world_seed
-    let bg_lt = s.cfg.level_type
-    scope(max_concurrency = 3) {
-        let t_bwg = fork { crimson.worldgen.Generator.new_with_type(bg_seed, bg_lt) }
-        let t_bfc = fork {
-            let ft = crimson.feat_tables.FeatTables.load("data/feat_data.bin")
-            let bt = crimson.wg_biomes.BiomeTables.load("data/wg_rtree.bin")
-            crimson.feat_core.FeatCtx.new(move ft, move bt)
-        }
-        let t_bwp = fork { crimson.worldgen_pipeline.WorldgenPipeline.new_parallel_with_type(bg_seed, bg_lt) }
-        bg_wg_opt = .Some(std.tasks.Task.join_ok(move t_bwg))
-        bg_fctx_opt = .Some(std.tasks.Task.join_ok(move t_bfc))
-        bg_wp_opt = .Some(std.tasks.Task.join_ok(move t_bwp))
-    }
-    let .Some(bg_wg) = move bg_wg_opt else {
-        return false
-    }
-    let .Some(bg_fctx) = move bg_fctx_opt else {
-        return false
-    }
-    let .Some(bg_wp) = move bg_wp_opt else {
-        return false
-    }
+    // Clone already-parsed worldgen tables in-memory (~3ms) instead of re-parsing 15MB from disk!
+    let bg_wg = s.worldgen.clone()
+    let bg_fctx = s.wg_pipe.fctx.clone()
+    let bg_wp = crimson.worldgen_pipeline.WorldgenPipeline.clone_for_bg(s.wg_pipe)
     let pl_cnt = load_plugins_dir(mut s, mut poll)
     if pl_cnt > 0u64 {
         log_line("[crimson] Active plugins: ${format_plugins_list(s)}")
@@ -2345,8 +2621,14 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
     let struct_req_ch = std.sync.Channel.unbounded<BgStructReq>()
     let req_ch = std.sync.Channel.unbounded<BgReq>()
     let done_ch = std.sync.Channel.unbounded<BgDone>()
+    let io_tx0 = std.sync.Channel.unbounded<IoMsg>()
+    let io_tx1 = std.sync.Channel.unbounded<IoMsg>()
+    let io_tx2 = std.sync.Channel.unbounded<IoMsg>()
+    let io_tx3 = std.sync.Channel.unbounded<IoMsg>()
+    let io_dead_ch = std.sync.Channel.unbounded<i32>()
+    s.async_io_enabled = true
 
-    scope(max_concurrency = 9) {
+    scope(max_concurrency = 13) {
         let ws = fork { bg_struct_worker(bg_wg, wp_ch, struct_req_ch, req_ch, done_ch) }
         let bg_rt_lut = s.rt_states.tickable_lut.clone()
         let w0 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
@@ -2356,6 +2638,23 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
         let w4 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
         let w5 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
         let w6 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
+        let io0 = fork { io_writer_worker(io_tx0, io_dead_ch) }
+        let io1 = fork { io_writer_worker(io_tx1, io_dead_ch) }
+        let io2 = fork { io_writer_worker(io_tx2, io_dead_ch) }
+        let io3 = fork { io_writer_worker(io_tx3, io_dead_ch) }
+
+        // Kick off non-blocking background warm-up of 5x5 spawn terrain while already accepting connections!
+        for sdz in (-2i32)..=2i32 {
+            for sdx in (-2i32)..=2i32 {
+                let sk = crimson.chunk.chunk_key(scx + sdx, scz + sdz)
+                if !(s.chunks.get_view(sk) is .Some(_)) && !s.pending_terrain.contains(sk) {
+                    if !try_load_ow_cached(mut s, scx + sdx, scz + sdz, crimson.proto.COMPRESSION_THRESHOLD) {
+                        s.pending_terrain.insert(sk)
+                        let _ = std.sync.Channel.send(struct_req_ch, .CheckTerrain { key: sk })
+                    }
+                }
+            }
+        }
 
         while s.running {
             let now = std.sys.Clock.now()
@@ -2370,10 +2669,12 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
             let _ = try {
                 std.sys.Poll.wait(mut poll, mut ready, .Some(poll_ns))?
             } catch { _ => 0u64 }
+            drain_io_dead(mut s, mut poll, io_dead_ch)
             let drained = drain_bg_chunks(mut s, done_ch)
             if drained > 0u64 && s.online_play > 0u64 {
                 pump_async_chunks(mut s, struct_req_ch, req_ch, done_ch)
                 flush_ready_chunks_all(mut s, mut poll)
+                flush_io_queues(mut s, io_tx0, io_tx1, io_tx2, io_tx3)
             }
             for i in 0..ready.len() {
                 let ev = ready[i]
@@ -2409,9 +2710,10 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
                     on_client(mut s, mut poll, fd, ev.readable, ev.writable, ev.hangup || ev.error)
                 }
             }
+            flush_io_queues(mut s, io_tx0, io_tx1, io_tx2, io_tx3)
             let after = std.sys.Clock.now()
             if after >= next_tick {
-                run_tick(mut s, mut poll, struct_req_ch, req_ch, done_ch)
+                run_tick(mut s, mut poll, struct_req_ch, req_ch, done_ch, io_tx0, io_tx1, io_tx2, io_tx3)
                 next_tick = next_tick + TICK_NS
                 if next_tick + TICK_NS < after {
                     next_tick = after + TICK_NS
@@ -2419,6 +2721,19 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
             }
         }
 
+        flush_io_queues(mut s, io_tx0, io_tx1, io_tx2, io_tx3)
+        let _ = std.sync.Channel.send(io_tx0, .Shutdown)
+        let _ = std.sync.Channel.send(io_tx1, .Shutdown)
+        let _ = std.sync.Channel.send(io_tx2, .Shutdown)
+        let _ = std.sync.Channel.send(io_tx3, .Shutdown)
+        std.sync.Channel.close(io_tx0)
+        std.sync.Channel.close(io_tx1)
+        std.sync.Channel.close(io_tx2)
+        std.sync.Channel.close(io_tx3)
+        std.tasks.Task.join_ok(move io0)
+        std.tasks.Task.join_ok(move io1)
+        std.tasks.Task.join_ok(move io2)
+        std.tasks.Task.join_ok(move io3)
         std.sync.Channel.close(struct_req_ch)
         std.tasks.Task.join_ok(move ws)
         std.sync.Channel.close(req_ch)
@@ -2430,11 +2745,17 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
         std.tasks.Task.join_ok(move w5)
         std.tasks.Task.join_ok(move w6)
     }
+    s.async_io_enabled = false
     let _ = drain_bg_chunks(mut s, done_ch)
     std.sync.Channel.release(move wp_ch)
     std.sync.Channel.release(move struct_req_ch)
     std.sync.Channel.release(move req_ch)
     std.sync.Channel.release(move done_ch)
+    std.sync.Channel.release(move io_tx0)
+    std.sync.Channel.release(move io_tx1)
+    std.sync.Channel.release(move io_tx2)
+    std.sync.Channel.release(move io_tx3)
+    std.sync.Channel.release(move io_dead_ch)
 
     for ci in 0u64..s.conns.len() {
         let held_c = std.Vec.replace(mut s.conns, ci, .None) ?? .None
@@ -2459,3 +2780,9 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
     }
     want_restart
 }
+
+
+
+
+
+
