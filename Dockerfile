@@ -2,7 +2,7 @@
 # Copyright 2026 Kenn
 #
 # Multi-stage clean-room build for Crimson (pure native Blood server) + standalone crimson-bedrock plugin.
-# Stage 1 (mc-data) uses JDK 25 ONLY at build time to compile runtime tables from official MC 26.4.1 server.jar.
+# Stage 2 (mc-data) uses JDK 25 ONLY at build time to compile runtime tables from official MC 26.4.1 server.jar.
 # Final `prod` stage contains ZERO Java runtime.
 
 # ---- Stage 1: Fetch standalone crimson-bedrock plugin repo ----
@@ -36,9 +36,10 @@ COPY --from=bedrock-src /bedrock-src/Cargo.toml /bedrock-src/Cargo.lock* ./
 COPY --from=bedrock-src /bedrock-src/src ./src
 RUN cargo build --release
 
-# ---- Stage 4: Pure native Blood v0.0.20 Crimson server builder ----
-FROM debian:bookworm-slim AS blood-builder
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+# ---- Stage 4: Pure native Blood v0.0.20 Crimson server builder (Clang 18 + LLD) ----
+FROM ubuntu:24.04 AS blood-builder
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang lld libc6-dev && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
     && sh install.sh --version 0.0.20 \
     && rm -f install.sh
@@ -50,12 +51,13 @@ COPY pkgs/ ./pkgs/
 COPY src/ ./src/
 COPY --from=mc-data /build/src/worldgen/wg_density_gen.blood ./src/worldgen/wg_density_gen.blood
 COPY --from=mc-data /build/src/worldgen/wg_surface_rules_gen.blood ./src/worldgen/wg_surface_rules_gen.blood
-RUN blood build --release
+RUN blood build --release --opt=3
 
 # ---- Stage 5: Minimal pure-native production runtime (ZERO Java!) ----
-FROM debian:bookworm-slim AS prod
+FROM ubuntu:24.04 AS prod
+ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl libssl3 zlib1g tzdata \
+      ca-certificates curl libssl3t64 zlib1g tzdata \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /data
 COPY --from=blood-builder /build/crimson /opt/crimson/crimson
