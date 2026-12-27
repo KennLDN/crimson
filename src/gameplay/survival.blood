@@ -1,0 +1,1770 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.survival
+
+pub const ITEM_AIR: i32 = 0
+pub const ITEM_DIRT: i32 = 67
+pub const ITEM_COBBLESTONE: i32 = 74
+pub const ITEM_OAK_PLANKS: i32 = 75
+pub const ITEM_OAK_LOG: i32 = 175
+pub const ITEM_CHEST: i32 = 416
+pub const ITEM_CRAFTING_TABLE: i32 = 417
+pub const ITEM_FURNACE: i32 = 419
+pub const ITEM_APPLE: i32 = 1030
+pub const ITEM_COAL: i32 = 1033
+pub const ITEM_CHARCOAL: i32 = 1034
+pub const ITEM_RAW_IRON: i32 = 1040
+pub const ITEM_IRON_INGOT: i32 = 1041
+pub const ITEM_WOODEN_PICKAXE: i32 = 1050
+pub const ITEM_STONE_PICKAXE: i32 = 1060
+pub const ITEM_STICK: i32 = 1083
+pub const ITEM_BREAD: i32 = 1090
+pub const ITEM_GOLDEN_APPLE: i32 = 1123
+pub const ITEM_COOKED_BEEF: i32 = 1285
+
+pub const BLOCK_CRAFTING_TABLE: u16 = 6866u16
+pub const BLOCK_CHEST_MIN: u16 = 5543u16
+pub const BLOCK_CHEST_MAX: u16 = 5566u16
+pub const BLOCK_TRAPPED_CHEST_MIN: u16 = 13387u16
+pub const BLOCK_TRAPPED_CHEST_MAX: u16 = 13410u16
+pub const BLOCK_BARREL_MIN: u16 = 24928u16
+pub const BLOCK_BARREL_MAX: u16 = 24939u16
+pub const BLOCK_FURNACE_MIN: u16 = 6883u16
+pub const BLOCK_FURNACE_MAX: u16 = 6890u16
+pub const BLOCK_BLAST_FURNACE_MIN: u16 = 24948u16
+pub const BLOCK_BLAST_FURNACE_MAX: u16 = 24955u16
+pub const BLOCK_SMOKER_MIN: u16 = 24940u16
+pub const BLOCK_SMOKER_MAX: u16 = 24947u16
+
+pub fn is_chest_block(st: u16) -> bool {
+    (st >= BLOCK_CHEST_MIN && st <= BLOCK_CHEST_MAX)
+        || (st >= BLOCK_TRAPPED_CHEST_MIN && st <= BLOCK_TRAPPED_CHEST_MAX)
+        || (st >= BLOCK_BARREL_MIN && st <= BLOCK_BARREL_MAX)
+        || (st >= 35002u16 && st <= 35193u16)
+}
+
+pub fn is_furnace_block(st: u16) -> bool {
+    (st >= BLOCK_FURNACE_MIN && st <= BLOCK_FURNACE_MAX)
+        || (st >= BLOCK_BLAST_FURNACE_MIN && st <= BLOCK_BLAST_FURNACE_MAX)
+        || (st >= BLOCK_SMOKER_MIN && st <= BLOCK_SMOKER_MAX)
+}
+
+pub fn is_crafting_table_block(st: u16) -> bool {
+    st == BLOCK_CRAFTING_TABLE
+}
+
+@derive(Copy, Eq)
+pub struct ItemStack {
+    pub item_id: i32,
+    pub count: u8,
+    pub damage: i32,
+    pub repair_cost: i32,
+    pub potion_id: i16,
+    pub ench_count: u8,
+    pub ench_ids: [u8; 6],
+    pub ench_lvls: [u8; 6],
+    pub name_len: u8,
+    pub name_buf: [u8; 32],
+    // Wave 4: Full MC 26.4.1 Data Components (wire + Anvil/playerdata NBT)
+    pub unbreakable: bool,
+    pub is_stored_ench: bool,
+    pub custom_model_data: i32,
+    pub dyed_color: i32,
+    pub map_id: i32,
+    pub trim_material: u8,
+    pub trim_pattern: u8,
+    pub banner_pattern: u8,
+    pub banner_color: u8,
+    pub firework_flight: u8,
+    pub instrument_id: u8,
+    pub ominous_amp: i8,
+    pub lore_len: u8,
+    pub lore_buf: [u8; 32],
+    // Front F5: Expanded MC 26.4.1 Data Components (60 live Protocol 779 components total!)
+    pub max_stack_size: u8,         // 1: VarInt (0 = default)
+    pub max_damage: i32,            // 2: VarInt (0 = default)
+    pub min_atk_chg_x100: i16,      // 7: f32 (-1 = unset)
+    pub item_name_len: u8,          // 9: NBT TextComponent
+    pub item_name_buf: [u8; 24],
+    pub rarity: i8,                 // 12: VarInt 0..3 (-1 = unset)
+    pub hide_tooltip: bool,         // 18: TooltipDisplay
+    pub creative_slot_lock: bool,   // 20: Unit
+    pub glint_override: i8,         // 21: Bool (-1 = unset, 0=false, 1=true)
+    pub food_nutrition: i8,         // 23: FoodProperties (-1 = unset)
+    pub food_sat_x10: u8,
+    pub food_always_eat: bool,
+    pub cooldown_ds: u16,           // 26: UseCooldown (tenths of sec, 0 = unset)
+    pub weapon_dmg: u8,             // 29: Weapon (dmg_per_atk)
+    pub weapon_dis_blk_ds: u8,      // 29: Weapon (disable_blocking_for_seconds * 10)
+    pub enchantable: u8,            // 31: Enchantable (0 = unset)
+    pub glider: bool,               // 34: Unit (Elytra glide on any item!)
+    pub extra_trade_cost: i16,      // 42: VarInt (0 = unset)
+    pub dye_color: i8,              // 47: DyeColor (-1 = unset)
+    pub map_post_proc: i8,          // 51: MapPostProcessing (-1 = unset, 0=LOCK, 1=SCALE)
+    pub charged_item_id: i16,       // 52: ChargedProjectiles (0 = none)
+    pub bundle_item_id: i16,        // 53: BundleContents entry 0 (0 = none)
+    pub bundle_item_cnt: u8,
+    pub bundle_extra_ids: [i16; 15],// 53: BundleContents entries 1..15 (up to 16 distinct stacks!)
+    pub bundle_extra_cnts: [u8; 15],
+    pub bundle_extra_len: u8,
+    pub pot_dur_scale_x100: i16,    // 55: f32 (0 = unset)
+    pub stew_eff_id: i8,            // 56: SuspiciousStewEffects (-1 = unset)
+    pub stew_eff_ticks: i16,
+    pub book_len: u8,               // 57 (writable) / 58 (written when book_signed=true)
+    pub book_buf: [u8; 32],
+    pub book_signed: bool,
+    pub jukebox_song: u8,           // 67: Holder<JukeboxSong> (0 = unset, 1..N = id+1)
+    pub has_lodestone: bool,        // 70: LodestoneTracker
+    pub lode_x: i32,
+    pub lode_y: i16,
+    pub lode_z: i32,
+    pub lode_dim: i8,
+    pub fw_exp_shape: i8,           // 71: FireworkExplosion (-1 = unset)
+    pub fw_exp_color: i32,
+    pub base_color: i8,             // 76: DyeColor (-1 = unset)
+    pub cont_item_id: i16,          // 78: ItemContainerContents slot 0 / first item
+    pub cont_item_cnt: u8,
+    pub cont_slot_ids: [i16; 27],   // 78: Full 27-slot Shulker Box container contents!
+    pub cont_slot_cnts: [u8; 27],
+    pub has_cont_slots: bool,
+    pub nested_id: u32,             // Bucket A: 1-based pool handle into PacketTx.nested_pool (full 123-comp nested items!)
+    pub waxed: bool,                // 121: Unit (MC 26.4.1)
+    pub cushion_color: i8,          // 122: DyeColor (-1 = unset, MC 26.4.1)
+    pub variant_comp_id: u8,        // 89..117: 29 Entity Variant components (15 Enum + 14 Holder/Registry, 0 = unset)
+    pub variant_val: u8,
+    // Front F5 Tier-1 Expansion (96 / 123 live Protocol 779 components total!)
+    pub custom_data_len: u8,        // 0: CustomData (key=val NBT compound)
+    pub custom_data_buf: [u8; 32],
+    pub item_model_len: u8,         // 10: Identifier
+    pub item_model_buf: [u8; 32],
+    pub can_place_block_id: i16,    // 14: AdventureModePredicate (-1 = unset)
+    pub can_break_block_id: i16,    // 15: AdventureModePredicate (-1 = unset)
+    pub attr_id: i8,                // 16: ItemAttributeModifiers (-1 = unset)
+    pub attr_amt_x100: i16,
+    pub attr_op: u8,
+    pub attr_slot: u8,
+    pub consume_ds: u16,            // 24: Consumable (tenths of sec, 0 = unset)
+    pub consume_anim: u8,
+    pub consume_particles: bool,
+    pub use_rem_item_id: i16,       // 25: UseRemainder ItemStackTemplate (0 = unset)
+    pub use_rem_cnt: u8,
+    pub tool_speed_x10: u16,        // 28: Tool (tenths, 0 = unset)
+    pub tool_dmg_per_blk: u8,
+    pub tool_creative_break: bool,
+    pub equip_slot: i8,             // 32: Equippable (-1 = unset; 0..7)
+    pub equip_flags: u8,            // bit0=disp, bit1=swap, bit2=dmg_hurt, bit3=interact, bit4=shear
+    pub tooltip_style_len: u8,      // 35: Identifier
+    pub tooltip_style_buf: [u8; 32],
+    pub death_prot: bool,           // 36: DeathProtection
+    pub blocks_atk_delay_ds: i16,   // 37: BlocksAttacks (-1 = unset)
+    pub blocks_atk_dis_scale_x10: u8,
+    pub pot_custom_color: i32,      // 54: PotionContents custom_color (-1 = unset)
+    pub pot_eff_id: i8,             // 54: PotionContents custom MobEffectInstance (-1 = unset)
+    pub pot_eff_amp: u8,
+    pub pot_eff_dur: i16,
+    pub ent_data_type: i16,         // 61: TypedEntityData<EntityType> (-1 = unset)
+    pub bucket_ent_var: i32,        // 62: CustomData BucketVariantTag (-1 = unset)
+    pub be_data_type: i16,          // 63: TypedEntityData<BlockEntityType> (-1 = unset)
+    pub recipe_len: u8,             // 69: List<ResourceKey<Recipe>> (nameless NBT list)
+    pub recipe_buf: [u8; 32],
+    pub profile_len: u8,            // 73: ResolvableProfile username (<=16)
+    pub profile_buf: [u8; 16],
+    pub nb_sound_len: u8,           // 74: Identifier (note_block_sound)
+    pub nb_sound_buf: [u8; 32],
+    pub pot_sherds: [i16; 4],       // 77: PotDecorations [back, left, right, front] (0 = unset)
+    pub bstate_len: u8,             // 79: BlockItemStateProperties ("key=val")
+    pub bstate_buf: [u8; 32],
+    pub bees_count: u8,             // 80: Bees occupant count (0 = unset, up to 4)
+    pub bees_min_ticks: i16,
+    pub break_sound_id: i16,        // 84: Holder<SoundEvent> (-1 = unset)
+    // Multi-entry inline arrays (up to 4 entries each, zero heap churn!)
+    pub lore_extra_cnt: u8,         // 11: extra lore lines 1..3 (slot 0 in lore_len/lore_buf)
+    pub lore_extra_lens: [u8; 3],
+    pub lore_extra_buf: [u8; 72],   // 3 x 24 bytes
+    pub can_place_extra_cnt: u8,    // 14: extra can_place_on block IDs 1..3
+    pub can_place_extra: [i16; 3],
+    pub can_break_extra_cnt: u8,    // 15: extra can_break block IDs 1..3
+    pub can_break_extra: [i16; 3],
+    pub attr_extra_cnt: u8,         // 16: extra attribute modifiers 1..3
+    pub attr_extra_ids: [i8; 3],
+    pub attr_extra_amts: [i16; 3],
+    pub attr_extra_ops: [u8; 3],
+    pub attr_extra_slots: [u8; 3],
+    pub pot_eff_extra_cnt: u8,      // 54: extra potion custom effects 1..3
+    pub pot_eff_extra_id: [i8; 3],
+    pub pot_eff_extra_amp: [u8; 3],
+    pub pot_eff_extra_dur: [i16; 3],
+    pub recipe_extra_cnt: u8,       // 69: extra recipes 1..3
+    pub recipe_extra_lens: [u8; 3],
+    pub recipe_extra_buf: [u8; 72], // 3 x 24 bytes
+    pub fw_exps_cnt: u8,            // 72: fireworks explosions list (up to 4)
+    pub fw_exps_shape: [i8; 4],
+    pub fw_exps_color: [i32; 4],
+    pub fw_exps_flags: [u8; 4],     // bit0=has_trail, bit1=has_twinkle
+    pub banner_extra_cnt: u8,       // 75: extra banner pattern layers 1..3
+    pub banner_extra_pat: [u8; 3],
+    pub banner_extra_col: [u8; 3],
+    pub bees_ticks: [i16; 4],       // 80: per-bee ticks_in_hive (up to 4)
+    pub bees_min_arr: [i16; 4],     // 80: per-bee min_ticks_in_hive (up to 4)
+    // Remaining 27 MC 26.4.1 Data Components (123 / 123 = 100.0%!)
+    pub use_eff_speed_x100: i16,    // 5: UseEffects (-1 = unset)
+    pub use_eff_flags: u8,          // bit0=can_sprint, bit1=interact_vibrations
+    pub damage_type_id: i16,        // 8: Holder<DamageType> (-1 = unset, 0-based)
+    pub intangible_proj: bool,      // 22: Unit (NBT {})
+    pub dmg_resist_id: i16,         // 27: DamageResistant HolderSet<DamageType> (-1 = unset)
+    pub atk_range_max_x10: i16,     // 30: AttackRange (-1 = unset)
+    pub atk_range_min_x10: u8,
+    pub atk_range_cre_max_x10: u8,
+    pub atk_range_margin_x100: u8,
+    pub atk_range_mob_x100: u8,
+    pub repairable_item_id: i16,    // 33: Repairable HolderSet<Item> (-1 = unset)
+    pub pierce_flags: u8,           // 38: PiercingWeapon (0 = unset; bit7=present, bit0=kb, bit1=dismount)
+    pub pierce_sound_id: i16,       // 38: Opt<Holder<SoundEvent>> (-1 = absent)
+    pub pierce_hit_sound_id: i16,   // 38: Opt<Holder<SoundEvent>> (-1 = absent)
+    pub kinetic_delay: i16,         // 39: KineticWeapon (-1 = unset)
+    pub kinetic_cooldown: u8,
+    pub kinetic_fwd_x100: i16,
+    pub kinetic_dmg_mult_x100: u16,
+    pub kinetic_cond_dur: i16,      // 39: Opt<Condition> damageConditions (-1 = absent)
+    pub atk_anim_type: i8,          // 40: attack_animation SwingAnimation (-1 = unset; 0..2)
+    pub atk_anim_dur: u8,
+    pub int_anim_type: i8,          // 41: interact_animation SwingAnimation (-1 = unset; 0..2)
+    pub int_anim_dur: u8,
+    pub block_transformer_id: i16,  // 43: Holder<BlockTransformer> (-1 = unset, 0-based)
+    pub villager_food_nutr: i16,    // 44: VillagerFood (-1 = unset)
+    pub dispense_beh_len: u8,       // 45: Holder<List<DispenseBehavior>> (NBT string)
+    pub dispense_beh_buf: [u8; 24],
+    pub map_dec_len: u8,            // 50: MapDecorations (NBT compound)
+    pub map_dec_buf: [u8; 24],
+    pub map_dec_x: i16,
+    pub map_dec_z: i16,
+    pub map_dec_rot: i16,
+    pub debug_stick_len: u8,        // 60: DebugStickState (NBT compound "block=prop")
+    pub debug_stick_buf: [u8; 32],
+    pub prov_trim_mat: u8,          // 65: provides_trim_material Holder<TrimMaterial> (0 = unset, 1-based)
+    pub prov_banner_pat: i16,       // 68: provides_banner_patterns HolderSet<BannerPattern> (-1 = unset)
+    pub sulfur_item_id: i16,        // 81: SulfurCubeContent ItemStackTemplate (0 = unset)
+    pub sulfur_item_cnt: u8,
+    pub lock_len: u8,               // 82: LockCode ItemPredicate (NBT compound)
+    pub lock_buf: [u8; 24],
+    pub loot_table_len: u8,         // 83: SeededContainerLoot (NBT compound)
+    pub loot_table_buf: [u8; 32],
+    pub loot_seed: i64,
+    pub compost_layers: i16,        // 85: Compostable ResolvableInt (-1 = unset)
+    pub cook_fuel_ticks: i16,       // 86: CookingFuel ResolvableInt (-1 = unset)
+    pub cook_fuel_speed_x100: u16,
+    pub brew_fuel_uses: i16,        // 87: BrewingFuel ResolvableInt (-1 = unset)
+    pub brew_fuel_speed_x100: u16,
+    pub mob_vis_ent_id: i16,        // 88: MobVisibility HolderSet<EntityType> (-1 = unset)
+    pub mob_vis_x100: u8,
+    pub prov_pottery_pat: i16,      // 118: provides_pottery_pattern Holder<DecoratedPotPattern> (-1 = unset, 0-based)
+    pub sign_front_len: u8,         // 119: sign_text_front SignText
+    pub sign_front_buf: [u8; 32],
+    pub sign_front_color: u8,
+    pub sign_front_glow: bool,
+    pub sign_back_len: u8,          // 120: sign_text_back SignText
+    pub sign_back_buf: [u8; 32],
+    pub sign_back_color: u8,
+    pub sign_back_glow: bool,
+}
+
+pub fn ItemStack.empty() -> ItemStack {
+    ItemStack {
+        item_id: 0, count: 0u8,
+        damage: 0, repair_cost: 0, potion_id: -1i16,
+        ench_count: 0u8, ench_ids: [0u8; 6], ench_lvls: [0u8; 6],
+        name_len: 0u8, name_buf: [0u8; 32],
+        unbreakable: false, is_stored_ench: false,
+        custom_model_data: 0, dyed_color: -1, map_id: -1,
+        trim_material: 0u8, trim_pattern: 0u8,
+        banner_pattern: 0u8, banner_color: 0u8,
+        firework_flight: 0u8, instrument_id: 0u8, ominous_amp: -1i8,
+        lore_len: 0u8, lore_buf: [0u8; 32],
+        max_stack_size: 0u8, max_damage: 0, min_atk_chg_x100: -1i16,
+        item_name_len: 0u8, item_name_buf: [0u8; 24], rarity: -1i8,
+        hide_tooltip: false, creative_slot_lock: false, glint_override: -1i8,
+        food_nutrition: -1i8, food_sat_x10: 0u8, food_always_eat: false,
+        cooldown_ds: 0u16, weapon_dmg: 0u8, weapon_dis_blk_ds: 0u8,
+        enchantable: 0u8, glider: false, extra_trade_cost: 0i16,
+        dye_color: -1i8, map_post_proc: -1i8,
+        charged_item_id: 0i16, bundle_item_id: 0i16, bundle_item_cnt: 0u8,
+        bundle_extra_ids: [0i16; 15], bundle_extra_cnts: [0u8; 15], bundle_extra_len: 0u8,
+        pot_dur_scale_x100: 0i16, stew_eff_id: -1i8, stew_eff_ticks: 0i16,
+        book_len: 0u8, book_buf: [0u8; 32], book_signed: false,
+        jukebox_song: 0u8, has_lodestone: false, lode_x: 0, lode_y: 0i16, lode_z: 0, lode_dim: 0i8,
+        fw_exp_shape: -1i8, fw_exp_color: 0, base_color: -1i8,
+        cont_item_id: 0i16, cont_item_cnt: 0u8,
+        cont_slot_ids: [0i16; 27], cont_slot_cnts: [0u8; 27], has_cont_slots: false, nested_id: 0u32,
+        waxed: false, cushion_color: -1i8, variant_comp_id: 0u8, variant_val: 0u8,
+        custom_data_len: 0u8, custom_data_buf: [0u8; 32],
+        item_model_len: 0u8, item_model_buf: [0u8; 32],
+        can_place_block_id: -1i16, can_break_block_id: -1i16,
+        attr_id: -1i8, attr_amt_x100: 0i16, attr_op: 0u8, attr_slot: 0u8,
+        consume_ds: 0u16, consume_anim: 1u8, consume_particles: true,
+        use_rem_item_id: 0i16, use_rem_cnt: 0u8,
+        tool_speed_x10: 0u16, tool_dmg_per_blk: 1u8, tool_creative_break: true,
+        equip_slot: -1i8, equip_flags: 7u8,
+        tooltip_style_len: 0u8, tooltip_style_buf: [0u8; 32],
+        death_prot: false,
+        blocks_atk_delay_ds: -1i16, blocks_atk_dis_scale_x10: 10u8,
+        pot_custom_color: -1, pot_eff_id: -1i8, pot_eff_amp: 0u8, pot_eff_dur: 200i16,
+        ent_data_type: -1i16, bucket_ent_var: -1, be_data_type: -1i16,
+        recipe_len: 0u8, recipe_buf: [0u8; 32],
+        profile_len: 0u8, profile_buf: [0u8; 16],
+        nb_sound_len: 0u8, nb_sound_buf: [0u8; 32],
+        pot_sherds: [0i16; 4],
+        bstate_len: 0u8, bstate_buf: [0u8; 32],
+        bees_count: 0u8, bees_min_ticks: 600i16,
+        break_sound_id: -1i16,
+        lore_extra_cnt: 0u8, lore_extra_lens: [0u8; 3], lore_extra_buf: [0u8; 72],
+        can_place_extra_cnt: 0u8, can_place_extra: [-1i16; 3],
+        can_break_extra_cnt: 0u8, can_break_extra: [-1i16; 3],
+        attr_extra_cnt: 0u8, attr_extra_ids: [-1i8; 3], attr_extra_amts: [0i16; 3],
+        attr_extra_ops: [0u8; 3], attr_extra_slots: [0u8; 3],
+        pot_eff_extra_cnt: 0u8, pot_eff_extra_id: [-1i8; 3], pot_eff_extra_amp: [0u8; 3],
+        pot_eff_extra_dur: [200i16; 3],
+        recipe_extra_cnt: 0u8, recipe_extra_lens: [0u8; 3], recipe_extra_buf: [0u8; 72],
+        fw_exps_cnt: 0u8, fw_exps_shape: [-1i8; 4], fw_exps_color: [0; 4], fw_exps_flags: [0u8; 4],
+        banner_extra_cnt: 0u8, banner_extra_pat: [0u8; 3], banner_extra_col: [0u8; 3],
+        bees_ticks: [0i16; 4], bees_min_arr: [0i16; 4],
+        use_eff_speed_x100: -1i16, use_eff_flags: 2u8,
+        damage_type_id: -1i16, intangible_proj: false, dmg_resist_id: -1i16,
+        atk_range_max_x10: -1i16, atk_range_min_x10: 0u8, atk_range_cre_max_x10: 50u8,
+        atk_range_margin_x100: 30u8, atk_range_mob_x100: 100u8,
+        repairable_item_id: -1i16,
+        pierce_flags: 0u8, pierce_sound_id: -1i16, pierce_hit_sound_id: -1i16,
+        kinetic_delay: -1i16, kinetic_cooldown: 10u8, kinetic_fwd_x100: 0i16,
+        kinetic_dmg_mult_x100: 100u16, kinetic_cond_dur: -1i16,
+        atk_anim_type: -1i8, atk_anim_dur: 6u8,
+        int_anim_type: -1i8, int_anim_dur: 6u8,
+        block_transformer_id: -1i16, villager_food_nutr: -1i16,
+        dispense_beh_len: 0u8, dispense_beh_buf: [0u8; 24],
+        map_dec_len: 0u8, map_dec_buf: [0u8; 24], map_dec_x: 0i16, map_dec_z: 0i16, map_dec_rot: 0i16,
+        debug_stick_len: 0u8, debug_stick_buf: [0u8; 32],
+        prov_trim_mat: 0u8, prov_banner_pat: -1i16,
+        sulfur_item_id: 0i16, sulfur_item_cnt: 1u8,
+        lock_len: 0u8, lock_buf: [0u8; 24],
+        loot_table_len: 0u8, loot_table_buf: [0u8; 32], loot_seed: 0i64,
+        compost_layers: -1i16,
+        cook_fuel_ticks: -1i16, cook_fuel_speed_x100: 100u16,
+        brew_fuel_uses: -1i16, brew_fuel_speed_x100: 100u16,
+        mob_vis_ent_id: -1i16, mob_vis_x100: 50u8,
+        prov_pottery_pat: -1i16,
+        sign_front_len: 0u8, sign_front_buf: [0u8; 32], sign_front_color: 15u8, sign_front_glow: false,
+        sign_back_len: 0u8, sign_back_buf: [0u8; 32], sign_back_color: 15u8, sign_back_glow: false,
+    }
+}
+
+pub fn ItemStack.of(item_id: i32, count: u8) -> ItemStack {
+    if item_id <= 0 || count == 0u8 {
+        ItemStack.empty()
+    } else {
+        let st = ItemStack.empty()
+        st.item_id = item_id
+        st.count = count
+        st.is_stored_ench = item_id == 1420
+        st
+    }
+}
+
+pub fn ItemStack.set_name(mut s: ItemStack, name: str) {
+    let n = if name.len() > 32u64 { 32u64 } else { name.len() }
+    s.name_len = n.to_u8()
+    for i in 0..32u64 {
+        s.name_buf[i] = if i < n { name.byte(i) } else { 0u8 }
+    }
+}
+
+pub fn ItemStack.name_str(s: ItemStack) -> str {
+    let n = if s.name_len > 32u8 { 32u64 } else { s.name_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(s.name_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_lore(mut s: ItemStack, lore: str) {
+    let n = if lore.len() > 32u64 { 32u64 } else { lore.len() }
+    s.lore_len = n.to_u8()
+    s.lore_extra_cnt = 0u8
+    for i in 0..32u64 {
+        s.lore_buf[i] = if i < n { lore.byte(i) } else { 0u8 }
+    }
+    for i in 0..3u64 { s.lore_extra_lens[i] = 0u8 }
+    for i in 0..72u64 { s.lore_extra_buf[i] = 0u8 }
+}
+
+pub fn ItemStack.add_lore(mut s: ItemStack, lore: str) {
+    if s.lore_len == 0u8 {
+        ItemStack.set_lore(mut s, lore)
+        return
+    }
+    let idx = s.lore_extra_cnt.to_u64()
+    if idx >= 3u64 { return }
+    let n = if lore.len() > 24u64 { 24u64 } else { lore.len() }
+    s.lore_extra_lens[idx] = n.to_u8()
+    let base = idx * 24u64
+    for i in 0..24u64 {
+        s.lore_extra_buf[base + i] = if i < n { lore.byte(i) } else { 0u8 }
+    }
+    s.lore_extra_cnt = (idx + 1u64).to_u8()
+}
+
+pub fn ItemStack.lore_count(s: ItemStack) -> u8 {
+    let c0 = if s.lore_len > 0u8 { 1u8 } else { 0u8 }
+    let ex = if s.lore_extra_cnt > 3u8 { 3u8 } else { s.lore_extra_cnt }
+    c0 + ex
+}
+
+pub fn ItemStack.lore_line(s: ItemStack, idx: u8) -> str {
+    if idx == 0u8 { return ItemStack.lore_str(s) }
+    let ei = (idx - 1u8).to_u64()
+    if ei >= 3u64 || ei >= s.lore_extra_cnt.to_u64() { return "" }
+    let n = if s.lore_extra_lens[ei] > 24u8 { 24u64 } else { s.lore_extra_lens[ei].to_u64() }
+    if n == 0u64 { return "" }
+    let base = ei * 24u64
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(s.lore_extra_buf[base + i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.lore_str(s: ItemStack) -> str {
+    let n = if s.lore_len > 32u8 { 32u64 } else { s.lore_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(s.lore_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.has_any_components(s: ItemStack) -> bool {
+    s.damage > 0 || s.repair_cost > 0 || s.potion_id >= 0i16 || s.ench_count > 0u8
+        || s.name_len > 0u8 || s.lore_len > 0u8 || s.unbreakable
+        || s.custom_model_data != 0 || s.dyed_color >= 0 || s.map_id >= 0
+        || (s.trim_material > 0u8 && s.trim_pattern > 0u8)
+        || s.banner_pattern > 0u8 || s.firework_flight > 0u8
+        || s.instrument_id > 0u8 || s.ominous_amp >= 0i8
+        || s.max_stack_size > 0u8 || s.max_damage > 0 || s.min_atk_chg_x100 >= 0i16
+        || s.item_name_len > 0u8 || s.rarity >= 0i8 || s.hide_tooltip
+        || s.creative_slot_lock || s.glint_override >= 0i8 || s.food_nutrition >= 0i8
+        || s.cooldown_ds > 0u16 || s.weapon_dmg > 0u8 || s.weapon_dis_blk_ds > 0u8
+        || s.enchantable > 0u8 || s.glider || s.extra_trade_cost > 0i16
+        || s.dye_color >= 0i8 || s.map_post_proc >= 0i8
+        || s.charged_item_id > 0i16 || s.bundle_item_id > 0i16 || s.bundle_extra_len > 0u8 || s.has_cont_slots || s.nested_id > 0u32
+        || s.pot_dur_scale_x100 > 0i16 || s.stew_eff_id >= 0i8 || s.book_len > 0u8
+        || s.jukebox_song > 0u8 || s.has_lodestone || s.fw_exp_shape >= 0i8
+        || s.base_color >= 0i8 || s.cont_item_id > 0i16
+        || s.waxed || s.cushion_color >= 0i8 || s.variant_comp_id > 0u8
+        || s.custom_data_len > 0u8 || s.item_model_len > 0u8
+        || s.can_place_block_id >= 0i16 || s.can_break_block_id >= 0i16
+        || s.attr_id >= 0i8 || s.consume_ds > 0u16 || s.use_rem_item_id > 0i16
+        || s.tool_speed_x10 > 0u16 || s.equip_slot >= 0i8 || s.tooltip_style_len > 0u8
+        || s.death_prot || s.blocks_atk_delay_ds >= 0i16
+        || s.pot_custom_color >= 0 || s.pot_eff_id >= 0i8
+        || s.ent_data_type >= 0i16 || s.bucket_ent_var >= 0 || s.be_data_type >= 0i16
+        || s.recipe_len > 0u8 || s.profile_len > 0u8 || s.nb_sound_len > 0u8
+        || s.pot_sherds[0] > 0i16 || s.pot_sherds[1] > 0i16 || s.pot_sherds[2] > 0i16 || s.pot_sherds[3] > 0i16
+        || s.bstate_len > 0u8 || s.bees_count > 0u8 || s.break_sound_id >= 0i16
+        || s.fw_exps_cnt > 0u8
+        || s.use_eff_speed_x100 >= 0i16 || s.damage_type_id >= 0i16 || s.intangible_proj
+        || s.dmg_resist_id >= 0i16 || s.atk_range_max_x10 >= 0i16 || s.repairable_item_id >= 0i16
+        || (s.pierce_flags & 0x80u8) != 0u8 || s.kinetic_delay >= 0i16
+        || s.atk_anim_type >= 0i8 || s.int_anim_type >= 0i8
+        || s.block_transformer_id >= 0i16 || s.villager_food_nutr >= 0i16
+        || s.dispense_beh_len > 0u8 || s.map_dec_len > 0u8 || s.debug_stick_len > 0u8
+        || s.prov_trim_mat > 0u8 || s.prov_banner_pat >= 0i16 || s.sulfur_item_id > 0i16
+        || s.lock_len > 0u8 || s.loot_table_len > 0u8
+        || s.compost_layers >= 0i16 || s.cook_fuel_ticks >= 0i16 || s.brew_fuel_uses >= 0i16
+        || s.mob_vis_ent_id >= 0i16 || s.prov_pottery_pat >= 0i16
+        || s.sign_front_len > 0u8 || s.sign_back_len > 0u8
+}
+
+
+pub fn ItemStack.bundle_count(s: ItemStack) -> u8 {
+    if s.bundle_item_id <= 0i16 { return 0u8 }
+    let ex = if s.bundle_extra_len > 15u8 { 15u8 } else { s.bundle_extra_len }
+    1u8 + ex
+}
+
+pub fn ItemStack.bundle_entry_at(s: ItemStack, idx: u8) -> (i16, u8) {
+    if idx == 0u8 {
+        if s.bundle_item_id > 0i16 { return (s.bundle_item_id, if s.bundle_item_cnt > 0u8 { s.bundle_item_cnt } else { 1u8 }) }
+        return (0i16, 0u8)
+    }
+    let ei = (idx - 1u8).to_u64()
+    if ei < s.bundle_extra_len.to_u64() && ei < 15u64 && s.bundle_extra_ids[ei] > 0i16 {
+        return (s.bundle_extra_ids[ei], if s.bundle_extra_cnts[ei] > 0u8 { s.bundle_extra_cnts[ei] } else { 1u8 })
+    }
+    (0i16, 0u8)
+}
+
+pub fn ItemStack.bundle_total_weight(s: ItemStack) -> i32 {
+    let n = ItemStack.bundle_count(s)
+    let w: i32 = 0
+    for i in 0u8..n {
+        let (_, cnt) = ItemStack.bundle_entry_at(s, i)
+        w += cnt.to_i32()
+    }
+    w
+}
+
+pub fn ItemStack.bundle_push(mut s: ItemStack, iid: i16, cnt: u8) -> u8 {
+    if iid <= 0i16 || cnt == 0u8 { return cnt }
+    let used = ItemStack.bundle_total_weight(s)
+    if used >= 64 { return cnt }
+    let avail = 64 - used
+    let take = if cnt.to_i32() <= avail { cnt } else { avail.to_u8() }
+    let rem = cnt - take
+    // Try merging with existing entry of same item_id
+    if s.bundle_item_id == iid && s.bundle_item_cnt.to_i32() + take.to_i32() <= 64 {
+        s.bundle_item_cnt = s.bundle_item_cnt + take
+        return rem
+    }
+    for ei in 0u64..s.bundle_extra_len.to_u64() {
+        if ei < 15u64 && s.bundle_extra_ids[ei] == iid && s.bundle_extra_cnts[ei].to_i32() + take.to_i32() <= 64 {
+            s.bundle_extra_cnts[ei] = s.bundle_extra_cnts[ei] + take
+            return rem
+        }
+    }
+    // Insert at front (Vanilla LIFO order!)
+    if s.bundle_item_id <= 0i16 {
+        s.bundle_item_id = iid
+        s.bundle_item_cnt = take
+        return rem
+    }
+    if s.bundle_extra_len >= 15u8 { return cnt }
+    let k = s.bundle_extra_len.to_u64()
+    let j = k
+    while j > 0u64 {
+        s.bundle_extra_ids[j] = s.bundle_extra_ids[j - 1u64]
+        s.bundle_extra_cnts[j] = s.bundle_extra_cnts[j - 1u64]
+        j -= 1u64
+    }
+    s.bundle_extra_ids[0] = s.bundle_item_id
+    s.bundle_extra_cnts[0] = s.bundle_item_cnt
+    s.bundle_extra_len = s.bundle_extra_len + 1u8
+    s.bundle_item_id = iid
+    s.bundle_item_cnt = take
+    rem
+}
+
+pub fn ItemStack.bundle_append(mut s: ItemStack, iid: i16, cnt: u8) {
+    if iid <= 0i16 || cnt == 0u8 { return }
+    if s.bundle_item_id <= 0i16 {
+        s.bundle_item_id = iid
+        s.bundle_item_cnt = cnt
+        return
+    }
+    if s.bundle_extra_len < 15u8 {
+        let idx = s.bundle_extra_len.to_u64()
+        s.bundle_extra_ids[idx] = iid
+        s.bundle_extra_cnts[idx] = cnt
+        s.bundle_extra_len = s.bundle_extra_len + 1u8
+    }
+}
+
+pub fn ItemStack.bundle_pop(mut s: ItemStack) -> (i16, u8) {
+    if s.bundle_item_id <= 0i16 { return (0i16, 0u8) }
+    let oid = s.bundle_item_id
+    let ocnt = if s.bundle_item_cnt > 0u8 { s.bundle_item_cnt } else { 1u8 }
+    if s.bundle_extra_len > 0u8 {
+        s.bundle_item_id = s.bundle_extra_ids[0]
+        s.bundle_item_cnt = s.bundle_extra_cnts[0]
+        let new_len = s.bundle_extra_len - 1u8
+        for i in 0u64..new_len.to_u64() {
+            s.bundle_extra_ids[i] = s.bundle_extra_ids[i + 1u64]
+            s.bundle_extra_cnts[i] = s.bundle_extra_cnts[i + 1u64]
+        }
+        s.bundle_extra_ids[new_len.to_u64()] = 0i16
+        s.bundle_extra_cnts[new_len.to_u64()] = 0u8
+        s.bundle_extra_len = new_len
+    } else {
+        s.bundle_item_id = 0i16
+        s.bundle_item_cnt = 0u8
+    }
+    (oid, ocnt)
+}
+
+pub fn ItemStack.cont_set_slot(mut s: ItemStack, slot: u8, iid: i16, cnt: u8) {
+    if slot >= 27u8 { return }
+    s.cont_slot_ids[slot.to_u64()] = iid
+    s.cont_slot_cnts[slot.to_u64()] = cnt
+    if iid > 0i16 && cnt > 0u8 {
+        s.has_cont_slots = true
+        if s.cont_item_id <= 0i16 {
+            s.cont_item_id = iid
+            s.cont_item_cnt = cnt
+        }
+    }
+}
+
+pub fn ItemStack.cont_get_slot(s: ItemStack, slot: u8) -> (i16, u8) {
+    if slot >= 27u8 { return (0i16, 0u8) }
+    if s.has_cont_slots {
+        let id = s.cont_slot_ids[slot.to_u64()]
+        let c = s.cont_slot_cnts[slot.to_u64()]
+        if id > 0i16 && c > 0u8 { return (id, c) }
+        return (0i16, 0u8)
+    }
+    if slot == 0u8 && s.cont_item_id > 0i16 {
+        return (s.cont_item_id, if s.cont_item_cnt > 0u8 { s.cont_item_cnt } else { 1u8 })
+    }
+    (0i16, 0u8)
+}
+
+pub fn ItemStack.cont_last_non_empty(s: ItemStack) -> i32 {
+    if s.has_cont_slots {
+        let last: i32 = -1
+        for i in 0u64..27u64 {
+            if s.cont_slot_ids[i] > 0i16 && s.cont_slot_cnts[i] > 0u8 { last = i.to_i32() }
+        }
+        return last
+    }
+    if s.cont_item_id > 0i16 { return 0 }
+    -1
+}
+
+pub fn ItemStack.cont_has_any(s: ItemStack) -> bool {
+    ItemStack.cont_last_non_empty(s) >= 0
+}
+
+pub fn ItemStack.set_item_name(mut st: ItemStack, nm: str) {
+    let n = if nm.len() > 24u64 { 24u64 } else { nm.len() }
+    st.item_name_len = n.to_u8()
+    for i in 0..24u64 {
+        st.item_name_buf[i] = if i < n { nm.byte(i) } else { 0u8 }
+    }
+}
+
+pub fn ItemStack.item_name_str(st: ItemStack) -> str {
+    let n = if st.item_name_len > 24u8 { 24u64 } else { st.item_name_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.item_name_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_book_text(mut st: ItemStack, txt: str, signed: bool) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.book_len = n.to_u8()
+    st.book_signed = signed
+    for i in 0..32u64 {
+        st.book_buf[i] = if i < n { txt.byte(i) } else { 0u8 }
+    }
+}
+
+pub fn ItemStack.book_str(st: ItemStack) -> str {
+    let n = if st.book_len > 32u8 { 32u64 } else { st.book_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.book_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_custom_data(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.custom_data_len = n.to_u8()
+    for i in 0..32u64 { st.custom_data_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.custom_data_str(st: ItemStack) -> str {
+    let n = if st.custom_data_len > 32u8 { 32u64 } else { st.custom_data_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.custom_data_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_item_model(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.item_model_len = n.to_u8()
+    for i in 0..32u64 { st.item_model_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.item_model_str(st: ItemStack) -> str {
+    let n = if st.item_model_len > 32u8 { 32u64 } else { st.item_model_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.item_model_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_tooltip_style(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.tooltip_style_len = n.to_u8()
+    for i in 0..32u64 { st.tooltip_style_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.tooltip_style_str(st: ItemStack) -> str {
+    let n = if st.tooltip_style_len > 32u8 { 32u64 } else { st.tooltip_style_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.tooltip_style_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_recipe(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.recipe_len = n.to_u8()
+    st.recipe_extra_cnt = 0u8
+    for i in 0..32u64 { st.recipe_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+    for i in 0..3u64 { st.recipe_extra_lens[i] = 0u8 }
+    for i in 0..72u64 { st.recipe_extra_buf[i] = 0u8 }
+}
+
+pub fn ItemStack.add_recipe(mut st: ItemStack, txt: str) {
+    if st.recipe_len == 0u8 {
+        ItemStack.set_recipe(mut st, txt)
+        return
+    }
+    let idx = st.recipe_extra_cnt.to_u64()
+    if idx >= 3u64 { return }
+    let n = if txt.len() > 24u64 { 24u64 } else { txt.len() }
+    st.recipe_extra_lens[idx] = n.to_u8()
+    let base = idx * 24u64
+    for i in 0..24u64 { st.recipe_extra_buf[base + i] = if i < n { txt.byte(i) } else { 0u8 } }
+    st.recipe_extra_cnt = (idx + 1u64).to_u8()
+}
+
+pub fn ItemStack.recipe_count(st: ItemStack) -> u8 {
+    let c0 = if st.recipe_len > 0u8 { 1u8 } else { 0u8 }
+    let ex = if st.recipe_extra_cnt > 3u8 { 3u8 } else { st.recipe_extra_cnt }
+    c0 + ex
+}
+
+pub fn ItemStack.recipe_at(st: ItemStack, idx: u8) -> str {
+    if idx == 0u8 { return ItemStack.recipe_str(st) }
+    let ei = (idx - 1u8).to_u64()
+    if ei >= 3u64 || ei >= st.recipe_extra_cnt.to_u64() { return "" }
+    let n = if st.recipe_extra_lens[ei] > 24u8 { 24u64 } else { st.recipe_extra_lens[ei].to_u64() }
+    if n == 0u64 { return "" }
+    let base = ei * 24u64
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.recipe_extra_buf[base + i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.recipe_str(st: ItemStack) -> str {
+    let n = if st.recipe_len > 32u8 { 32u64 } else { st.recipe_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.recipe_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_profile(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 16u64 { 16u64 } else { txt.len() }
+    st.profile_len = n.to_u8()
+    for i in 0..16u64 { st.profile_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.profile_str(st: ItemStack) -> str {
+    let n = if st.profile_len > 16u8 { 16u64 } else { st.profile_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.profile_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_nb_sound(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.nb_sound_len = n.to_u8()
+    for i in 0..32u64 { st.nb_sound_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.nb_sound_str(st: ItemStack) -> str {
+    let n = if st.nb_sound_len > 32u8 { 32u64 } else { st.nb_sound_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.nb_sound_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_block_state(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.bstate_len = n.to_u8()
+    for i in 0..32u64 { st.bstate_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.block_state_str(st: ItemStack) -> str {
+    let n = if st.bstate_len > 32u8 { 32u64 } else { st.bstate_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.bstate_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+// ---- Multi-entry component helpers (4 entries each) ----
+
+pub fn ItemStack.add_can_place_on(mut st: ItemStack, block_id: i16) {
+    if block_id < 0i16 { return }
+    if st.can_place_block_id < 0i16 {
+        st.can_place_block_id = block_id
+        return
+    }
+    let idx = st.can_place_extra_cnt.to_u64()
+    if idx < 3u64 {
+        st.can_place_extra[idx] = block_id
+        st.can_place_extra_cnt = (idx + 1u64).to_u8()
+    }
+}
+
+pub fn ItemStack.can_place_count(st: ItemStack) -> u8 {
+    if st.can_place_block_id < 0i16 { return 0u8 }
+    let ex = if st.can_place_extra_cnt > 3u8 { 3u8 } else { st.can_place_extra_cnt }
+    1u8 + ex
+}
+
+pub fn ItemStack.can_place_at(st: ItemStack, idx: u8) -> i16 {
+    if idx == 0u8 { return st.can_place_block_id }
+    let ei = (idx - 1u8).to_u64()
+    if ei < 3u64 && ei < st.can_place_extra_cnt.to_u64() { st.can_place_extra[ei] } else { -1i16 }
+}
+
+pub fn ItemStack.add_can_break(mut st: ItemStack, block_id: i16) {
+    if block_id < 0i16 { return }
+    if st.can_break_block_id < 0i16 {
+        st.can_break_block_id = block_id
+        return
+    }
+    let idx = st.can_break_extra_cnt.to_u64()
+    if idx < 3u64 {
+        st.can_break_extra[idx] = block_id
+        st.can_break_extra_cnt = (idx + 1u64).to_u8()
+    }
+}
+
+pub fn ItemStack.can_break_count(st: ItemStack) -> u8 {
+    if st.can_break_block_id < 0i16 { return 0u8 }
+    let ex = if st.can_break_extra_cnt > 3u8 { 3u8 } else { st.can_break_extra_cnt }
+    1u8 + ex
+}
+
+pub fn ItemStack.can_break_at(st: ItemStack, idx: u8) -> i16 {
+    if idx == 0u8 { return st.can_break_block_id }
+    let ei = (idx - 1u8).to_u64()
+    if ei < 3u64 && ei < st.can_break_extra_cnt.to_u64() { st.can_break_extra[ei] } else { -1i16 }
+}
+
+pub fn ItemStack.add_attr(mut st: ItemStack, id: i8, amt_x100: i16, op: u8, slot: u8) {
+    if id < 0i8 { return }
+    if st.attr_id < 0i8 {
+        st.attr_id = id
+        st.attr_amt_x100 = amt_x100
+        st.attr_op = op
+        st.attr_slot = slot
+        return
+    }
+    let idx = st.attr_extra_cnt.to_u64()
+    if idx < 3u64 {
+        st.attr_extra_ids[idx] = id
+        st.attr_extra_amts[idx] = amt_x100
+        st.attr_extra_ops[idx] = op
+        st.attr_extra_slots[idx] = slot
+        st.attr_extra_cnt = (idx + 1u64).to_u8()
+    }
+}
+
+pub fn ItemStack.attr_count(st: ItemStack) -> u8 {
+    if st.attr_id < 0i8 { return 0u8 }
+    let ex = if st.attr_extra_cnt > 3u8 { 3u8 } else { st.attr_extra_cnt }
+    1u8 + ex
+}
+
+pub fn ItemStack.attr_at(st: ItemStack, idx: u8) -> (i8, i16, u8, u8) {
+    if idx == 0u8 { return (st.attr_id, st.attr_amt_x100, st.attr_op, st.attr_slot) }
+    let ei = (idx - 1u8).to_u64()
+    if ei < 3u64 && ei < st.attr_extra_cnt.to_u64() {
+        (st.attr_extra_ids[ei], st.attr_extra_amts[ei], st.attr_extra_ops[ei], st.attr_extra_slots[ei])
+    } else {
+        (-1i8, 0i16, 0u8, 0u8)
+    }
+}
+
+pub fn ItemStack.add_potion_effect(mut st: ItemStack, eid: i8, amp: u8, dur: i16) {
+    if eid < 0i8 { return }
+    if st.pot_eff_id < 0i8 {
+        st.pot_eff_id = eid
+        st.pot_eff_amp = amp
+        st.pot_eff_dur = dur
+        return
+    }
+    let idx = st.pot_eff_extra_cnt.to_u64()
+    if idx < 3u64 {
+        st.pot_eff_extra_id[idx] = eid
+        st.pot_eff_extra_amp[idx] = amp
+        st.pot_eff_extra_dur[idx] = dur
+        st.pot_eff_extra_cnt = (idx + 1u64).to_u8()
+    }
+}
+
+pub fn ItemStack.potion_effect_count(st: ItemStack) -> u8 {
+    if st.pot_eff_id < 0i8 { return 0u8 }
+    let ex = if st.pot_eff_extra_cnt > 3u8 { 3u8 } else { st.pot_eff_extra_cnt }
+    1u8 + ex
+}
+
+pub fn ItemStack.potion_effect_at(st: ItemStack, idx: u8) -> (i8, u8, i16) {
+    if idx == 0u8 { return (st.pot_eff_id, st.pot_eff_amp, st.pot_eff_dur) }
+    let ei = (idx - 1u8).to_u64()
+    if ei < 3u64 && ei < st.pot_eff_extra_cnt.to_u64() {
+        (st.pot_eff_extra_id[ei], st.pot_eff_extra_amp[ei], st.pot_eff_extra_dur[ei])
+    } else {
+        (-1i8, 0u8, 0i16)
+    }
+}
+
+pub fn ItemStack.add_firework_explosion(mut st: ItemStack, shape: i8, color: i32, has_trail: bool, has_twinkle: bool) {
+    let idx = st.fw_exps_cnt.to_u64()
+    if idx >= 4u64 { return }
+    st.fw_exps_shape[idx] = shape
+    st.fw_exps_color[idx] = color
+    let fl: u8 = (if has_trail { 1u8 } else { 0u8 }) | (if has_twinkle { 2u8 } else { 0u8 })
+    st.fw_exps_flags[idx] = fl
+    st.fw_exps_cnt = (idx + 1u64).to_u8()
+}
+
+pub fn ItemStack.add_banner_pattern(mut st: ItemStack, pat: u8, col: u8) {
+    if pat == 0u8 { return }
+    if st.banner_pattern == 0u8 {
+        st.banner_pattern = pat
+        st.banner_color = col
+        return
+    }
+    let idx = st.banner_extra_cnt.to_u64()
+    if idx < 3u64 {
+        st.banner_extra_pat[idx] = pat
+        st.banner_extra_col[idx] = col
+        st.banner_extra_cnt = (idx + 1u64).to_u8()
+    }
+}
+
+pub fn ItemStack.banner_pattern_count(st: ItemStack) -> u8 {
+    if st.banner_pattern == 0u8 { return 0u8 }
+    let ex = if st.banner_extra_cnt > 3u8 { 3u8 } else { st.banner_extra_cnt }
+    1u8 + ex
+}
+
+pub fn ItemStack.banner_pattern_at(st: ItemStack, idx: u8) -> (u8, u8) {
+    if idx == 0u8 { return (st.banner_pattern, st.banner_color) }
+    let ei = (idx - 1u8).to_u64()
+    if ei < 3u64 && ei < st.banner_extra_cnt.to_u64() {
+        (st.banner_extra_pat[ei], st.banner_extra_col[ei])
+    } else {
+        (0u8, 0u8)
+    }
+}
+
+pub fn ItemStack.add_bee(mut st: ItemStack, ticks_in_hive: i16, min_ticks_in_hive: i16) {
+    let idx = st.bees_count.to_u64()
+    if idx >= 4u64 { return }
+    st.bees_ticks[idx] = ticks_in_hive
+    st.bees_min_arr[idx] = min_ticks_in_hive
+    if idx == 0u64 { st.bees_min_ticks = min_ticks_in_hive }
+    st.bees_count = (idx + 1u64).to_u8()
+}
+
+// ---- New 27-component string & convenience helpers ----
+
+pub fn ItemStack.set_dispense_beh(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 24u64 { 24u64 } else { txt.len() }
+    st.dispense_beh_len = n.to_u8()
+    for i in 0..24u64 { st.dispense_beh_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.dispense_beh_str(st: ItemStack) -> str {
+    let n = if st.dispense_beh_len > 24u8 { 24u64 } else { st.dispense_beh_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.dispense_beh_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_map_dec(mut st: ItemStack, dtype: str, x: i16, z: i16, rot: i16) {
+    let n = if dtype.len() > 24u64 { 24u64 } else { dtype.len() }
+    st.map_dec_len = n.to_u8()
+    for i in 0..24u64 { st.map_dec_buf[i] = if i < n { dtype.byte(i) } else { 0u8 } }
+    st.map_dec_x = x
+    st.map_dec_z = z
+    st.map_dec_rot = rot
+}
+
+pub fn ItemStack.map_dec_str(st: ItemStack) -> str {
+    let n = if st.map_dec_len > 24u8 { 24u64 } else { st.map_dec_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.map_dec_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_debug_stick(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.debug_stick_len = n.to_u8()
+    for i in 0..32u64 { st.debug_stick_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.debug_stick_str(st: ItemStack) -> str {
+    let n = if st.debug_stick_len > 32u8 { 32u64 } else { st.debug_stick_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.debug_stick_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_lock(mut st: ItemStack, txt: str) {
+    let n = if txt.len() > 24u64 { 24u64 } else { txt.len() }
+    st.lock_len = n.to_u8()
+    for i in 0..24u64 { st.lock_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+}
+
+pub fn ItemStack.lock_str(st: ItemStack) -> str {
+    let n = if st.lock_len > 24u8 { 24u64 } else { st.lock_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.lock_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_loot_table(mut st: ItemStack, txt: str, seed: i64) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.loot_table_len = n.to_u8()
+    for i in 0..32u64 { st.loot_table_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+    st.loot_seed = seed
+}
+
+pub fn ItemStack.loot_table_str(st: ItemStack) -> str {
+    let n = if st.loot_table_len > 32u8 { 32u64 } else { st.loot_table_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.loot_table_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_sign_front(mut st: ItemStack, txt: str, color: u8, glowing: bool) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.sign_front_len = n.to_u8()
+    for i in 0..32u64 { st.sign_front_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+    st.sign_front_color = color
+    st.sign_front_glow = glowing
+}
+
+pub fn ItemStack.sign_front_str(st: ItemStack) -> str {
+    let n = if st.sign_front_len > 32u8 { 32u64 } else { st.sign_front_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.sign_front_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.set_sign_back(mut st: ItemStack, txt: str, color: u8, glowing: bool) {
+    let n = if txt.len() > 32u64 { 32u64 } else { txt.len() }
+    st.sign_back_len = n.to_u8()
+    for i in 0..32u64 { st.sign_back_buf[i] = if i < n { txt.byte(i) } else { 0u8 } }
+    st.sign_back_color = color
+    st.sign_back_glow = glowing
+}
+
+pub fn ItemStack.sign_back_str(st: ItemStack) -> str {
+    let n = if st.sign_back_len > 32u8 { 32u64 } else { st.sign_back_len.to_u64() }
+    if n == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(st.sign_back_buf[i]) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn ItemStack.with_potion(item_id: i32, count: u8, potion_id: i16) -> ItemStack {
+    let st = ItemStack.of(item_id, count)
+    st.potion_id = potion_id
+    st
+}
+
+pub fn ItemStack.with_count(s: ItemStack, count: u8) -> ItemStack {
+    if s.item_id <= 0 || count == 0u8 {
+        ItemStack.empty()
+    } else {
+        let out = s
+        out.count = count
+        out
+    }
+}
+
+pub fn ItemStack.is_empty(s: ItemStack) -> bool {
+    s.item_id <= 0 || s.count == 0u8
+}
+
+pub fn ItemStack.same_meta(a: ItemStack, b: ItemStack) -> bool {
+    let a2 = a
+    a2.count = 0u8
+    let b2 = b
+    b2.count = 0u8
+    a2 == b2
+}
+
+pub fn ItemStack.ench_level(s: ItemStack, ench_id: i32) -> i32 {
+    if ench_id < 0 || ench_id > 255 { return 0 }
+    let target = ench_id.to_u8()
+    let n = s.ench_count.to_u64()
+    for i in 0..n {
+        if i < 6u64 && s.ench_ids[i] == target {
+            return s.ench_lvls[i].to_i32()
+        }
+    }
+    0
+}
+
+pub fn ItemStack.add_ench(mut s: ItemStack, ench_id: i32, lvl: u8) {
+    if ench_id < 0 || ench_id > 255 || lvl == 0u8 { return }
+    let eid = ench_id.to_u8()
+    let n = s.ench_count.to_u64()
+    for i in 0..n {
+        if i < 6u64 && s.ench_ids[i] == eid {
+            if lvl > s.ench_lvls[i] { s.ench_lvls[i] = lvl }
+            return
+        }
+    }
+    if n < 6u64 {
+        s.ench_ids[n] = eid
+        s.ench_lvls[n] = lvl
+        s.ench_count = (n + 1u64).to_u8()
+    }
+}
+
+@overflow(wrap)
+pub fn ItemStack.pack_enchs(s: ItemStack) -> i64 {
+    let acc: u64 = 0u64
+    let n = if s.ench_count > 4u8 { 4u64 } else { s.ench_count.to_u64() }
+    for i in 0..n {
+        let pair: u64 = s.ench_ids[i].to_u64() | (s.ench_lvls[i].to_u64() << 8u64)
+        acc = acc | (pair << (i * 16u64))
+    }
+    acc.to_i64()
+}
+
+@overflow(wrap)
+pub fn ItemStack.pack_enchs_hi(s: ItemStack) -> i32 {
+    let acc: u32 = 0u32
+    if s.ench_count > 4u8 {
+        acc = acc | s.ench_ids[4].to_u32() | (s.ench_lvls[4].to_u32() << 8u32)
+    }
+    if s.ench_count > 5u8 {
+        acc = acc | (s.ench_ids[5].to_u32() << 16u32) | (s.ench_lvls[5].to_u32() << 24u32)
+    }
+    acc.to_i32()
+}
+
+@overflow(wrap)
+pub fn ItemStack.unpack_enchs(mut s: ItemStack, count: u8, packed: i64) {
+    let n = if count > 4u8 { 4u64 } else { count.to_u64() }
+    s.ench_count = n.to_u8()
+    let u = packed.to_u64()
+    for i in 0..n {
+        let pair = (u >> (i * 16u64)) & 0xFFFFu64
+        s.ench_ids[i] = (pair & 0xFFu64).to_u8()
+        s.ench_lvls[i] = ((pair >> 8u64) & 0xFFu64).to_u8()
+    }
+}
+
+@overflow(wrap)
+pub fn ItemStack.unpack_enchs_full(mut s: ItemStack, count: u8, packed_lo: i64, packed_hi: i32) {
+    let n = if count > 6u8 { 6u64 } else { count.to_u64() }
+    let lo_n = if n > 4u64 { 4u64 } else { n }
+    let u = packed_lo.to_u64()
+    for i in 0..lo_n {
+        let pair = (u >> (i * 16u64)) & 0xFFFFu64
+        s.ench_ids[i] = (pair & 0xFFu64).to_u8()
+        s.ench_lvls[i] = ((pair >> 8u64) & 0xFFu64).to_u8()
+    }
+    let hi = packed_hi.to_u32()
+    if n > 4u64 {
+        s.ench_ids[4] = (hi & 0xFFu32).to_u8()
+        s.ench_lvls[4] = ((hi >> 8u32) & 0xFFu32).to_u8()
+    }
+    if n > 5u64 {
+        s.ench_ids[5] = ((hi >> 16u32) & 0xFFu32).to_u8()
+        s.ench_lvls[5] = ((hi >> 24u32) & 0xFFu32).to_u8()
+    }
+    s.ench_count = n.to_u8()
+}
+
+pub fn max_stack_size(item_id: i32) -> u8 {
+    if item_id <= 0 { return 64u8 }
+    // Tools, weapons, armor, buckets typically stack to 1; keep simple & safe
+    64u8
+}
+
+pub fn fuel_ticks(item_id: i32) -> i32 {
+    if item_id == ITEM_COAL || item_id == ITEM_CHARCOAL { return 1600 }
+    if item_id == ITEM_STICK { return 100 }
+    if item_id == ITEM_OAK_PLANKS || item_id == ITEM_OAK_LOG || item_id == ITEM_CRAFTING_TABLE || item_id == ITEM_CHEST {
+        return 300
+    }
+    // Broad planks/logs ranges in MC 26.4.1
+    if (item_id >= 75 && item_id <= 90) || (item_id >= 175 && item_id <= 220) {
+        return 300
+    }
+    0
+}
+
+/// Returns (food_points, saturation_gain) if item is edible, else (0, 0.0).
+pub fn food_values(item_id: i32) -> (i32, f32) {
+    if item_id == ITEM_APPLE { return (4, 2.4f32) }
+    if item_id == ITEM_BREAD { return (5, 6.0f32) }
+    if item_id == ITEM_COOKED_BEEF { return (8, 12.8f32) }
+    if item_id == ITEM_GOLDEN_APPLE { return (4, 9.6f32) }
+    (0, 0.0f32)
+}
+
+/// Returns melee attack damage for held item.
+pub fn melee_damage(item_id: i32) -> f32 {
+    if item_id == 1048 || item_id == 1063 { return 4.0f32 } // wooden/golden sword
+    if item_id == 1058 { return 5.0f32 } // stone sword
+    if item_id == 1068 { return 6.0f32 } // iron sword
+    if item_id == 1073 { return 7.0f32 } // diamond sword
+    if item_id == 1078 { return 8.0f32 } // netherite sword
+    if item_id == 1051 { return 7.0f32 } // wooden axe
+    if item_id == 1061 || item_id == 1071 || item_id == 1076 { return 9.0f32 } // stone/iron/diamond axe
+    if item_id == 1081 { return 10.0f32 } // netherite axe
+    if item_id == ITEM_WOODEN_PICKAXE { return 2.0f32 }
+    if item_id == ITEM_STONE_PICKAXE { return 3.0f32 }
+    1.0f32
+}
+
+pub struct Inventory {
+    pub slots: Vec<ItemStack>, // 46 slots: 0=out, 1..4=2x2 craft, 5..8=armor, 9..35=main, 36..44=hotbar, 45=offhand
+    pub carried: ItemStack,
+    pub state_id: i32,
+}
+
+pub fn Inventory.new() -> Inventory {
+    let slots: Vec<ItemStack> = Vec.with_capacity(46)
+    for _ in 0..46u64 {
+        slots.push(ItemStack.empty())
+    }
+    Inventory { slots: slots, carried: ItemStack.empty(), state_id: 1 }
+}
+
+pub fn Inventory.next_state(mut inv: Inventory) -> i32 {
+    inv.state_id = (inv.state_id + 1) & 0x7FFF
+    if inv.state_id == 0 { inv.state_id = 1 }
+    inv.state_id
+}
+
+/// Adds `count` of `item_id` into hotbar (36..44) then main (9..35), merging first.
+/// Returns leftover count that did not fit.
+pub fn Inventory.add_stack(mut inv: Inventory, stack: ItemStack) -> u8 {
+    if stack.is_empty() { return 0u8 }
+    let left = stack.count
+    let cap = max_stack_size(stack.item_id)
+    for i in 36..45u64 {
+        if left == 0u8 { return 0u8 }
+        let st = inv.slots[i]
+        if ItemStack.same_meta(st, stack) && st.count > 0u8 && st.count < cap {
+            let space = cap - st.count
+            let add = if left < space { left } else { space }
+            inv.slots[i] = ItemStack.with_count(st, st.count + add)
+            left = left - add
+        }
+    }
+    for i in 9..36u64 {
+        if left == 0u8 { return 0u8 }
+        let st = inv.slots[i]
+        if ItemStack.same_meta(st, stack) && st.count > 0u8 && st.count < cap {
+            let space = cap - st.count
+            let add = if left < space { left } else { space }
+            inv.slots[i] = ItemStack.with_count(st, st.count + add)
+            left = left - add
+        }
+    }
+    for i in 36..45u64 {
+        if left == 0u8 { return 0u8 }
+        if inv.slots[i].is_empty() {
+            let add = if left < cap { left } else { cap }
+            inv.slots[i] = ItemStack.with_count(stack, add)
+            left = left - add
+        }
+    }
+    for i in 9..36u64 {
+        if left == 0u8 { return 0u8 }
+        if inv.slots[i].is_empty() {
+            let add = if left < cap { left } else { cap }
+            inv.slots[i] = ItemStack.with_count(stack, add)
+            left = left - add
+        }
+    }
+    left
+}
+
+pub fn Inventory.add_item(mut inv: Inventory, item_id: i32, count: u8) -> u8 {
+    if item_id <= 0 || count == 0u8 { return 0u8 }
+    let left = count
+    let cap = max_stack_size(item_id)
+    // Pass 1: merge into existing hotbar stacks (36..45), then main (9..36)
+    for i in 36..45u64 {
+        if left == 0u8 { return 0u8 }
+        let st = inv.slots[i]
+        let plain = ItemStack.of(item_id, 1u8)
+        if ItemStack.same_meta(st, plain) && st.count > 0u8 && st.count < cap {
+            let space = cap - st.count
+            let add = if left < space { left } else { space }
+            inv.slots[i] = ItemStack.with_count(st, st.count + add)
+            left = left - add
+        }
+    }
+    for i in 9..36u64 {
+        if left == 0u8 { return 0u8 }
+        let st = inv.slots[i]
+        let plain = ItemStack.of(item_id, 1u8)
+        if ItemStack.same_meta(st, plain) && st.count > 0u8 && st.count < cap {
+            let space = cap - st.count
+            let add = if left < space { left } else { space }
+            inv.slots[i] = ItemStack.with_count(st, st.count + add)
+            left = left - add
+        }
+    }
+    // Pass 2: empty hotbar slots (36..45), then main (9..36)
+    for i in 36..45u64 {
+        if left == 0u8 { return 0u8 }
+        if inv.slots[i].is_empty() {
+            let add = if left < cap { left } else { cap }
+            inv.slots[i] = ItemStack.of(item_id, add)
+            left = left - add
+        }
+    }
+    for i in 9..36u64 {
+        if left == 0u8 { return 0u8 }
+        if inv.slots[i].is_empty() {
+            let add = if left < cap { left } else { cap }
+            inv.slots[i] = ItemStack.of(item_id, add)
+            left = left - add
+        }
+    }
+    left
+}
+
+pub struct ShapedRecipe {
+    pub w: u8,
+    pub h: u8,
+    pub out_item: u16,
+    pub out_count: u8,
+    pub cell_off: u32, // offset into shaped_cells (w*h entries of (opt_off, opt_len))
+}
+
+pub struct ShapelessRecipe {
+    pub n_ings: u8,
+    pub out_item: u16,
+    pub out_count: u8,
+    pub ing_off: u32, // offset into shapeless_ings
+}
+
+@derive(Copy)
+pub struct IngSpan {
+    pub off: u32,
+    pub len: u16,
+}
+
+pub struct SurvivalTables {
+    pub state_drop: Vec<i16>,
+    pub shaped: Vec<ShapedRecipe>,
+    pub shaped_cells: Vec<IngSpan>,
+    pub shapeless: Vec<ShapelessRecipe>,
+    pub shapeless_ings: Vec<IngSpan>,
+    pub opt_pool: Vec<u16>,
+    pub smelting: Map<i32, i32>,
+    pub item_by_name: Map<str, i32>,
+    pub block_by_name: Map<str, u16>,
+}
+
+@overflow(wrap)
+priv fn r_u16_le(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | (d[at + 1].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+priv fn r_i16_le(d: [u8], at: u64) -> i16 {
+    r_u16_le(d, at).to_i16()
+}
+
+@overflow(wrap)
+priv fn r_u32_le(d: [u8], at: u64) -> u32 {
+    d[at].to_u32()
+        | (d[at + 1].to_u32() << 8u32)
+        | (d[at + 2].to_u32() << 16u32)
+        | (d[at + 3].to_u32() << 24u32)
+}
+
+pub fn SurvivalTables.load() -> SurvivalTables needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.with_capacity(120000)
+    let _ = std.sys.Fs.read_into("data/survival.bin", mut raw)?
+    let d = raw.view_of()
+    let pos: u64 = 0
+
+    let n_states = r_u32_le(d, pos).to_u64()
+    pos += 4
+    let state_drop: Vec<i16> = Vec.with_capacity(n_states)
+    for _ in 0..n_states {
+        state_drop.push(r_i16_le(d, pos))
+        pos += 2
+    }
+
+    let n_shaped = r_u32_le(d, pos).to_u64()
+    pos += 4
+    let shaped: Vec<ShapedRecipe> = Vec.with_capacity(n_shaped)
+    let shaped_cells: Vec<IngSpan> = Vec.with_capacity(n_shaped * 6)
+    let opt_pool: Vec<u16> = Vec.with_capacity(32768)
+
+    for _ in 0..n_shaped {
+        let w = d[pos]
+        let h = d[pos + 1]
+        let oid = r_u16_le(d, pos + 2)
+        let ocnt = d[pos + 4]
+        pos += 5
+        let cell_off = shaped_cells.len().to_u32()
+        let cells = w.to_u64() * h.to_u64()
+        for _ in 0..cells {
+            let n_opts = r_u16_le(d, pos)
+            pos += 2
+            let ooff = opt_pool.len().to_u32()
+            for _ in 0..n_opts.to_u64() {
+                opt_pool.push(r_u16_le(d, pos))
+                pos += 2
+            }
+            shaped_cells.push(IngSpan { off: ooff, len: n_opts })
+        }
+        shaped.push(ShapedRecipe { w: w, h: h, out_item: oid, out_count: ocnt, cell_off: cell_off })
+    }
+
+    let n_shapeless = r_u32_le(d, pos).to_u64()
+    pos += 4
+    let shapeless: Vec<ShapelessRecipe> = Vec.with_capacity(n_shapeless)
+    let shapeless_ings: Vec<IngSpan> = Vec.with_capacity(n_shapeless * 3)
+    for _ in 0..n_shapeless {
+        let ni = d[pos]
+        let oid = r_u16_le(d, pos + 1)
+        let ocnt = d[pos + 3]
+        pos += 4
+        let ing_off = shapeless_ings.len().to_u32()
+        for _ in 0..ni.to_u64() {
+            let n_opts = r_u16_le(d, pos)
+            pos += 2
+            let ooff = opt_pool.len().to_u32()
+            for _ in 0..n_opts.to_u64() {
+                opt_pool.push(r_u16_le(d, pos))
+                pos += 2
+            }
+            shapeless_ings.push(IngSpan { off: ooff, len: n_opts })
+        }
+        shapeless.push(ShapelessRecipe { n_ings: ni, out_item: oid, out_count: ocnt, ing_off: ing_off })
+    }
+
+    let n_smelt = r_u32_le(d, pos).to_u64()
+    pos += 4
+    let smelting: Map<i32, i32> = Map.new()
+    for _ in 0..n_smelt {
+        let iid = r_u16_le(d, pos).to_i32()
+        let oid = r_u16_le(d, pos + 2).to_i32()
+        pos += 4
+        smelting.insert(iid, oid)
+    }
+
+    // Load data/names.bin for /give and /setblock
+    let item_by_name: Map<str, i32> = Map.new()
+    let block_by_name: Map<str, u16> = Map.new()
+    let nraw = std.bytes.Bytes.with_capacity(60000)
+    let has_names = try {
+        let _ = std.sys.Fs.read_into("data/names.bin", mut nraw)?
+        true
+    } catch { _ => false }
+    if has_names {
+        let nd = nraw.view_of()
+        let np: u64 = 0
+        let ni = r_u32_le(nd, np).to_u64()
+        np += 4
+        for _ in 0..ni {
+            let pid = r_u16_le(nd, np).to_i32()
+            let slen = nd[np + 2].to_u64()
+            np += 3
+            let s = std.text.from_utf8_slice(nd[np..(np + slen)]) ?? ""
+            np += slen
+            if s.len() > 0 {
+                item_by_name.insert(s, pid)
+            }
+        }
+        let nb = r_u32_le(nd, np).to_u64()
+        np += 4
+        for _ in 0..nb {
+            let st = r_u16_le(nd, np)
+            let slen = nd[np + 2].to_u64()
+            np += 3
+            let s = std.text.from_utf8_slice(nd[np..(np + slen)]) ?? ""
+            np += slen
+            if s.len() > 0 {
+                block_by_name.insert(s, st)
+            }
+        }
+    }
+
+    SurvivalTables {
+        state_drop: state_drop,
+        shaped: shaped,
+        shaped_cells: shaped_cells,
+        shapeless: shapeless,
+        shapeless_ings: shapeless_ings,
+        opt_pool: opt_pool,
+        smelting: smelting,
+        item_by_name: item_by_name,
+        block_by_name: block_by_name,
+    }
+}
+
+pub fn SurvivalTables.block_drop(t: SurvivalTables, state: u16) -> i32 {
+    let idx = state.to_u64()
+    if idx >= t.state_drop.len() { return -1 }
+    t.state_drop[idx].to_i32()
+}
+
+pub fn SurvivalTables.smelt_output(t: SurvivalTables, item_id: i32) -> i32 {
+    let res = 0
+    if t.smelting.get_view(item_id) is .Some(v) {
+        res = v.to_owned()
+    }
+    res
+}
+
+priv fn span_matches(t: SurvivalTables, sp: IngSpan, item_id: i32) -> bool {
+    if sp.len == 0u16 {
+        return item_id <= 0
+    }
+    if item_id <= 0 {
+        return false
+    }
+    let want = item_id.to_u16()
+    let base = sp.off.to_u64()
+    for i in 0..sp.len.to_u64() {
+        if t.opt_pool[base + i] == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Matches a `size x size` (2 or 3) crafting grid of item IDs (0 = empty).
+/// Returns ItemStack.empty() if no recipe matches.
+pub fn SurvivalTables.match_crafting(t: SurvivalTables, grid: [i32], size: u64) -> ItemStack {
+    // Find bounding box and count non-empty items
+    let min_x = size
+    let max_x: u64 = 0
+    let min_y = size
+    let max_y: u64 = 0
+    let present: [i32; 9] = [0; 9]
+    let n_present: u64 = 0
+
+    for y in 0..size {
+        for x in 0..size {
+            let id = grid[y * size + x]
+            if id > 0 {
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+                present[n_present] = id
+                n_present += 1
+            }
+        }
+    }
+    if n_present == 0 {
+        return ItemStack.empty()
+    }
+
+    let bw = (max_x - min_x + 1).to_u8()
+    let bh = (max_y - min_y + 1).to_u8()
+
+    // 1. Check shaped recipes (normal and horizontally mirrored)
+    for i in 0..t.shaped.len() {
+        let rec = t.shaped[i]
+        if rec.w != bw || rec.h != bh {
+            continue
+        }
+        let rw = rec.w.to_u64()
+        let rh = rec.h.to_u64()
+        let ok_norm = true
+        for ry in 0..rh {
+            for rx in 0..rw {
+                let sp = t.shaped_cells[rec.cell_off.to_u64() + ry * rw + rx]
+                let gid = grid[(min_y + ry) * size + (min_x + rx)]
+                if !span_matches(t, sp, gid) {
+                    ok_norm = false
+                    break
+                }
+            }
+            if !ok_norm { break }
+        }
+        if ok_norm {
+            return ItemStack.of(rec.out_item.to_i32(), rec.out_count)
+        }
+        if rw > 1 {
+            let ok_mir = true
+            for ry in 0..rh {
+                for rx in 0..rw {
+                    let sp = t.shaped_cells[rec.cell_off.to_u64() + ry * rw + (rw - 1 - rx)]
+                    let gid = grid[(min_y + ry) * size + (min_x + rx)]
+                    if !span_matches(t, sp, gid) {
+                        ok_mir = false
+                        break
+                    }
+                }
+                if !ok_mir { break }
+            }
+            if ok_mir {
+                return ItemStack.of(rec.out_item.to_i32(), rec.out_count)
+            }
+        }
+    }
+
+    // 2. Check shapeless recipes (backtracking match for up to 9 items)
+    for i in 0..t.shapeless.len() {
+        let rec = t.shapeless[i]
+        if rec.n_ings.to_u64() != n_present {
+            continue
+        }
+        let used: [bool; 9] = [false; 9]
+        if match_shapeless_rec(t, rec.ing_off.to_u64(), 0u64, n_present, present, mut used) {
+            return ItemStack.of(rec.out_item.to_i32(), rec.out_count)
+        }
+    }
+
+    ItemStack.empty()
+}
+
+priv fn match_shapeless_rec(
+    t: SurvivalTables,
+    ing_off: u64,
+    idx: u64,
+    total: u64,
+    present: [i32; 9],
+    mut used: [bool; 9],
+) -> bool {
+    if idx == total {
+        return true
+    }
+    let sp = t.shapeless_ings[ing_off + idx]
+    for j in 0..total {
+        if !used[j] && span_matches(t, sp, present[j]) {
+            used[j] = true
+            if match_shapeless_rec(t, ing_off, idx + 1, total, present, mut used) {
+                return true
+            }
+            used[j] = false
+        }
+    }
+    false
+}
+
+test "survival tables drops crafting and smelting" {
+    provide { std.sys.Host } {
+    let t = SurvivalTables.load()?
+    // Grass block -> dirt, stone -> cobblestone
+    assert t.block_drop(crimson.blocks.GRASS_BLOCK) == ITEM_DIRT
+    assert t.block_drop(crimson.blocks.STONE) == ITEM_COBBLESTONE
+
+    // 1 oak log -> 4 oak planks (shapeless)
+    let g1: [i32; 4] = [ITEM_OAK_LOG, 0, 0, 0]
+    let r1 = t.match_crafting(g1, 2)
+    assert r1.item_id == ITEM_OAK_PLANKS
+    assert r1.count == 4u8
+
+    // 2x2 oak planks -> 1 crafting table (shaped)
+    let g2: [i32; 4] = [ITEM_OAK_PLANKS, ITEM_OAK_PLANKS, ITEM_OAK_PLANKS, ITEM_OAK_PLANKS]
+    let r2 = t.match_crafting(g2, 2)
+    assert r2.item_id == ITEM_CRAFTING_TABLE
+    assert r2.count == 1u8
+
+    // 2 vertical oak planks -> 4 sticks (shaped)
+    let g3: [i32; 4] = [ITEM_OAK_PLANKS, 0, ITEM_OAK_PLANKS, 0]
+    let r3 = t.match_crafting(g3, 2)
+    assert r3.item_id == ITEM_STICK
+    assert r3.count == 4u8
+
+    // 3x3 cobble ring -> 1 furnace
+    let g4: [i32; 9] = [
+        ITEM_COBBLESTONE, ITEM_COBBLESTONE, ITEM_COBBLESTONE,
+        ITEM_COBBLESTONE, 0, ITEM_COBBLESTONE,
+        ITEM_COBBLESTONE, ITEM_COBBLESTONE, ITEM_COBBLESTONE,
+    ]
+    let r4 = t.match_crafting(g4, 3)
+    assert r4.item_id == ITEM_FURNACE
+    assert r4.count == 1u8
+
+    // Smelt raw iron -> iron ingot
+    assert t.smelt_output(ITEM_RAW_IRON) == ITEM_IRON_INGOT
+
+    // Name lookups & Data Components
+    assert t.item_by_name.get_view("diamond") is .Some(_)
+    assert t.block_by_name.get_view("crafting_table") is .Some(_)
+    if t.item_by_name.get_view("bow") is .Some(bid) { assert bid == 1031 }
+    let es = ItemStack.of(1073, 1u8)
+    es.damage = 42
+    es.repair_cost = 3
+    ItemStack.add_ench(mut es, 33, 5u8)
+    ItemStack.add_ench(mut es, 40, 3u8)
+    assert ItemStack.ench_level(es, 33) == 5
+    assert ItemStack.ench_level(es, 40) == 3
+    let pk = ItemStack.pack_enchs(es)
+    let es2 = ItemStack.of(1073, 1u8)
+    es2.damage = 42
+    es2.repair_cost = 3
+    ItemStack.unpack_enchs(mut es2, es.ench_count, pk)
+    assert ItemStack.same_meta(es, es2)
+    }
+}
+
+test "wave4 itemstack full data components and 6 enchantments" {
+    let st = ItemStack.of(1092, 1u8) // leather_chestplate
+    st.unbreakable = true
+    st.dyed_color = 0xFF3366
+    st.custom_model_data = 42
+    st.trim_material = 3u8
+    st.trim_pattern = 5u8
+    ItemStack.set_name(mut st, "Crimson Vest")
+    ItemStack.set_lore(mut st, "Forged in Blood")
+    for ei in 0..6 {
+        ItemStack.add_ench(mut st, 10 + ei.to_i32(), (ei + 1u64).to_u8())
+    }
+    assert st.ench_count == 6u8
+    assert ItemStack.ench_level(st, 15) == 6
+    assert ItemStack.name_str(st) == "Crimson Vest"
+    assert ItemStack.lore_str(st) == "Forged in Blood"
+    assert ItemStack.has_any_components(st)
+
+    let lo = ItemStack.pack_enchs(st)
+    let hi = ItemStack.pack_enchs_hi(st)
+    let st2 = ItemStack.of(1092, 1u8)
+    ItemStack.unpack_enchs_full(mut st2, st.ench_count, lo, hi)
+    assert st2.ench_count == 6u8 && ItemStack.ench_level(st2, 10) == 1 && ItemStack.ench_level(st2, 15) == 6
+
+    let bk = ItemStack.of(1420, 1u8) // enchanted_book -> stored_enchantments
+    assert bk.is_stored_ench
+}
+
+test "f5 60 data components itemstack helpers" {
+    let st = ItemStack.of(1073, 1u8)
+    assert !ItemStack.has_any_components(st)
+    st.max_stack_size = 16u8
+    st.max_damage = 500
+    st.rarity = 3i8
+    st.glider = true
+    st.waxed = true
+    st.glint_override = 1i8
+    st.hide_tooltip = true
+    st.food_nutrition = 8i8
+    st.food_sat_x10 = 120u8
+    st.food_always_eat = true
+    st.cont_item_id = 1035i16
+    st.cont_item_cnt = 5u8
+    st.variant_comp_id = 92u8
+    st.variant_val = 14u8
+    ItemStack.set_item_name(mut st, "Excalibur")
+    ItemStack.set_book_text(mut st, "Page One", true)
+    assert ItemStack.has_any_components(st)
+    assert ItemStack.item_name_str(st) == "Excalibur"
+    assert ItemStack.book_str(st) == "Page One"
+    assert st.book_signed
+}

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Self-describing runtime collision table loader (data/tables/collision_tables.bin, outside git).
+namespace crimson_entities.collision_tables
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+pub const NUM_BLOCKS: u64 = 1311u64
+pub const NUM_STATES: u64 = 37840u64
+
+pub const PFLAG_CLIMBABLE: u32 = 1u32
+pub const PFLAG_COBWEB: u32 = 2u32
+pub const PFLAG_SWEET_BERRY: u32 = 4u32
+pub const PFLAG_POWDER_SNOW: u32 = 8u32
+pub const PFLAG_BUBBLE_UP: u32 = 16u32
+pub const PFLAG_BUBBLE_DRAG: u32 = 32u32
+pub const PFLAG_CACTUS: u32 = 64u32
+pub const PFLAG_MAGMA: u32 = 128u32
+pub const PFLAG_FIRE: u32 = 256u32
+pub const PFLAG_SUPPRESS_BOUNCE: u32 = 512u32
+pub const PFLAG_FENCE_OR_WALL: u32 = 1024u32
+pub const PFLAG_HONEY: u32 = 2048u32
+pub const PFLAG_SLIME: u32 = 4096u32
+pub const PFLAG_BED: u32 = 8192u32
+pub const PFLAG_HAY: u32 = 16384u32
+pub const PFLAG_SUFFOCATING: u32 = 32768u32
+
+@derive(Copy)
+pub struct Aabb {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+@derive(Copy)
+pub struct ShapeSpan {
+    pub start: u16,
+    pub count: u16,
+}
+
+@derive(Copy)
+pub struct BlockPhys {
+    pub friction: f32,
+    pub speed_factor: f32,
+    pub jump_factor: f32,
+    pub bounce_restitution: f32,
+    pub fall_dist_red: f32,
+    pub fall_dmg_mult: f32,
+    pub flags: u32,
+}
+
+@derive(Copy)
+pub struct StatePhys {
+    pub block_id: u16,
+    pub shape_id: u16,
+    pub fluid_kind: u8,
+    pub suffocating: u8,
+    pub fluid_height_9: u8,
+}
+
+pub struct CollisionTables {
+    pub shapes: Vec<ShapeSpan>,
+    pub boxes: Vec<Aabb>,
+    pub blocks: Vec<BlockPhys>,
+    pub states: Vec<StatePhys>,
+}
+
+priv fn rd_u16(b: Vec<u8>, off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_u32(b: Vec<u8>, off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_u64(b: Vec<u8>, off: u64) -> u64 {
+    rd_u32(b, off).to_u64() | (rd_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn rd_f32(b: Vec<u8>, off: u64) -> f32 {
+    std.f32.from_bits(rd_u32(b, off))
+}
+
+priv fn rd_f64(b: Vec<u8>, off: u64) -> f64 {
+    std.f64.from_bits(rd_u64(b, off))
+}
+
+pub fn load_collision_tables() -> CollisionTables needs { std.sys.Fs } {
+    let blob = read_table_bin("collision_tables.bin")
+    let num_shapes = rd_u32(blob, 4u64).to_u64()
+    let num_boxes = rd_u32(blob, 8u64).to_u64()
+    let num_blocks = rd_u32(blob, 12u64).to_u64()
+    let num_states = rd_u32(blob, 16u64).to_u64()
+    let off: u64 = 20u64
+
+    let shapes: Vec<ShapeSpan> = Vec.with_capacity(num_shapes)
+    let i: u64 = 0u64
+    while i < num_shapes {
+        shapes.push(ShapeSpan { start: rd_u16(blob, off), count: rd_u16(blob, off + 2u64) })
+        off = off + 4u64
+        i = i + 1u64
+    }
+    let boxes: Vec<Aabb> = Vec.with_capacity(num_boxes)
+    i = 0u64
+    while i < num_boxes {
+        boxes.push(Aabb {
+            min_x: rd_f64(blob, off),
+            min_y: rd_f64(blob, off + 8u64),
+            min_z: rd_f64(blob, off + 16u64),
+            max_x: rd_f64(blob, off + 24u64),
+            max_y: rd_f64(blob, off + 32u64),
+            max_z: rd_f64(blob, off + 40u64),
+        })
+        off = off + 48u64
+        i = i + 1u64
+    }
+    let blocks: Vec<BlockPhys> = Vec.with_capacity(num_blocks)
+    i = 0u64
+    while i < num_blocks {
+        blocks.push(BlockPhys {
+            friction: rd_f32(blob, off),
+            speed_factor: rd_f32(blob, off + 4u64),
+            jump_factor: rd_f32(blob, off + 8u64),
+            bounce_restitution: rd_f32(blob, off + 12u64),
+            fall_dist_red: rd_f32(blob, off + 16u64),
+            fall_dmg_mult: rd_f32(blob, off + 20u64),
+            flags: rd_u32(blob, off + 24u64),
+        })
+        off = off + 28u64
+        i = i + 1u64
+    }
+    let num_runs = rd_u32(blob, off).to_u64()
+    off = off + 4u64
+    let states: Vec<StatePhys> = Vec.with_capacity(num_states)
+    let ri: u64 = 0u64
+    while ri < num_runs {
+        let w0 = rd_u32(blob, off)
+        let w1 = rd_u32(blob, off + 4u64)
+        off = off + 8u64
+        let sp = StatePhys {
+            block_id: (w0 & 65535u32).to_u16(),
+            shape_id: (w0 >> 16u32).to_u16(),
+            fluid_kind: (w1 & 15u32).to_u8(),
+            suffocating: ((w1 >> 4u32) & 15u32).to_u8(),
+            fluid_height_9: ((w1 >> 8u32) & 255u32).to_u8(),
+        }
+        let cnt = (w1 >> 16u32).to_u64()
+        let k: u64 = 0u64
+        while k < cnt {
+            states.push(sp)
+            k = k + 1u64
+        }
+        ri = ri + 1u64
+    }
+    CollisionTables { shapes, boxes, blocks, states }
+}

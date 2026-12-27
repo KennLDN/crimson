@@ -1,0 +1,2273 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.server
+
+fn mark_light_dirty(mut s: Server, dim: i32, cx: i32, cz: i32) {
+    for i in 0..s.dirty_light_chunks.len() {
+        let (d, x, z) = s.dirty_light_chunks[i]
+        if d == dim && x == cx && z == cz { return }
+    }
+    s.dirty_light_chunks.push((dim, cx, cz))
+}
+
+fn world_get_light_dim(s: Server, dim: i32, wx: i32, wy: i32, wz: i32) -> (u8, u8) {
+    let min_y = if dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MIN_Y } else { 0 }
+    let max_y = if dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MAX_Y } else { 255 }
+    if wy < min_y || wy > max_y { return (15u8, 0u8) }
+    let cx = crimson.chunk.floor_div(wx, 16)
+    let cz = crimson.chunk.floor_div(wz, 16)
+    let lx = crimson.chunk.floor_mod(wx, 16).to_u64()
+    let lz = crimson.chunk.floor_mod(wz, 16).to_u64()
+    let key = crimson.chunk.chunk_key(cx, cz)
+    if dim == crimson.sim.DIM_THE_NETHER {
+        if s.nether_chunks.get_view(key) is .Some(ch) {
+            return crimson.lighting.chunk_get_light(ch, lx, wy, lz)
+        }
+        return (0u8, 0u8)
+    }
+    if dim == crimson.sim.DIM_THE_END {
+        if s.end_chunks.get_view(key) is .Some(ch) {
+            return crimson.lighting.chunk_get_light(ch, lx, wy, lz)
+        }
+        return (0u8, 0u8)
+    }
+    if s.chunks.get_view(key) is .Some(ch) {
+        return crimson.lighting.chunk_get_light(ch, lx, wy, lz)
+    }
+    (15u8, 0u8)
+}
+
+fn flush_dirty_light(mut s: Server, mut poll: std.sys.Poller, req_ch: std.sync.Channel<BgReq>) needs { std.sys.Poll, std.sys.Net } {
+    if s.pending_light_bcasts.len() > 0u64 {
+        let to_send: Vec<(i32, std.bytes.Bytes)> = []
+        while s.pending_light_bcasts.len() > 0u64 {
+            let popped: Option<(i32, std.bytes.Bytes)> = try { .Some(s.pending_light_bcasts.pop()?) } catch { _ => .None }
+            if popped is .Some(item) { to_send.push(move item) }
+        }
+        while to_send.len() > 0u64 {
+            let popped: Option<(i32, std.bytes.Bytes)> = try { .Some(to_send.pop()?) } catch { _ => .None }
+            if popped is .Some((ldim, lpkt)) {
+                broadcast_dim(mut s, mut poll, ldim, lpkt.view_of(), -1)
+            }
+        }
+    }
+    let total = s.dirty_light_chunks.len()
+    if total == 0u64 { return }
+    let budget: u64 = if total > 2u64 { 2u64 } else { total }
+    let batch: Vec<(i32, i32, i32)> = []
+    let remain: Vec<(i32, i32, i32)> = []
+    for i in 0..total {
+        if i < budget { batch.push(s.dirty_light_chunks[i]) } else { remain.push(s.dirty_light_chunks[i]) }
+    }
+    s.dirty_light_chunks = remain
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+
+    for bi in 0..batch.len() {
+        let (dim, cx, cz) = batch[bi]
+        if dim == crimson.sim.DIM_OVERWORLD {
+            let ckey = crimson.chunk.chunk_key(cx, cz)
+            if s.decor_locked.contains(ckey) || s.pending_lw.contains(ckey) {
+                s.dirty_light_chunks.push((dim, cx, cz))
+                continue
+            }
+        }
+        let cxs: Vec<i32> = []
+        let czs: Vec<i32> = []
+        let sec_lists: Vec<Vec<crimson.chunk.Section>> = []
+        for dz in (-1i32)..=1i32 {
+            for dx in (-1i32)..=1i32 {
+                let nx = cx + dx
+                let nz = cz + dz
+                let nkey = crimson.chunk.chunk_key(nx, nz)
+                if dim == crimson.sim.DIM_THE_NETHER {
+                    if s.nether_chunks.get_view(nkey) is .Some(ch) {
+                        if ch.sections.len() > 0u64 {
+                            cxs.push(nx); czs.push(nz); sec_lists.push(ch.sections.clone())
+                        }
+                    }
+                } else if dim == crimson.sim.DIM_THE_END {
+                    if s.end_chunks.get_view(nkey) is .Some(ch) {
+                        if ch.sections.len() > 0u64 {
+                            cxs.push(nx); czs.push(nz); sec_lists.push(ch.sections.clone())
+                        }
+                    }
+                } else {
+                    if !s.decor_locked.contains(nkey) && !s.pending_lw.contains(nkey) {
+                        if s.chunks.get_view(nkey) is .Some(ch) {
+                            if ch.sections.len() > 0u64 {
+                                cxs.push(nx); czs.push(nz); sec_lists.push(ch.sections.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cxs.len() == 0u64 { continue }
+        let _ = std.sync.Channel.send(req_ch, .Relight3x3 {
+            dim: dim,
+            cxs: move cxs,
+            czs: move czs,
+            sec_lists: move sec_lists,
+            threshold: bthr,
+        })
+    }
+}
+
+fn set_block_world_bcast(mut s: Server, mut poll: std.sys.Poller, dim: i32, wx: i32, wy: i32, wz: i32, state: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let old = world_set_block_dim(mut s, dim, wx, wy, wz, state)
+    if old != state {
+        let bthr = crimson.proto.COMPRESSION_THRESHOLD
+        s.bcast.clear()
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, wx, wy, wz, state)
+        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+    }
+}
+
+fn is_redstone_active_state(s: Server, st: u16) -> bool {
+    if st == 0u16 { return false }
+    if st >= 34970u16 && st <= 35001u16 { return true } // copper bulbs
+    if st >= 2350u16 && st <= 2384u16 { return true }   // powered/detector/activator rails
+    if st >= 25627u16 && st <= 25730u16 { return true } // sculk sensors
+    if st >= 677u16 && st <= 1476u16 { return true }    // note blocks
+    if st >= 25015u16 && st <= 25062u16 { return true } // bells
+    if st >= 37532u16 && st <= 37579u16 { return true } // crafters
+    if st.to_u64() < s.block_meta.states.len() {
+        let bid = s.block_meta.states[st.to_u64()].block_id.to_u64()
+        if bid < s.redstone_tables.blocks.len() {
+            if s.redstone_tables.blocks[bid].kind != crimson_gameplay.redstone_tables.RK_NONE {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn on_block_changed(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32) {
+    notify_warden_vibration(mut s, dim, -1, wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 35)
+    let fire_bid = s.ff_tables.states[s.ff_tables.fire_ids[0u64].to_u64()].block_id
+    let dxs: [i32; 7] = [0, 1, -1, 0, 0, 0, 0]
+    let dys: [i32; 7] = [0, 0, 0, 1, -1, 0, 0]
+    let dzs: [i32; 7] = [0, 0, 0, 0, 0, 1, -1]
+    for k in 0..7u64 {
+        let nx = wx + dxs[k]
+        let ny = wy + dys[k]
+        let nz = wz + dzs[k]
+        let st = world_get_block_dim(s, dim, nx, ny, nz)
+        if crimson.sim.is_gravity_block(st) {
+            crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 2i64, dim, nx, ny, nz, crimson.sim.TICK_GRAVITY)
+        }
+        if st.to_u64() < s.ff_tables.states.len() {
+            let sff = s.ff_tables.states[st.to_u64()]
+            let fkind = (sff.fluid_packed >> 5u8) & 3u8
+            if fkind == 1u8 {
+                crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 5i64, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
+            } else if fkind == 2u8 {
+                let delay: i64 = if dim == crimson.sim.DIM_THE_NETHER { 10i64 } else { 30i64 }
+                crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + delay, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
+            } else if sff.block_id == fire_bid {
+                let fdelay = 30i64 + (next_rand(mut s) % 10u64).to_i64()
+                crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + fdelay, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
+            }
+        }
+        if crimson.sim.is_redstone_wire(st) || crimson.sim.is_redstone_power_source(st) || crimson.sim.is_lamp(st) || crimson.sim.is_any_door(st) || crimson.sim.is_tnt(st) || crimson.sim.is_lever(st) || crimson.sim.is_button(st) || (st >= 2350u16 && st <= 2384u16) || (st >= 13443u16 && st <= 13458u16) || (st >= 9117u16 && st <= 9180u16) || (st >= 8555u16 && st <= 8564u16) || (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 34970u16 && st <= 35001u16) {
+            crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, nx, ny, nz, crimson.sim.TICK_REDSTONE)
+        }
+        // R50: Concrete Powder (19232..19247) & Dry Sponge (659) immediate fluid-contact tick!
+        if (st >= 19232u16 && st <= 19247u16) || st == 659u16 {
+            crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
+        }
+        // Observer (17662..17673): detect neighbor update in front of facing direction -> 2-tick pulse!
+        if k > 0u64 && st >= 17662u16 && st <= 17673u16 {
+            let dir_idx = (st - 17662u16) / 2u16
+            let fdx: i32 = if dir_idx == 1u16 { 1 } else if dir_idx == 3u16 { -1 } else { 0 }
+            let fdy: i32 = if dir_idx == 4u16 { 1 } else if dir_idx == 5u16 { -1 } else { 0 }
+            let fdz: i32 = if dir_idx == 0u16 { -1 } else if dir_idx == 2u16 { 1 } else { 0 }
+            if nx + fdx == wx && ny + fdy == wy && nz + fdz == wz {
+                crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 2i64, dim, nx, ny, nz, crimson.sim.TICK_OBSERVER)
+            }
+        }
+    }
+    let self_st = world_get_block_dim(s, dim, wx, wy, wz)
+    if self_st < 17662u16 || self_st > 17673u16 {
+        let need_rs = is_redstone_active_state(s, self_st)
+        if !need_rs {
+            for rdy in (-1i32)..=1i32 {
+                if need_rs { break }
+                for rdz in (-1i32)..=1i32 {
+                    if need_rs { break }
+                    for rdx in (-1i32)..=1i32 {
+                        if rdx == 0 && rdy == 0 && rdz == 0 { continue }
+                        if is_redstone_active_state(s, world_get_block_dim(s, dim, wx + rdx, wy + rdy, wz + rdz)) {
+                            need_rs = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !need_rs {
+            if is_redstone_active_state(s, world_get_block_dim(s, dim, wx + 2, wy, wz))
+                || is_redstone_active_state(s, world_get_block_dim(s, dim, wx - 2, wy, wz))
+                || is_redstone_active_state(s, world_get_block_dim(s, dim, wx, wy + 2, wz))
+                || is_redstone_active_state(s, world_get_block_dim(s, dim, wx, wy - 2, wz))
+                || is_redstone_active_state(s, world_get_block_dim(s, dim, wx, wy, wz + 2))
+                || is_redstone_active_state(s, world_get_block_dim(s, dim, wx, wy, wz - 2)) {
+                need_rs = true
+            }
+        }
+        if need_rs {
+            crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, wx, wy, wz, crimson.sim.TICK_REDSTONE)
+        }
+    }
+}
+
+fn process_fluid_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: i32, y: i32, z: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let center_st = world_get_block_dim(s, dim, x, y, z)
+    // R50a: Concrete Powder (19232..19247) touching water on any non-down side hardens to Concrete (st - 1392)!
+    if center_st >= 19232u16 && center_st <= 19247u16 {
+        let ndx: [i32; 5] = [1, -1, 0, 0, 0]
+        let ndy: [i32; 5] = [0, 0, 1, 0, 0]
+        let ndz: [i32; 5] = [0, 0, 0, 1, -1]
+        for ni in 0u64..5u64 {
+            let nst = world_get_block_dim(s, dim, x + ndx[ni], y + ndy[ni], z + ndz[ni])
+            if nst >= 89u16 && nst <= 104u16 {
+                set_block_world_bcast(mut s, mut poll, dim, x, y, z, center_st - 1392u16)
+                on_block_changed(mut s, dim, x, y, z)
+                return
+            }
+        }
+        return
+    }
+    // R50b: Dry Sponge (659) absorbs up to 65 water blocks within Manhattan distance 6 -> Wet Sponge (660)!
+    if center_st == 659u16 {
+        let qx: Vec<i32> = [x]
+        let qy: Vec<i32> = [y]
+        let qz: Vec<i32> = [z]
+        let qd: Vec<i32> = [0]
+        let head: u64 = 0u64
+        let absorbed: i32 = 0
+        let adx: [i32; 6] = [1, -1, 0, 0, 0, 0]
+        let ady: [i32; 6] = [0, 0, 1, -1, 0, 0]
+        let adz: [i32; 6] = [0, 0, 0, 0, 1, -1]
+        while head < qx.len() && absorbed < 65 {
+            let cx_s = qx[head]; let cy_s = qy[head]; let cz_s = qz[head]; let cd_s = qd[head]
+            head += 1u64
+            if cd_s >= 6 { continue }
+            for ai in 0u64..6u64 {
+                let nx_s = cx_s + adx[ai]; let ny_s = cy_s + ady[ai]; let nz_s = cz_s + adz[ai]
+                let nst_s = world_get_block_dim(s, dim, nx_s, ny_s, nz_s)
+                if nst_s >= 89u16 && nst_s <= 104u16 {
+                    set_block_world_bcast(mut s, mut poll, dim, nx_s, ny_s, nz_s, 0u16)
+                    absorbed += 1
+                    qx.push(nx_s); qy.push(ny_s); qz.push(nz_s); qd.push(cd_s + 1)
+                    if absorbed >= 65 { break }
+                }
+            }
+        }
+        if absorbed > 0 {
+            set_block_world_bcast(mut s, mut poll, dim, x, y, z, 660u16)
+            on_block_changed(mut s, dim, x, y, z)
+        }
+        return
+    }
+    // R48: Immediate Water + Lava interaction (Obsidian for lava source 105, Cobblestone for flowing lava 106..120)!
+    if center_st >= 105u16 && center_st <= 120u16 {
+        let ldx: [i32; 5] = [1, -1, 0, 0, 0]
+        let ldy: [i32; 5] = [0, 0, 1, 0, 0]
+        let ldz: [i32; 5] = [0, 0, 0, 1, -1]
+        for li in 0u64..5u64 {
+            let nst = world_get_block_dim(s, dim, x + ldx[li], y + ldy[li], z + ldz[li])
+            if nst >= 89u16 && nst <= 104u16 {
+                let conv_st = if center_st == 105u16 { crimson.blocks.OBSIDIAN } else { crimson.blocks.COBBLESTONE }
+                set_block_world_bcast(mut s, mut poll, dim, x, y, z, conv_st)
+                on_block_changed(mut s, dim, x, y, z)
+                return
+            }
+        }
+    } else if center_st >= 89u16 && center_st <= 104u16 {
+        let wdx: [i32; 5] = [1, -1, 0, 0, 0]
+        let wdy: [i32; 5] = [0, 0, -1, 0, 0]
+        let wdz: [i32; 5] = [0, 0, 0, 1, -1]
+        for wi in 0u64..5u64 {
+            let nx_l = x + wdx[wi]; let ny_l = y + wdy[wi]; let nz_l = z + wdz[wi]
+            let nst = world_get_block_dim(s, dim, nx_l, ny_l, nz_l)
+            if nst >= 105u16 && nst <= 120u16 {
+                let conv_st = if nst == 105u16 { crimson.blocks.OBSIDIAN } else { crimson.blocks.COBBLESTONE }
+                set_block_world_bcast(mut s, mut poll, dim, nx_l, ny_l, nz_l, conv_st)
+                on_block_changed(mut s, dim, nx_l, ny_l, nz_l)
+            } else if nst >= 19232u16 && nst <= 19247u16 {
+                set_block_world_bcast(mut s, mut poll, dim, nx_l, ny_l, nz_l, nst - 1392u16)
+                on_block_changed(mut s, dim, nx_l, ny_l, nz_l)
+            }
+        }
+    }
+    if center_st.to_u64() >= s.ff_tables.states.len() { return }
+    let sff = s.ff_tables.states[center_st.to_u64()]
+    let fkind = (sff.fluid_packed >> 5u8) & 3u8
+    let fire_bid = s.ff_tables.states[s.ff_tables.fire_ids[0u64].to_u64()].block_id
+    let is_fire = sff.block_id == fire_bid
+    if fkind == 0u8 && !is_fire { return }
+
+    // Bounded local 13x9x13 official Vanilla FluidFireWorld centered at (6, 4, 6)
+    let sx = 13i32
+    let sy = 9i32
+    let sz = 13i32
+    let ox = x - 6
+    let oy = y - 4
+    let oz = z - 6
+    let w = crimson_entities.fluids_fire.ff_world_new(sx, sy, sz, dim == crimson.sim.DIM_THE_NETHER)
+    let diff_i = if s.srv_state.difficulty.len() == 0u64 { 2i32 }
+        else if s.srv_state.difficulty[0u64] == 112u8 { 0i32 }
+        else if s.srv_state.difficulty[0u64] == 101u8 { 1i32 }
+        else if s.srv_state.difficulty[0u64] == 104u8 { 3i32 }
+        else { 2i32 }
+    w.difficulty = diff_i
+
+    let orig: Vec<u16> = Vec.with_capacity((sx * sy * sz).to_u64())
+    for ly in 0..sy.to_u64() {
+        for lz in 0..sz.to_u64() {
+            for lx in 0..sx.to_u64() {
+                let st = world_get_block_dim(s, dim, ox + lx.to_i32(), oy + ly.to_i32(), oz + lz.to_i32())
+                orig.push(st)
+                w = crimson_entities.fluids_fire.ff_set_raw(w, lx.to_i32(), ly.to_i32(), lz.to_i32(), st)
+            }
+        }
+    }
+
+    if is_fire {
+        if gr_int(s, "fire_spread_radius_around_player", 128) > 0 {
+            let rng0 = s.ff_rng
+            let (w2, rng1) = crimson_entities.fluids_fire.fire_tick_at(w, s.ff_tables, 6i32, 4i32, 6i32, rng0)
+            w = w2
+            s.ff_rng = rng1
+            // Re-schedule fire if still burning
+            let after_st = crimson_entities.fluids_fire.ff_get(w, 6i32, 4i32, 6i32)
+            if after_st.to_u64() < s.ff_tables.states.len() && s.ff_tables.states[after_st.to_u64()].block_id == fire_bid {
+                let fdelay = 30i64 + (next_rand(mut s) % 10u64).to_i64()
+                crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + fdelay, dim, x, y, z, crimson.sim.TICK_FLUID)
+            }
+        }
+    } else {
+        w.fluid_ticks.push(crimson_entities.fluids_fire.ScheduledFluidTick {
+            x: 6i32, y: 4i32, z: 6i32,
+            fluid_kind: fkind,
+            trigger_tick: 1i64,
+            sub_order: 0u64,
+        })
+        w = crimson_entities.fluids_fire.step_fluid_tick(w, s.ff_tables, s.collision_tables)
+    }
+
+    // Write back every changed block and broadcast to clients
+    let idx: u64 = 0u64
+    for ly in 0..sy.to_u64() {
+        for lz in 0..sz.to_u64() {
+            for lx in 0..sx.to_u64() {
+                let ns = crimson_entities.fluids_fire.ff_get(w, lx.to_i32(), ly.to_i32(), lz.to_i32())
+                if ns != orig[idx] {
+                    set_block_world_bcast(mut s, mut poll, dim, ox + lx.to_i32(), oy + ly.to_i32(), oz + lz.to_i32(), ns)
+                    if ns.to_u64() < s.ff_tables.states.len() && s.ff_tables.states[ns.to_u64()].block_id == fire_bid {
+                        let fdelay = 30i64 + (next_rand(mut s) % 10u64).to_i64()
+                        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + fdelay, dim, ox + lx.to_i32(), oy + ly.to_i32(), oz + lz.to_i32(), crimson.sim.TICK_FLUID)
+                    }
+                }
+                idx += 1u64
+            }
+        }
+    }
+
+    // Forward all newly scheduled Vanilla fluid ticks to the live server tick queue
+    for ti in 0..w.fluid_ticks.len() {
+        let tk = w.fluid_ticks[ti]
+        let delay = tk.trigger_tick - w.game_tick
+        let d_eff = if delay < 1i64 { 1i64 } else { delay }
+        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + d_eff, dim, ox + tk.x, oy + tk.y, oz + tk.z, crimson.sim.TICK_FLUID)
+    }
+}
+
+fn process_gravity_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: i32, y: i32, z: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let st = world_get_block_dim(s, dim, x, y, z)
+    if !crimson.sim.is_gravity_block(st) { return }
+    let below = world_get_block_dim(s, dim, x, y - 1, z)
+    if s.tables.is_air(below) || s.tables.is_fluid(below) {
+        set_block_world_bcast(mut s, mut poll, dim, x, y, z, crimson.blocks.AIR)
+        on_block_changed(mut s, dim, x, y, z)
+
+        let eid = s.next_entity_id
+        s.next_entity_id += 1
+        let uhi = next_rand(mut s)
+        let ulo = next_rand(mut s)
+        let fx = x.to_f64() + 0.5
+        let fy = y.to_f64()
+        let fz = z.to_f64() + 0.5
+        let fb = crimson.sim.FallingBlock {
+            eid: eid, dim: dim, uuid_hi: uhi, uuid_lo: ulo,
+            state: st, x: fx, y: fy, z: fz, vy: 0.0, age: 0, dead: false,
+        }
+        let thr = crimson.proto.COMPRESSION_THRESHOLD
+        s.bcast.clear()
+        crimson.packets.write_add_entity(
+            mut s.bcast, mut s.tx, thr, eid, uhi, ulo, crimson.sim.ENTITY_FALLING_BLOCK,
+            fx, fy, fz, 0.0f32, 0.0f32, st.to_i32(), 0.0, 0.0, 0.0,
+        )
+        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+        s.falling_blocks.push(fb)
+    }
+}
+
+fn tick_falling_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let thr = crimson.proto.COMPRESSION_THRESHOLD
+    let any_dead = false
+    for i in 0..s.falling_blocks.len() {
+        let fb = s.falling_blocks[i]
+        if fb.dead { continue }
+        fb.age += 1
+        fb.vy -= 0.04
+        if fb.vy < -1.5 { fb.vy = -1.5 }
+        fb.y += fb.vy
+        let min_y = if fb.dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MIN_Y } else { 0 }
+        let bx = floor_coord(fb.x)
+        let by = floor_coord(fb.y)
+        let bz = floor_coord(fb.z)
+        let hit = world_get_block_dim(s, fb.dim, bx, by, bz)
+        if by < min_y || fb.age > 600 {
+            fb.dead = true
+            any_dead = true
+            s.bcast.clear()
+            crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, fb.eid)
+            broadcast_dim(mut s, mut poll, fb.dim, s.bcast.view_of(), -1)
+        } else if s.tables.is_solid(hit) {
+            let land_y = by + 1
+            let land_st = world_get_block_dim(s, fb.dim, bx, land_y, bz)
+            fb.dead = true
+            any_dead = true
+            s.bcast.clear()
+            crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, fb.eid)
+            broadcast_dim(mut s, mut poll, fb.dim, s.bcast.view_of(), -1)
+            if !s.tables.is_air(land_st) && !s.tables.is_fluid(land_st) {
+                // R49: Sand/Gravel falling onto torch/non-solid block breaks into dropped ItemEntity!
+                let drop_iid = if fb.state == 121u16 { 100 }
+                    else if fb.state == 126u16 { 103 }
+                    else if fb.state == 127u16 { 104 }
+                    else { s.anvil_lut.item_id(s.anvil_lut.state_block_name(fb.state)) }
+                if drop_iid > 0 {
+                    spawn_item_entity_world(mut s, mut poll, fb.dim, crimson.survival.ItemStack.of(drop_iid, 1u8), bx.to_f64() + 0.5, land_y.to_f64() + 0.3, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+                }
+            } else {
+                set_block_world_bcast(mut s, mut poll, fb.dim, bx, land_y, bz, fb.state)
+                on_block_changed(mut s, fb.dim, bx, land_y, bz)
+            }
+        } else if (fb.age % 2) == 0 {
+            s.bcast.clear()
+            crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, thr, fb.eid, fb.x, fb.y, fb.z, 0.0f32, 0.0f32, false)
+            broadcast_dim(mut s, mut poll, fb.dim, s.bcast.view_of(), -1)
+        }
+        s.falling_blocks[i] = fb
+    }
+    if any_dead {
+        let kept: Vec<crimson.sim.FallingBlock> = []
+        for i in 0..s.falling_blocks.len() {
+            if !s.falling_blocks[i].dead { kept.push(s.falling_blocks[i]) }
+        }
+        s.falling_blocks = kept
+    }
+}
+
+fn ignite_tnt_world(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: f64, y: f64, z: f64, fuse: i32) needs { std.sys.Poll, std.sys.Net } {
+    let eid = s.next_entity_id
+    s.next_entity_id += 1
+    let uhi = next_rand(mut s)
+    let ulo = next_rand(mut s)
+    let vx = (rand_unit(mut s) - 0.5) * 0.08
+    let vz = (rand_unit(mut s) - 0.5) * 0.08
+    let t = crimson.sim.PrimedTnt {
+        eid: eid, dim: dim, uuid_hi: uhi, uuid_lo: ulo,
+        x: x, y: y, z: z, vx: vx, vy: 0.2, vz: vz,
+        fuse: fuse, dead: false,
+    }
+    let thr = crimson.proto.COMPRESSION_THRESHOLD
+    s.bcast.clear()
+    crimson.packets.write_add_entity(
+        mut s.bcast, mut s.tx, thr, eid, uhi, ulo, crimson.sim.ENTITY_TNT,
+        x, y, z, 0.0f32, 0.0f32, 0, vx, 0.2, vz,
+    )
+    broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+    s.tnts.push(t)
+}
+
+fn difficulty_id_of(d: Vec<u8>) -> i32 {
+    if d.len() == 0u64 { return 2 }
+    let b0 = d[0u64]
+    if b0 == 112u8 || b0 == 80u8 { 0 }
+    else if b0 == 101u8 || b0 == 69u8 { 1 }
+    else if b0 == 104u8 || b0 == 72u8 { 3 }
+    else { 2 }
+}
+
+fn explode(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f64, cz: f64, radius: f64) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    // Exact MC 26.4.1 ServerExplosion 16x16x16 raycast using official BlockInfo.blast_resistance!
+    let blown_keys: Set<i64> = Set.new()
+    let blown_x: Vec<i32> = []
+    let blown_y: Vec<i32> = []
+    let blown_z: Vec<i32> = []
+    let exp_rng = crimson_mobs.projectiles_vehicles.rng_new(next_rand(mut s).to_i64())
+    let xx: i32 = 0
+    while xx < 16 {
+        let yy: i32 = 0
+        while yy < 16 {
+            let zz: i32 = 0
+            while zz < 16 {
+                if xx == 0 || xx == 15 || yy == 0 || yy == 15 || zz == 0 || zz == 15 {
+                    let xd = ((xx.to_f32() / 15.0f32) * 2.0f32 - 1.0f32).to_f64()
+                    let yd = ((yy.to_f32() / 15.0f32) * 2.0f32 - 1.0f32).to_f64()
+                    let zd = ((zz.to_f32() / 15.0f32) * 2.0f32 - 1.0f32).to_f64()
+                    let d = std.f64.sqrt(xd * xd + yd * yd + zd * zd)
+                    let dx = xd / d
+                    let dy = yd / d
+                    let dz = zd / d
+                    let rem = radius.to_f32() * (0.7f32 + crimson_mobs.projectiles_vehicles.rng_next_float(mut exp_rng) * 0.6f32)
+                    let xp = cx
+                    let yp = cy
+                    let zp = cz
+                    let step = 0.3f32.to_f64()
+                    while rem > 0.0f32 {
+                        let wx = floor_coord(xp)
+                        let wy = floor_coord(yp)
+                        let wz = floor_coord(zp)
+                        let st = world_get_block_dim(s, dim, wx, wy, wz)
+                        if !s.tables.is_air(st) {
+                            let res = if s.tables.is_fluid(st) {
+                                100.0f32
+                            } else {
+                                s.block_meta.block_of(st).blast_resistance
+                            }
+                            rem -= (res + 0.3f32) * 0.3f32
+                            if rem > 0.0f32 {
+                                let pk = crimson.proto.pack_block_pos(wx, wy, wz)
+                                if !blown_keys.contains(pk) {
+                                    blown_keys.insert(pk)
+                                    blown_x.push(wx)
+                                    blown_y.push(wy)
+                                    blown_z.push(wz)
+                                }
+                            }
+                        }
+                        xp += dx * step
+                        yp += dy * step
+                        zp += dz * step
+                        rem -= 0.22500001f32
+                    }
+                }
+                zz += 1
+            }
+            yy += 1
+        }
+        xx += 1
+    }
+    // Emit exact MC 26.4.1 ClientboundExplodePacket (Play CB 37) BEFORE block updates (Vanilla order)
+    s.bcast.clear()
+    crimson.packets.write_explode(mut s.bcast, mut s.tx, bthr, cx, cy, cz, radius.to_f32(), blown_x.len().to_i32())
+    broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+
+    for bi in 0..blown_x.len() {
+        let wx = blown_x[bi]
+        let wy = blown_y[bi]
+        let wz = blown_z[bi]
+        let st = world_get_block_dim(s, dim, wx, wy, wz)
+        if s.tables.is_air(st) || s.tables.is_fluid(st) { continue }
+        let _ = world_set_block_dim(mut s, dim, wx, wy, wz, crimson.blocks.AIR)
+        s.bcast.clear()
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, wx, wy, wz, crimson.blocks.AIR)
+        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+        on_block_changed(mut s, dim, wx, wy, wz)
+        if crimson.sim.is_tnt(st) {
+            ignite_tnt_world(mut s, mut poll, dim, wx.to_f64() + 0.5, wy.to_f64(), wz.to_f64() + 0.5, 15)
+        } else {
+            spawn_vanilla_block_loot(mut s, mut poll, dim, wx, wy, wz, st, 0u16, radius.to_f32())
+        }
+    }
+
+    // Blast damage + knockback to players in dim
+    let dmg_r = radius * 2.0
+    for pi in 0..s.active_fds.len() {
+        let idx = s.active_fds[pi].to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(c) {
+            if c.state == .Play && c.dim == dim && !c.dead {
+                let dx = c.x - cx
+                let dy = (c.y + 0.9) - cy
+                let dz = c.z - cz
+                let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                if dist < dmg_r {
+                    let impact = 1.0 - (dist / dmg_r)
+                    let dmg = (impact * 24.0).to_f32()
+                    apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_GENERIC, -1, "blew up")
+                    let inv_d = if dist > 0.01 { 1.0 / dist } else { 1.0 }
+                    crimson.packets.write_set_entity_motion(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, dx * inv_d * impact, 0.4 * impact + 0.15, dz * inv_d * impact)
+                    let _ = flush_conn(mut poll, mut c)
+                }
+            }
+            let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+        }
+    }
+
+    // Blast knockback to nearby PrimedTnt entities (exact Vanilla TNT cannons!)
+    for ti_e in 0u64..s.tnts.len() {
+        let tn = s.tnts[ti_e]
+        if tn.dead || tn.dim != dim { continue }
+        let dx_t = tn.x - cx
+        let dy_t = (tn.y + 0.5) - cy
+        let dz_t = tn.z - cz
+        let dist_t = std.f64.sqrt(dx_t * dx_t + dy_t * dy_t + dz_t * dz_t)
+        if dist_t < dmg_r && dist_t > 0.001 {
+            let imp_t = 1.0 - (dist_t / dmg_r)
+            tn.vx += (dx_t / dist_t) * imp_t
+            tn.vy += (dy_t / dist_t) * imp_t + 0.15 * imp_t
+            tn.vz += (dz_t / dist_t) * imp_t
+            s.tnts[ti_e] = tn
+            s.bcast.clear()
+            crimson.packets.write_set_entity_motion(mut s.bcast, mut s.tx, bthr, tn.eid, tn.vx, tn.vy, tn.vz)
+            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+        }
+    }
+
+    // Blast damage to mobs in dim
+    for mi in 0..s.mobs.len() {
+        let m = s.mobs[mi]
+        if m.dead || m.dim != dim { continue }
+        let dx = m.x - cx
+        let dy = (m.y + 0.9) - cy
+        let dz = m.z - cz
+        let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < dmg_r {
+            let impact = 1.0 - (dist / dmg_r)
+            m.health = m.health - (impact * 24.0).to_f32()
+            if m.health <= 0.0f32 {
+                m.dead = true
+                s.bcast.clear()
+                crimson.packets.write_entity_event(mut s.bcast, mut s.tx, bthr, m.eid, 3u8)
+                crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, bthr, m.eid)
+                broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                s.mobs[mi] = m
+                on_mob_killed(mut s, mut poll, m)
+            } else {
+                s.mobs[mi] = m
+            }
+        }
+    }
+}
+
+fn tick_tnts(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    let thr = crimson.proto.COMPRESSION_THRESHOLD
+    let any_dead = false
+    let blasts_dim: Vec<i32> = []
+    let blasts_x: Vec<f64> = []
+    let blasts_y: Vec<f64> = []
+    let blasts_z: Vec<f64> = []
+
+    for i in 0..s.tnts.len() {
+        let t = s.tnts[i]
+        if t.dead { continue }
+        t.fuse -= 1
+        t.vy -= 0.04
+        let nx = t.x + t.vx
+        let ny = t.y + t.vy
+        let nz = t.z + t.vz
+        let below = world_get_block_dim(s, t.dim, floor_coord(nx), floor_coord(ny), floor_coord(nz))
+        if s.tables.is_solid(below) && t.vy <= 0.0 {
+            t.y = (floor_coord(ny) + 1).to_f64()
+            t.vx *= 0.7
+            t.vy = 0.0
+            t.vz *= 0.7
+        } else {
+            t.x = nx
+            t.y = ny
+            t.z = nz
+            t.vx *= 0.98
+            t.vy *= 0.98
+            t.vz *= 0.98
+        }
+
+        if t.fuse <= 0 {
+            t.dead = true
+            any_dead = true
+            s.bcast.clear()
+            crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, t.eid)
+            broadcast_dim(mut s, mut poll, t.dim, s.bcast.view_of(), -1)
+            blasts_dim.push(t.dim)
+            blasts_x.push(t.x)
+            blasts_y.push(t.y + 0.5)
+            blasts_z.push(t.z)
+        } else if (t.fuse % 2) == 0 {
+            s.bcast.clear()
+            crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, thr, t.eid, t.x, t.y, t.z, 0.0f32, 0.0f32, false)
+            broadcast_dim(mut s, mut poll, t.dim, s.bcast.view_of(), -1)
+        }
+        s.tnts[i] = t
+    }
+
+    if any_dead {
+        let kept: Vec<crimson.sim.PrimedTnt> = []
+        for i in 0..s.tnts.len() {
+            if !s.tnts[i].dead { kept.push(s.tnts[i]) }
+        }
+        s.tnts = kept
+    }
+
+    for i in 0..blasts_dim.len() {
+        explode(mut s, mut poll, blasts_dim[i], blasts_x[i], blasts_y[i], blasts_z[i], 4.0)
+    }
+}
+
+fn has_direct_power(s: Server, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let ndx: [i32; 7] = [0, 1, -1, 0, 0, 0, 0]
+    let ndy: [i32; 7] = [0, 0, 0, 1, -1, 0, 0]
+    let ndz: [i32; 7] = [0, 0, 0, 0, 0, 1, -1]
+    for k in 0..7u64 {
+        let st = world_get_block_dim(s, dim, x + ndx[k], y + ndy[k], z + ndz[k])
+        if crimson.sim.is_redstone_power_source(st) { return true }
+    }
+    false
+}
+
+fn summon_experience_orb(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd: str, sx: f64, sy: f64, sz: f64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let xp_val = 20i32
+    let vpos_opt: i64 = -1i64
+    let rlen_xp = raw_cmd.len()
+    if rlen_xp >= 6u64 {
+        for si_xp in 0u64..(rlen_xp - 5u64) {
+            if raw_cmd.byte(si_xp) == 86u8 && raw_cmd.byte(si_xp + 1u64) == 97u8 && raw_cmd.byte(si_xp + 2u64) == 108u8 && raw_cmd.byte(si_xp + 3u64) == 117u8 && raw_cmd.byte(si_xp + 4u64) == 101u8 && raw_cmd.byte(si_xp + 5u64) == 58u8 {
+                vpos_opt = si_xp.to_i64()
+                break
+            }
+        }
+    }
+    if vpos_opt >= 0i64 {
+        let p_xp = vpos_opt.to_u64() + 6u64
+        let acc_xp = 0i32
+        let any_d = false
+        while p_xp < rlen_xp {
+            let ch_xp = raw_cmd.byte(p_xp)
+            if ch_xp >= 48u8 && ch_xp <= 57u8 {
+                acc_xp = acc_xp * 10 + (ch_xp - 48u8).to_i32()
+                any_d = true
+                p_xp += 1u64
+            } else { break }
+        }
+        if any_d && acc_xp > 0 { xp_val = acc_xp }
+    }
+    let thr = c.compression_threshold
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let oeid = s.next_entity_id
+    s.next_entity_id += 1
+    let ouhi = next_rand(mut s)
+    let oulo = next_rand(mut s)
+    s.bcast.clear()
+    crimson.packets.write_add_entity(mut s.bcast, mut s.tx, bthr, oeid, ouhi, oulo, 50, sx, sy, sz, 0.0f32, 0.0f32, 0, 0.0, 0.0, 0.0)
+    c.outbox.push_bytes(s.bcast.view_of())
+    broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+    let odx = c.x - sx; let ody = c.y - sy; let odz = c.z - sz
+    if odx * odx + ody * ody + odz * odz <= 64.0 {
+        add_player_xp(mut s, mut c, xp_val)
+        s.bcast.clear()
+        crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, bthr, oeid)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+    }
+    crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned experience_orb (value=$xp_val)")
+}
+
+fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, px_p: i32, py_p: i32, pz_p: i32, pst: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let is_disp = pst >= 665u16 && pst <= 676u16
+    let base_d: u16 = if is_disp { 665u16 } else { 13612u16 }
+    let d_dir = (pst - base_d) / 2u16
+    let fdx: i32 = if d_dir == 1u16 { 1 } else if d_dir == 3u16 { -1 } else { 0 }
+    let fdy: i32 = if d_dir == 4u16 { 1 } else if d_dir == 5u16 { -1 } else { 0 }
+    let fdz: i32 = if d_dir == 2u16 { 1 } else if d_dir == 0u16 { -1 } else { 0 }
+    let tx_d = px_p + fdx; let ty_d = py_p + fdy; let tz_d = pz_p + fdz
+    let dpk = crimson.proto.pack_block_pos(px_p, py_p, pz_p)
+    if s.dispensers.remove(dpk) is .Some(dp) {
+        let chosen: i64 = -1i64
+        for si_d in 0u64..dp.len() {
+            if !dp[si_d].is_empty() { chosen = si_d.to_i64(); break }
+        }
+        if chosen >= 0i64 {
+            let ci_u = chosen.to_u64()
+            let dst = dp[ci_u]
+            let handled_d = false
+            if is_disp {
+                let front_st = world_get_block_dim(s, dim, tx_d, ty_d, tz_d)
+                if dst.item_id == 1152 && (s.tables.is_air(front_st) || s.tables.is_fluid(front_st)) {
+                    set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 89u16)
+                    on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
+                    dp[ci_u] = crimson.survival.ItemStack.of(1151, 1u8)
+                    handled_d = true
+                } else if dst.item_id == 1153 && (s.tables.is_air(front_st) || s.tables.is_fluid(front_st)) {
+                    set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 105u16)
+                    on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
+                    dp[ci_u] = crimson.survival.ItemStack.of(1151, 1u8)
+                    handled_d = true
+                } else if dst.item_id == 1151 && (front_st == 89u16 || front_st == 105u16) {
+                    set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 0u16)
+                    on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
+                    dp[ci_u] = crimson.survival.ItemStack.of(if front_st == 89u16 { 1152 } else { 1153 }, 1u8)
+                    handled_d = true
+                } else if dst.item_id == 876 {
+                    ignite_tnt_world(mut s, mut poll, dim, tx_d.to_f64() + 0.5, ty_d.to_f64(), tz_d.to_f64() + 0.5, 80)
+                    dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    handled_d = true
+                } else {
+                    let id_arr: i32 = match s.survival.item_by_name.get_view("arrow") { .Some(v) => v + 0, .None => -1 }
+                    let id_sarr: i32 = match s.survival.item_by_name.get_view("spectral_arrow") { .Some(v) => v + 0, .None => -1 }
+                    let id_tarr: i32 = match s.survival.item_by_name.get_view("tipped_arrow") { .Some(v) => v + 0, .None => -1 }
+                    let id_sb: i32 = match s.survival.item_by_name.get_view("snowball") { .Some(v) => v + 0, .None => -1 }
+                    let id_egg: i32 = match s.survival.item_by_name.get_view("egg") { .Some(v) => v + 0, .None => -1 }
+                    if dst.item_id == id_arr || dst.item_id == id_sarr || dst.item_id == id_tarr || dst.item_id == id_sb || dst.item_id == id_egg {
+                        let is_arr = dst.item_id == id_arr || dst.item_id == id_sarr || dst.item_id == id_tarr
+                        let etype = if is_arr { crimson.sim.ENTITY_ARROW } else if dst.item_id == id_sb { 125 } else { 40 }
+                        let pkind = if is_arr { crimson_mobs.projectiles_vehicles.PROJ_ARROW } else { crimson_mobs.projectiles_vehicles.PROJ_THROWABLE }
+                        launch_mob_projectile(mut s, mut poll, dim, 0, etype, pkind, tx_d.to_f64() + 0.5, ty_d.to_f64() + 0.5, tz_d.to_f64() + 0.5, fdx.to_f64(), fdy.to_f64() + 0.1, fdz.to_f64(), 1.1, if is_arr { 2.0 } else { 0.0 })
+                        dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                        handled_d = true
+                    }
+                }
+            }
+            if !handled_d {
+                let one_d = crimson.survival.ItemStack.with_count(dst, 1u8)
+                dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                spawn_item_entity_world(mut s, mut poll, dim, one_d, tx_d.to_f64() + 0.5, ty_d.to_f64() + 0.5, tz_d.to_f64() + 0.5, fdx.to_f64() * 0.25, fdy.to_f64() * 0.25 + 0.1, fdz.to_f64() * 0.25, 10)
+            }
+            s.bcast.clear()
+            crimson.packets.write_level_event(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, 1000, px_p, py_p, pz_p, 0, false)
+            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+        }
+        s.dispensers.insert(dpk, move dp)
+    }
+}
+
+fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: i32, ry: i32, rz: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs , std.sys.Stdio } {
+    // Bounded local 35x11x35 official Vanilla RedstoneWorld centered at (17, 5, 17) (radius 17 > 15-block wire decay)
+    let sx = 35i32
+    let sy = 11i32
+    let sz = 35i32
+    let ox = rx - 17
+    let oy = ry - 5
+    let oz = rz - 17
+    let w = crimson_gameplay.redstone.create_world(sx, sy, sz)
+    let orig: Vec<u16> = Vec.with_capacity((sx * sy * sz).to_u64())
+    let has_comparator = false
+    let has_copper_bulb = false
+    for ly in 0..sy.to_u64() {
+        for lz in 0..sz.to_u64() {
+            for lx in 0..sx.to_u64() {
+                let st = world_get_block_dim(s, dim, ox + lx.to_i32(), oy + ly.to_i32(), oz + lz.to_i32())
+                orig.push(st)
+                if st != 0u16 {
+                    if st >= 13443u16 && st <= 13458u16 { has_comparator = true }
+                    if st >= 34970u16 && st <= 35001u16 { has_copper_bulb = true }
+                    w = crimson_gameplay.redstone.set_state_silent(w, crimson_gameplay.redstone.Pos { x: lx.to_i32(), y: ly.to_i32(), z: lz.to_i32() }, st)
+                }
+            }
+        }
+    }
+
+    // Populate container comparator fill signals (0..15) in the local window (only if a comparator exists in window!)
+    if has_comparator {
+    let rs_idx: u64 = 0u64
+    for ly in 0..sy.to_u64() {
+        for lz in 0..sz.to_u64() {
+            for lx in 0..sx.to_u64() {
+                let st_here = orig[rs_idx]
+                rs_idx += 1u64
+                if st_here == 0u16 { continue }
+                let maybe_analog = (st_here >= 13443u16 && st_here <= 13458u16)
+                    || (st_here >= 34970u16 && st_here <= 35001u16)
+                    || (st_here >= 25627u16 && st_here <= 25730u16)
+                if !maybe_analog && st_here.to_u64() < s.block_meta.states.len() {
+                    let bid_a = s.block_meta.states[st_here.to_u64()].block_id.to_u64()
+                    if bid_a < s.redstone_tables.blocks.len() {
+                        let fl_a = s.redstone_tables.blocks[bid_a].flags
+                        if (fl_a & (crimson_gameplay.redstone_tables.RFLAG_ANALOG_OUTPUT | crimson_gameplay.redstone_tables.RFLAG_BLOCK_ENTITY)) != 0u8 {
+                            maybe_analog = true
+                        }
+                    }
+                }
+                if !maybe_analog { continue }
+                let wx = ox + lx.to_i32()
+                let wy = oy + ly.to_i32()
+                let wz = oz + lz.to_i32()
+                let pk = crimson.proto.pack_block_pos(wx, wy, wz)
+                let sig = 0i32
+                if s.chests.get_view(pk) is .Some(ch) {
+                    let non_empty = 0i32
+                    let fill_sum = 0.0f32
+                    for ci in 0..27u64 {
+                        if !ch[ci].is_empty() {
+                            non_empty += 1
+                            fill_sum += ch[ci].count.to_f32() / 64.0f32
+                        }
+                    }
+                    if non_empty > 0 { sig = 1 + ((fill_sum / 27.0f32) * 14.0f32).to_i32() }
+                } else if s.hoppers.get_view(pk) is .Some(hp) {
+                    let non_empty = 0i32
+                    let fill_sum = 0.0f32
+                    for hi in 0..5u64 {
+                        if !hp[hi].is_empty() {
+                            non_empty += 1
+                            fill_sum += hp[hi].count.to_f32() / 64.0f32
+                        }
+                    }
+                    if non_empty > 0 { sig = 1 + ((fill_sum / 5.0f32) * 14.0f32).to_i32() }
+                } else if s.dispensers.get_view(pk) is .Some(dp) {
+                    let non_empty = 0i32
+                    let fill_sum = 0.0f32
+                    for di in 0..9u64 {
+                        if !dp[di].is_empty() {
+                            non_empty += 1
+                            fill_sum += dp[di].count.to_f32() / 64.0f32
+                        }
+                    }
+                    if non_empty > 0 { sig = 1 + ((fill_sum / 9.0f32) * 14.0f32).to_i32() }
+                }
+                if sig == 0 {
+                    if s.bookshelves.get_view(pk) is .Some(bks_c) {
+                        if bks_c.len() > 0u64 { sig = bks_c.len().to_i32() }
+                    }
+                }
+                if sig == 0 {
+                    let disc_id = s.jukeboxes.get(pk) ?? 0
+                    if disc_id > 0 {
+                        sig = crimson.tech_mechanics.jukebox_comparator_signal(disc_id)
+                    } else {
+                        for sci in 0u64..s.sculk_sensors.len() {
+                            let sr = s.sculk_sensors[sci]
+                            if sr.dim == dim && sr.x == wx && sr.y == wy && sr.z == wz && s.tick_count <= sr.active_until {
+                                sig = sr.last_freq
+                                break
+                            }
+                        }
+                    }
+                }
+                let lpos = crimson_gameplay.redstone.Pos { x: lx.to_i32(), y: ly.to_i32(), z: lz.to_i32() }
+                if sig > 0 {
+                    w = crimson_gameplay.redstone.set_container_analog_silent(w, lpos, sig)
+                }
+                let lst_cmp = crimson_gameplay.redstone.get_state(w, lpos)
+                if sig == 0 && lst_cmp >= 34970u16 && lst_cmp <= 35001u16 && ((lst_cmp - 34970u16) & 3u16) < 2u16 {
+                    w = crimson_gameplay.redstone.set_container_analog_silent(w, lpos, 15i32)
+                }
+                if lst_cmp >= 13443u16 && lst_cmp <= 13458u16 && s.block_meta.get_prop(lst_cmp, crimson_gameplay.block_meta.PNAME_POWERED) == 0i32 {
+                    w = crimson_gameplay.redstone.set_comparator_output(w, lpos, 15i32)
+                }
+            }
+        }
+    }
+    }
+
+    let cpos = crimson_gameplay.redstone.Pos { x: 17i32, y: 5i32, z: 17i32 }
+    let cst = crimson_gameplay.redstone.get_state(w, cpos)
+    let is_delayed_rs = (cst >= 9117u16 && cst <= 9180u16) || (cst >= 13443u16 && cst <= 13458u16) || (cst >= 8555u16 && cst <= 8564u16) || cst == 11626u16 || (cst >= 17662u16 && cst <= 17673u16)
+    if is_delayed_rs {
+        // Execute scheduled tick directly on repeater/comparator/torch/lamp without resetting delay via onPlace!
+        if cst.to_u64() < s.block_meta.states.len() {
+            let cbid = s.block_meta.states[cst.to_u64()].block_id
+            w = crimson_gameplay.redstone.schedule_tick(w, cpos, cbid, 1i32, 0i32)
+        }
+        w = crimson_gameplay.redstone.step_tick(w, s.block_meta, s.redstone_tables)
+    } else {
+        // Force old != new at center so Vanilla set_block fires full onPlace + neighbor update cascade!
+        let dummy_st: u16 = if cst == 0u16 { 1u16 } else { 0u16 }
+        w = crimson_gameplay.redstone.set_state_silent(w, cpos, dummy_st)
+        w = crimson_gameplay.redstone.set_block(w, s.block_meta, s.redstone_tables, cpos, cst, 3u32)
+        let is_timed_pulse_rs = cst == 8463u16 || (cst >= 25939u16 && cst <= 25953u16) || crimson.sim.is_button(cst)
+        if !is_timed_pulse_rs && cst != 0u16 && cst.to_u64() < s.block_meta.states.len() {
+            let cbid = s.block_meta.states[cst.to_u64()].block_id
+            w = crimson_gameplay.redstone.schedule_tick(w, cpos, cbid, 1i32, 0i32)
+        }
+        w = crimson_gameplay.redstone.step_tick(w, s.block_meta, s.redstone_tables)
+    }
+    // Finish any in-flight piston moving_piston blocks (exact Vanilla 2-tick piston stroke)
+    let psteps: i32 = 0
+    while w.moving_pistons.len() > 0u64 && psteps < 4 {
+        w = crimson_gameplay.redstone.step_tick(w, s.block_meta, s.redstone_tables)
+        psteps += 1
+    }
+    // R81: Exact Vanilla MC 26.4.1 Copper Bulb T-Flip-Flop (34970..35001: +0=lit+pow, +1=lit+unpow, +2=unlit+pow, +3=unlit+unpow)
+    if has_copper_bulb {
+        for ly in 0..sy.to_u64() {
+            for lz in 0..sz.to_u64() {
+                for lx in 0..sx.to_u64() {
+                    let bpos = crimson_gameplay.redstone.Pos { x: lx.to_i32(), y: ly.to_i32(), z: lz.to_i32() }
+                    let bst = crimson_gameplay.redstone.get_state(w, bpos)
+                    if bst >= 34970u16 && bst <= 35001u16 {
+                        let rem = (bst - 34970u16) & 3u16
+                        let was_lit = rem < 2u16
+                        let was_pow = (rem & 1u16) == 0u16
+                        let now_pow = crimson_gameplay.redstone.has_neighbor_signal(w, s.block_meta, s.redstone_tables, bpos)
+                        if now_pow != was_pow {
+                            let new_lit = if now_pow && !was_pow { !was_lit } else { was_lit }
+                            let new_rem: u16 = (if new_lit { 0u16 } else { 2u16 }) + (if now_pow { 0u16 } else { 1u16 })
+                            w = crimson_gameplay.redstone.set_state_silent(w, bpos, (bst - rem) + new_rem)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Wave 3: Persist future scheduled redstone ticks & block events into Server's exact (trigger_tick, priority, sub_tick_order) queue!
+    for sti in 0u64..w.scheduled_ticks.len() {
+        let st_e = w.scheduled_ticks[sti]
+        if st_e.trigger_tick > w.game_time {
+            let delay_t = st_e.trigger_tick - w.game_time
+            let seq = s.rs_sub_tick_seq
+            s.rs_sub_tick_seq += 1u64
+            crimson.tech_mechanics.rs_sched_insert(mut s.rs_scheduled_ticks, crimson.tech_mechanics.RsSchedTick {
+                dim: dim,
+                x: ox + st_e.pos.x,
+                y: oy + st_e.pos.y,
+                z: oz + st_e.pos.z,
+                block_id: st_e.block_id,
+                trigger_tick: s.tick_count + delay_t,
+                priority: st_e.priority,
+                sub_tick_order: seq,
+            })
+        }
+    }
+    for bei in 0u64..w.block_events.len() {
+        let be_e = w.block_events[bei]
+        s.rs_block_events.push(crimson.tech_mechanics.RsBlockEvent {
+            dim: dim,
+            x: ox + be_e.pos.x,
+            y: oy + be_e.pos.y,
+            z: oz + be_e.pos.z,
+            block_id: be_e.block_id,
+            b0: be_e.b0,
+            b1: be_e.b1,
+        })
+    }
+
+    // Write back every changed block, ignite any triggered TNT, fire triggered dispensers/droppers, and enforce Java 0/1-tick Sticky Piston block-drop!
+    let spit_pistons: Vec<(i32, i32, i32, u16)> = []
+    let fired_dispensers: Vec<(i32, i32, i32, u16)> = []
+    let idx: u64 = 0u64
+    for ly in 0..sy.to_u64() {
+        for lz in 0..sz.to_u64() {
+            for lx in 0..sx.to_u64() {
+                let pos = crimson_gameplay.redstone.Pos { x: lx.to_i32(), y: ly.to_i32(), z: lz.to_i32() }
+                let ns = crimson_gameplay.redstone.get_state(w, pos)
+                let os = orig[idx]
+                if ns != os {
+                    let wx = ox + lx.to_i32()
+                    let wy = oy + ly.to_i32()
+                    let wz = oz + lz.to_i32()
+                    set_block_world_bcast(mut s, mut poll, dim, wx, wy, wz, ns)
+                    if crimson.sim.is_tnt(os) && ns == 0u16 {
+                        ignite_tnt_world(mut s, mut poll, dim, wx.to_f64() + 0.5, wy.to_f64(), wz.to_f64() + 0.5, 80)
+                    }
+                    if ((os >= 665u16 && os <= 676u16 && ((os - 665u16) & 1u16) == 1u16)
+                        || (os >= 13612u16 && os <= 13623u16 && ((os - 13612u16) & 1u16) == 1u16))
+                        && ns == os - 1u16
+                    {
+                        fired_dispensers.push((wx, wy, wz, ns))
+                    }
+                    // Track sticky/normal piston extend tick from RedstoneWorld
+                    if (ns >= 2350u16 && ns <= 2355u16 && os >= 2356u16 && os <= 2361u16)
+                        || (ns >= 2373u16 && ns <= 2378u16 && os >= 2379u16 && os <= 2384u16) {
+                        s.piston_ext_tick.insert(crimson.proto.pack_block_pos(wx, wy, wz), s.tick_count)
+                    } else if os >= 2350u16 && os <= 2355u16 && ns >= 2356u16 && ns <= 2361u16 {
+                        let ppk_w = crimson.proto.pack_block_pos(wx, wy, wz)
+                        let ext_t_w = s.piston_ext_tick.get(ppk_w) ?? -100i64
+                        if crimson.tech_mechanics.sticky_piston_should_drop_block(ext_t_w, s.tick_count) {
+                            spit_pistons.push((lx.to_i32(), ly.to_i32(), lz.to_i32(), os - 2350u16))
+                        }
+                    }
+                }
+                idx += 1u64
+            }
+        }
+    }
+    for fdi in 0u64..fired_dispensers.len() {
+        let (fdx_p, fdy_p, fdz_p, fdst) = fired_dispensers[fdi]
+        fire_dispenser_or_dropper(mut s, mut poll, dim, fdx_p, fdy_p, fdz_p, fdst)
+    }
+    for spi in 0u64..spit_pistons.len() {
+        let (slx, sly, slz, sdir) = spit_pistons[spi]
+        let sfdx: i32 = if sdir == 1u16 { 1 } else if sdir == 3u16 { -1 } else { 0 }
+        let sfdy: i32 = if sdir == 4u16 { 1 } else if sdir == 5u16 { -1 } else { 0 }
+        let sfdz: i32 = if sdir == 2u16 { 1 } else if sdir == 0u16 { -1 } else { 0 }
+        let b2x = slx + sfdx * 2; let b2y = sly + sfdy * 2; let b2z = slz + sfdz * 2
+        if b2x >= 0 && b2x < sx && b2y >= 0 && b2y < sy && b2z >= 0 && b2z < sz {
+            let b2_idx = (b2y * sz * sx + b2z * sx + b2x).to_u64()
+            let dropped_st = orig[b2_idx]
+            if dropped_st != 0u16 {
+                set_block_world_bcast(mut s, mut poll, dim, ox + slx + sfdx, oy + sly + sfdy, oz + slz + sfdz, 0u16)
+                set_block_world_bcast(mut s, mut poll, dim, ox + b2x, oy + b2y, oz + b2z, dropped_st)
+            }
+        }
+    }
+
+    // Real Piston (2373..=2384) & Sticky Piston (2350..=2361) push/pull + Comparator (13443..=13458) container fullness!
+    for ldy_p in (-1i32)..=1i32 {
+        for ldz_p in (-1i32)..=1i32 {
+            for ldx_p in (-1i32)..=1i32 {
+                let px_p = rx + ldx_p; let py_p = ry + ldy_p; let pz_p = rz + ldz_p
+                let pst = world_get_block_dim(s, dim, px_p, py_p, pz_p)
+                let is_norm_p = pst >= 2373u16 && pst <= 2384u16
+                let is_sticky_p = pst >= 2350u16 && pst <= 2361u16
+                if is_norm_p || is_sticky_p {
+                    let base_p = if is_norm_p { 2373u16 } else { 2350u16 }
+                    let off_p = pst - base_p
+                    let is_ext = off_p < 6u16
+                    let dir_i = if is_ext { off_p } else { off_p - 6u16 }
+                    // 0=N(0,0,-1), 1=E(1,0,0), 2=S(0,0,1), 3=W(-1,0,0), 4=U(0,1,0), 5=D(0,-1,0)
+                    let fdx: i32 = if dir_i == 1u16 { 1 } else if dir_i == 3u16 { -1 } else { 0 }
+                    let fdy: i32 = if dir_i == 4u16 { 1 } else if dir_i == 5u16 { -1 } else { 0 }
+                    let fdz: i32 = if dir_i == 2u16 { 1 } else if dir_i == 0u16 { -1 } else { 0 }
+                    let p_pow = false
+                    // Exact upstream protocol NeighborUpdater.UPDATE_ORDER = [WEST, EAST, DOWN, UP, NORTH, SOUTH]
+                    let n_offs_p: [i32; 18] = [-1,0,0, 1,0,0, 0,-1,0, 0,1,0, 0,0,-1, 0,0,1]
+                    // Direct neighbors + Java Edition Quasi-Connectivity (QC: check power at y+1 too!)
+                    for qc_dy in 0i32..=1i32 {
+                        for ni in 0..6u64 {
+                            let nx_n = px_p + n_offs_p[ni*3u64]
+                            let ny_n = py_p + qc_dy + n_offs_p[ni*3u64+1u64]
+                            let nz_n = pz_p + n_offs_p[ni*3u64+2u64]
+                            if qc_dy == 0i32 && nx_n == px_p + fdx && ny_n == py_p + fdy && nz_n == pz_p + fdz { continue }
+                            let nst = world_get_block_dim(s, dim, nx_n, ny_n, nz_n)
+                            let is_obs_pow = nst >= 17662u16 && nst <= 17673u16 && ((nst - 17662u16) & 1u16) == 0u16
+                            let is_rep_pow = nst >= 9117u16 && nst <= 9180u16 && ((nst - 9117u16) & 1u16) == 0u16
+                            let is_cmp_pow = nst >= 13443u16 && nst <= 13458u16 && ((nst - 13443u16) & 1u16) == 0u16
+                            let is_tgt_pow = nst >= 25939u16 && nst <= 25953u16
+                            let is_pp_pow = nst == 8463u16 || nst == 8529u16 || nst == 8541u16 || nst == 8543u16 || nst == 26929u16
+                            if crimson.sim.is_redstone_power_source(nst) || is_obs_pow || is_rep_pow || is_cmp_pow || is_tgt_pow || is_pp_pow || (crimson.sim.is_redstone_wire(nst) && (((nst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16) || (crimson.sim.is_button(nst) && crimson.sim.is_button_powered(nst)) || (crimson.sim.is_lever(nst) && crimson.sim.is_lever_powered(nst)) {
+                                p_pow = true; break
+                            }
+                        }
+                        if p_pow { break }
+                    }
+                    if p_pow && !is_ext {
+                        // Full Vanilla PistonStructureResolver BFS (Slime 14792 / Honey 26002 up to 12 blocks!)
+                        let gs_p: i32 = 27i32
+                        let half_p: i32 = 13i32
+                        let pstates: Vec<u16> = Vec.with_capacity((gs_p * gs_p * gs_p).to_u64())
+                        for gy_p in 0i32..gs_p {
+                            for gz_p in 0i32..gs_p {
+                                for gx_p in 0i32..gs_p {
+                                    pstates.push(world_get_block_dim(s, dim, px_p - half_p + gx_p, py_p - half_p + gy_p, pz_p - half_p + gz_p))
+                                }
+                            }
+                        }
+                        let (can_push, cluster) = crimson.world_mechanics.resolve_piston_cluster(
+                            pstates, gs_p, px_p, py_p, pz_p, fdx, fdy, fdz,
+                            px_p + fdx, py_p + fdy, pz_p + fdz, true,
+                        )
+                        if can_push {
+                            for ci_p in 0u64..cluster.len() {
+                                let pb = cluster[ci_p]
+                                set_block_world_bcast(mut s, mut poll, dim, pb.x, pb.y, pb.z, 0u16)
+                            }
+                            for ci_p in 0u64..cluster.len() {
+                                let pb = cluster[ci_p]
+                                set_block_world_bcast(mut s, mut poll, dim, pb.x + fdx, pb.y + fdy, pb.z + fdz, pb.state)
+                            }
+                            let head_st = 2387u16 + dir_i * 4u16 + (if is_sticky_p { 1u16 } else { 0u16 })
+                            set_block_world_bcast(mut s, mut poll, dim, px_p + fdx, py_p + fdy, pz_p + fdz, head_st)
+                            set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, base_p + dir_i)
+                            s.piston_ext_tick.insert(crimson.proto.pack_block_pos(px_p, py_p, pz_p), s.tick_count)
+                        }
+                    } else if !p_pow && is_ext {
+                        // Retract piston_head; Java 0-tick/1-tick Sticky Piston drops attached block when depowered within <= 1 tick!
+                        let hst = world_get_block_dim(s, dim, px_p + fdx, py_p + fdy, pz_p + fdz)
+                        if hst >= 2385u16 && hst <= 2408u16 {
+                            set_block_world_bcast(mut s, mut poll, dim, px_p + fdx, py_p + fdy, pz_p + fdz, 0u16)
+                        }
+                        let ppk = crimson.proto.pack_block_pos(px_p, py_p, pz_p)
+                        let ext_t = s.piston_ext_tick.get(ppk) ?? -100i64
+                        let spit_block = crimson.tech_mechanics.sticky_piston_should_drop_block(ext_t, s.tick_count)
+                        if is_sticky_p && !spit_block {
+                            let gs_p: i32 = 27i32
+                            let half_p: i32 = 13i32
+                            let pstates: Vec<u16> = Vec.with_capacity((gs_p * gs_p * gs_p).to_u64())
+                            for gy_p in 0i32..gs_p {
+                                for gz_p in 0i32..gs_p {
+                                    for gx_p in 0i32..gs_p {
+                                        pstates.push(world_get_block_dim(s, dim, px_p - half_p + gx_p, py_p - half_p + gy_p, pz_p - half_p + gz_p))
+                                    }
+                                }
+                            }
+                            let (can_pull, cluster) = crimson.world_mechanics.resolve_piston_cluster(
+                                pstates, gs_p, px_p, py_p, pz_p, -fdx, -fdy, -fdz,
+                                px_p + fdx * 2, py_p + fdy * 2, pz_p + fdz * 2, false,
+                            )
+                            if can_pull && cluster.len() > 0u64 {
+                                for ci_p in 0u64..cluster.len() {
+                                    let pb = cluster[ci_p]
+                                    set_block_world_bcast(mut s, mut poll, dim, pb.x, pb.y, pb.z, 0u16)
+                                }
+                                for ci_p in 0u64..cluster.len() {
+                                    let pb = cluster[ci_p]
+                                    set_block_world_bcast(mut s, mut poll, dim, pb.x - fdx, pb.y - fdy, pb.z - fdz, pb.state)
+                                }
+                            }
+                        }
+                        set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, base_p + 6u16 + dir_i)
+                    }
+                } else if ((pst >= 12123u16 && pst <= 12134u16) || (pst >= 17623u16 && pst <= 17634u16)) && gr_bool(s, "command_blocks_work") {
+                    // Redstone-powered Command Block execution!
+                    let cb_pow = false
+                    let c_offs: [i32; 18] = [1,0,0, -1,0,0, 0,1,0, 0,-1,0, 0,0,1, 0,0,-1]
+                    for pi_c in 0..6u64 {
+                        let cnst = world_get_block_dim(s, dim, px_p + c_offs[pi_c*3u64], py_p + c_offs[pi_c*3u64+1u64], pz_p + c_offs[pi_c*3u64+2u64])
+                        if crimson.sim.is_redstone_power_source(cnst) || (crimson.sim.is_redstone_wire(cnst) && (((cnst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16) || (crimson.sim.is_button(cnst) && crimson.sim.is_button_powered(cnst)) || (crimson.sim.is_lever(cnst) && crimson.sim.is_lever_powered(cnst)) { cb_pow = true; break }
+                    }
+                    if cb_pow {
+                        let cb_pk = crimson.proto.pack_block_pos(px_p, py_p, pz_p)
+                        let cb_cmd = s.cmd_blocks.get(cb_pk) ?? ""
+                        if cb_cmd.len() > 0u64 {
+                            let clean_cb = try { std.text.strip_prefix(cb_cmd, "/")? } catch { _ => cb_cmd }
+                            let _ = exec_rcon_command(mut s, mut poll, clean_cb)
+                        }
+                    }
+                } else if (pst >= 665u16 && pst <= 676u16) || (pst >= 13612u16 && pst <= 13623u16) {
+                    // R65: Dispenser (665..676) & Dropper (13612..13623) rising-edge redstone firing!
+                    let is_disp = pst >= 665u16 && pst <= 676u16
+                    let base_d: u16 = if is_disp { 665u16 } else { 13612u16 }
+                    let doff = pst - base_d
+                    let d_dir = doff / 2u16
+                    let was_trig = (doff & 1u16) == 0u16
+                    let d_pow = false
+                    let d_offs: [i32; 18] = [1,0,0, -1,0,0, 0,1,0, 0,-1,0, 0,0,1, 0,0,-1]
+                    for di_n in 0..6u64 {
+                        let dnst = world_get_block_dim(s, dim, px_p + d_offs[di_n*3u64], py_p + d_offs[di_n*3u64+1u64], pz_p + d_offs[di_n*3u64+2u64])
+                        if crimson.sim.is_redstone_power_source(dnst) || (crimson.sim.is_redstone_wire(dnst) && (((dnst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16) || (crimson.sim.is_button(dnst) && crimson.sim.is_button_powered(dnst)) || (crimson.sim.is_lever(dnst) && crimson.sim.is_lever_powered(dnst)) {
+                            d_pow = true; break
+                        }
+                    }
+                    if d_pow && !was_trig {
+                        set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, pst - 1u16)
+                        fire_dispenser_or_dropper(mut s, mut poll, dim, px_p, py_p, pz_p, pst - 1u16)
+                    } else if !d_pow && was_trig {
+                        set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, pst + 1u16)
+                    }
+                }
+            }
+        }
+    }
+
+    // Trigger any Crafter (37576..=37623) adjacent to a newly powered redstone block!
+    for ldy in (-1i32)..=1i32 {
+        for ldz in (-1i32)..=1i32 {
+            for ldx in (-1i32)..=1i32 {
+                let cx_c = rx + ldx
+                let cy_c = ry + ldy
+                let cz_c = rz + ldz
+                let cst_c = world_get_block_dim(s, dim, cx_c, cy_c, cz_c)
+                if cst_c >= 37576u16 && cst_c <= 37623u16 {
+                    // Check if any neighbor of this Crafter is powered!
+                    let powered_c = false
+                    let n_offs: [i32; 18] = [1,0,0, -1,0,0, 0,1,0, 0,-1,0, 0,0,1, 0,0,-1]
+                    for ni in 0..6u64 {
+                        let nst = world_get_block_dim(s, dim, cx_c + n_offs[ni*3u64], cy_c + n_offs[ni*3u64+1u64], cz_c + n_offs[ni*3u64+2u64])
+                        if crimson.sim.is_redstone_power_source(nst) || (crimson.sim.is_redstone_wire(nst) && (((nst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16) || (crimson.sim.is_button(nst) && crimson.sim.is_button_powered(nst)) || (crimson.sim.is_lever(nst) && crimson.sim.is_lever_powered(nst)) {
+                            powered_c = true; break
+                        }
+                    }
+                    if powered_c {
+                        let cpk = crimson.proto.pack_block_pos(cx_c, cy_c, cz_c)
+                        if s.dispensers.remove(cpk) is .Some(dp) {
+                            let cgrid: Vec<crimson_entities.recipes_be.Stack> = []
+                            for gi in 0..9u64 { cgrid.push(to_recipe_stack(dp[gi])) }
+                            let cout = crimson_entities.recipes_be.craft_match(s.recipe_db, 3u64, 3u64, cgrid)
+                            if !crimson_entities.recipes_be.stack_is_empty(cout) {
+                                for gi in 0..9u64 {
+                                    if !dp[gi].is_empty() {
+                                        dp[gi] = if dp[gi].count > 1u8 { crimson.survival.ItemStack.with_count(dp[gi], dp[gi].count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                                    }
+                                }
+                                spawn_item_entity_world(mut s, mut poll, dim, crimson.survival.ItemStack.of(cout.item_id.to_i32(), cout.count), cx_c.to_f64() + 0.5, cy_c.to_f64() + 1.1, cz_c.to_f64() + 0.5, 0.0, 0.2, 0.0, 10)
+                                s.bcast.clear()
+                                crimson.packets.write_level_event(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, 1049, cx_c, cy_c, cz_c, 0, false)
+                                broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                            }
+                            s.dispensers.insert(cpk, move dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Forward all multi-tick redstone delays (repeaters, torches, comparators, pistons, observers, buttons)
+    for ti in 0..w.scheduled_ticks.len() {
+        let tk = w.scheduled_ticks[ti]
+        let delay = tk.trigger_tick - w.game_time
+        let d_eff = if delay < 1i64 { 1i64 } else { delay }
+        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + d_eff, dim, ox + tk.pos.x, oy + tk.pos.y, oz + tk.pos.z, crimson.sim.TICK_REDSTONE)
+    }
+}
+
+fn process_button_off(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: i32, y: i32, z: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let st = world_get_block_dim(s, dim, x, y, z)
+    if crimson.sim.is_button(st) && crimson.sim.is_button_powered(st) {
+        let nst = crimson.sim.button_set_powered(st, false)
+        set_block_world_bcast(mut s, mut poll, dim, x, y, z, nst)
+        on_block_changed(mut s, dim, x, y, z)
+    }
+}
+
+
+
+// ---- Exact MC 26.4.1 Gameplay Helpers (Placement, updateShape, 1,226 Loot Tables) ----
+
+fn build_place_env(s: Server, dim: i32, x: i32, y: i32, z: i32) -> crimson_gameplay.placement.PlaceEnv {
+    let blks: [u16; 27] = [0u16; 27]
+    for dy in (-1i32)..=1i32 {
+        for dz in (-1i32)..=1i32 {
+            for dx in (-1i32)..=1i32 {
+                let idx = ((dy + 1) * 9 + (dz + 1) * 3 + (dx + 1)).to_u64()
+                blks[idx] = world_get_block_dim(s, dim, x + dx, y + dy, z + dz)
+            }
+        }
+    }
+    crimson_gameplay.placement.PlaceEnv { blocks: blks }
+}
+
+fn is_tool_instant_break(cur_st: u16, blk_hard: f32, held: crimson.survival.ItemStack, eff_ids: Vec<i32>, eff_amps: Vec<i32>) -> bool {
+    if blk_hard < 0.0f32 { return false }
+    if blk_hard == 0.0f32 { return true }
+    let held_id = held.item_id
+    if cur_st >= 19464u16 && cur_st <= 19476u16 && (held_id == 1048 || held_id == 1053 || held_id == 1058 || held_id == 1063 || held_id == 1068 || held_id == 1073 || held_id == 1078) { return true }
+    let spd: f32 = if held_id >= 1078 && held_id <= 1082 { 9.0f32 }
+        else if held_id >= 1073 && held_id <= 1077 { 8.0f32 }
+        else if held_id >= 1068 && held_id <= 1072 { 6.0f32 }
+        else if held_id >= 1063 && held_id <= 1067 { 12.0f32 }
+        else if held_id >= 1058 && held_id <= 1062 { 4.0f32 }
+        else if held_id >= 1053 && held_id <= 1057 { 5.0f32 }
+        else if held_id >= 1048 && held_id <= 1052 { 2.0f32 }
+        else { 1.0f32 }
+    let eff_lvl = crimson.survival.ItemStack.ench_level(held, crimson_entities.item_tables.ENCH_EFFICIENCY)
+    if eff_lvl > 0 { spd += (eff_lvl * eff_lvl + 1).to_f32() }
+    for ei in 0u64..eff_ids.len() {
+        if eff_ids[ei] == 2 {
+            let amp = if ei < eff_amps.len() { eff_amps[ei] } else { 0 }
+            spd *= (1.0f32 + (amp + 1).to_f32() * 0.2f32)
+        }
+    }
+    (spd / (blk_hard * 30.0f32)) >= 1.0f32
+}
+
+fn cascade_break_vertical(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    old: u16,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let casc_drop: i32 = if old >= 24892u16 && old <= 24923u16 { 846 }
+        else if old >= 9028u16 && old <= 9043u16 { 339 }
+        else if old >= 19464u16 && old <= 19476u16 { 352 }
+        else if old >= 9010u16 && old <= 9025u16 { 335 }
+        else { 0 }
+    if casc_drop == 0 { return }
+    let cy2: i32 = by + 1
+    while cy2 < 320 {
+        let cst = world_get_block_dim(s, c.dim, bx, cy2, bz)
+        let same_c = (casc_drop == 846 && cst >= 24892u16 && cst <= 24923u16)
+            || (casc_drop == 339 && cst >= 9028u16 && cst <= 9043u16)
+            || (casc_drop == 352 && cst >= 19464u16 && cst <= 19476u16)
+            || (casc_drop == 335 && cst >= 9010u16 && cst <= 9025u16)
+        if !same_c { break }
+        let _ = world_set_block_dim(mut s, c.dim, bx, cy2, bz, 0u16)
+        s.bcast.clear()
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, cy2, bz, 0u16)
+        crimson.packets.write_level_event(mut s.bcast, mut s.tx, bthr, 2001, bx, cy2, bz, cst.to_i32(), false)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        if c.gamemode == 0 {
+            spawn_item_entity(mut s, mut poll, mut c, crimson.survival.ItemStack.of(casc_drop, 1u8), bx.to_f64() + 0.5, cy2.to_f64() + 0.5, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+        }
+        cy2 += 1
+    }
+}
+
+fn is_connection_exception(s: Server, st: u16) -> bool {
+    if st == 0u16 { return false }
+    if (st >= 14793u16 && st <= 14794u16) || (st >= 9102u16 && st <= 9109u16) || st == 10479u16 || st == 10480u16 || (st >= 17674u16 && st <= 17775u16) {
+        return true
+    }
+    if st.to_u64() < s.block_meta.states.len() {
+        let bid = s.block_meta.states[st.to_u64()].block_id
+        if (s.block_meta.blocks[bid.to_u64()].mine_mask & crimson_gameplay.block_meta.MINE_LEAVES) != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn is_pane_or_bar_state(st: u16) -> bool {
+    (st >= 10105u16 && st <= 10392u16)
+        || (st >= 10447u16 && st <= 10478u16)
+        || (st >= 13640u16 && st <= 14151u16)
+}
+
+fn is_wall_block_state(s: Server, st: u16) -> bool {
+    if st.to_u64() >= s.block_meta.states.len() { return false }
+    let bid = s.block_meta.states[st.to_u64()].block_id
+    s.place_tables.entries[bid.to_u64()].is_wall
+}
+
+fn is_double_chest_state(st: u16) -> bool {
+    (st >= 5543u16 && st <= 5566u16)
+        || (st >= 13387u16 && st <= 13410u16)
+        || (st >= 35002u16 && st <= 35193u16)
+}
+
+fn is_fence_gate_perp(s: Server, st: u16, dir: u64) -> bool {
+    if st.to_u64() >= s.block_meta.states.len() { return false }
+    let bid = s.block_meta.states[st.to_u64()].block_id
+    if s.place_tables.entries[bid.to_u64()].family != crimson_gameplay.placement_tables.FAM_FENCE_GATE {
+        return false
+    }
+    let gf = crimson_gameplay.placement.hfacing_to_dir(s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_FACING))
+    crimson_gameplay.placement.dir_axis(gf) == crimson_gameplay.placement.dir_axis(crimson_gameplay.placement.dir_cw(dir))
+}
+
+fn is_nether_brick_fence(st: u16) -> bool {
+    st >= 11482u16 && st <= 11513u16
+}
+
+fn fence_connects_dir(s: Server, self_st: u16, nb: u16, dir: u64) -> bool {
+    let opp = crimson_gameplay.placement.dir_opposite(dir)
+    if is_fence_block_state(nb) && is_nether_brick_fence(nb) == is_nether_brick_fence(self_st) {
+        return true
+    }
+    if is_fence_gate_perp(s, nb, dir) { return true }
+    !is_connection_exception(s, nb) && s.block_meta.is_face_sturdy(nb, opp)
+}
+
+fn recompute_fence_state(s: Server, dim: i32, x: i32, y: i32, z: i32, st: u16) -> u16 {
+    if !is_fence_block_state(st) { return st }
+    let cn = fence_connects_dir(s, st, world_get_block_dim(s, dim, x, y, z - 1), crimson_gameplay.placement.DIR_NORTH)
+    let cs = fence_connects_dir(s, st, world_get_block_dim(s, dim, x, y, z + 1), crimson_gameplay.placement.DIR_SOUTH)
+    let cw = fence_connects_dir(s, st, world_get_block_dim(s, dim, x - 1, y, z), crimson_gameplay.placement.DIR_WEST)
+    let ce = fence_connects_dir(s, st, world_get_block_dim(s, dim, x + 1, y, z), crimson_gameplay.placement.DIR_EAST)
+    let r0 = s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_NORTH, if cn { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+    let r1 = s.block_meta.set_prop(r0, crimson_gameplay.block_meta.PNAME_SOUTH, if cs { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+    let r2 = s.block_meta.set_prop(r1, crimson_gameplay.block_meta.PNAME_WEST, if cw { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+    s.block_meta.set_prop(r2, crimson_gameplay.block_meta.PNAME_EAST, if ce { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+}
+
+fn pane_connects_dir(s: Server, nb: u16, dir: u64) -> bool {
+    let opp = crimson_gameplay.placement.dir_opposite(dir)
+    if is_pane_or_bar_state(nb) || is_wall_block_state(s, nb) { return true }
+    !is_connection_exception(s, nb) && s.block_meta.is_face_sturdy(nb, opp)
+}
+
+fn recompute_pane_bar_state(s: Server, dim: i32, x: i32, y: i32, z: i32, st: u16) -> u16 {
+    if !is_pane_or_bar_state(st) { return st }
+    let cn = pane_connects_dir(s, world_get_block_dim(s, dim, x, y, z - 1), crimson_gameplay.placement.DIR_NORTH)
+    let cs = pane_connects_dir(s, world_get_block_dim(s, dim, x, y, z + 1), crimson_gameplay.placement.DIR_SOUTH)
+    let cw = pane_connects_dir(s, world_get_block_dim(s, dim, x - 1, y, z), crimson_gameplay.placement.DIR_WEST)
+    let ce = pane_connects_dir(s, world_get_block_dim(s, dim, x + 1, y, z), crimson_gameplay.placement.DIR_EAST)
+    let r0 = s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_NORTH, if cn { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+    let r1 = s.block_meta.set_prop(r0, crimson_gameplay.block_meta.PNAME_SOUTH, if cs { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+    let r2 = s.block_meta.set_prop(r1, crimson_gameplay.block_meta.PNAME_WEST, if cw { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+    s.block_meta.set_prop(r2, crimson_gameplay.block_meta.PNAME_EAST, if ce { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+}
+
+fn wall_connects_dir(s: Server, nb: u16, dir: u64) -> bool {
+    let opp = crimson_gameplay.placement.dir_opposite(dir)
+    if is_wall_block_state(s, nb) || is_pane_or_bar_state(nb) || is_fence_gate_perp(s, nb, dir) {
+        return true
+    }
+    !is_connection_exception(s, nb) && s.block_meta.is_face_sturdy(nb, opp)
+}
+
+fn wall_top_covers_side(s: Server, top: u16, pname: u8) -> bool {
+    if top == 0u16 || s.block_meta.is_air(top) { return false }
+    if top == 26002u16 { return true }
+    if is_wall_block_state(s, top) {
+        return s.block_meta.get_prop(top, pname) != 0i32
+    }
+    if is_pane_or_bar_state(top) {
+        return s.block_meta.get_prop(top, pname) == 0i32
+    }
+    s.block_meta.is_face_sturdy(top, crimson_gameplay.placement.DIR_DOWN)
+}
+
+fn wall_top_raises_post(s: Server, top: u16) -> bool {
+    if top == 0u16 || s.block_meta.is_air(top) { return false }
+    if top == 26002u16 { return true }
+    if is_pane_or_bar_state(top) || is_fence_block_state(top) { return true }
+    if s.block_meta.is_face_sturdy(top, crimson_gameplay.placement.DIR_DOWN) { return true }
+    if top.to_u64() < s.block_meta.states.len() {
+        let bid = s.block_meta.states[top.to_u64()].block_id
+        let fam = s.place_tables.entries[bid.to_u64()].family
+        if fam == crimson_gameplay.placement_tables.FAM_TORCH
+            || fam == crimson_gameplay.placement_tables.FAM_SIGN
+            || fam == crimson_gameplay.placement_tables.FAM_CHAIN
+        {
+            return true
+        }
+        let rk = s.redstone_tables.blocks[bid.to_u64()].kind
+        if rk == crimson_gameplay.redstone_tables.RK_PRESSURE_PLATE
+            || rk == crimson_gameplay.redstone_tables.RK_WEIGHTED_PLATE
+            || rk == crimson_gameplay.redstone_tables.RK_TORCH
+        {
+            return true
+        }
+    }
+    false
+}
+
+fn recompute_wall_state(s: Server, dim: i32, x: i32, y: i32, z: i32, st: u16) -> u16 {
+    if !is_wall_block_state(s, st) { return st }
+    let top = world_get_block_dim(s, dim, x, y + 1, z)
+    let cn = wall_connects_dir(s, world_get_block_dim(s, dim, x, y, z - 1), crimson_gameplay.placement.DIR_NORTH)
+    let cs = wall_connects_dir(s, world_get_block_dim(s, dim, x, y, z + 1), crimson_gameplay.placement.DIR_SOUTH)
+    let cw = wall_connects_dir(s, world_get_block_dim(s, dim, x - 1, y, z), crimson_gameplay.placement.DIR_WEST)
+    let ce = wall_connects_dir(s, world_get_block_dim(s, dim, x + 1, y, z), crimson_gameplay.placement.DIR_EAST)
+    let vn: u64 = if !cn { 0u64 } else if wall_top_covers_side(s, top, crimson_gameplay.block_meta.PNAME_NORTH) { 2u64 } else { 1u64 }
+    let vs: u64 = if !cs { 0u64 } else if wall_top_covers_side(s, top, crimson_gameplay.block_meta.PNAME_SOUTH) { 2u64 } else { 1u64 }
+    let vw: u64 = if !cw { 0u64 } else if wall_top_covers_side(s, top, crimson_gameplay.block_meta.PNAME_WEST) { 2u64 } else { 1u64 }
+    let ve: u64 = if !ce { 0u64 } else if wall_top_covers_side(s, top, crimson_gameplay.block_meta.PNAME_EAST) { 2u64 } else { 1u64 }
+    let raise: bool = if is_wall_block_state(s, top) && s.block_meta.get_prop(top, crimson_gameplay.block_meta.PNAME_UP) == 0i32 {
+        true
+    } else {
+        let nn = vn == 0u64
+        let sn = vs == 0u64
+        let wn = vw == 0u64
+        let en = ve == 0u64
+        if (nn && sn && wn && en) || (nn != sn) || (wn != en) {
+            true
+        } else if (vn == 2u64 && vs == 2u64) || (ve == 2u64 && vw == 2u64) {
+            false
+        } else {
+            wall_top_raises_post(s, top)
+        }
+    }
+    let r0 = s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_NORTH, vn)
+    let r1 = s.block_meta.set_prop(r0, crimson_gameplay.block_meta.PNAME_SOUTH, vs)
+    let r2 = s.block_meta.set_prop(r1, crimson_gameplay.block_meta.PNAME_WEST, vw)
+    let r3 = s.block_meta.set_prop(r2, crimson_gameplay.block_meta.PNAME_EAST, ve)
+    s.block_meta.set_prop(r3, crimson_gameplay.block_meta.PNAME_UP, if raise { crimson_gameplay.placement.BOOL_TRUE } else { crimson_gameplay.placement.BOOL_FALSE })
+}
+
+fn chest_connected_dir(s: Server, st: u16) -> u64 {
+    let f = crimson_gameplay.placement.hfacing_to_dir(s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_FACING))
+    let t = s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_TYPE)
+    if t == 1i32 { crimson_gameplay.placement.dir_cw(f) } else { crimson_gameplay.placement.dir_ccw(f) }
+}
+
+fn dir_offset(d: u64) -> (i32, i32, i32) {
+    if d == 0u64 { return (0, -1, 0) }
+    if d == 1u64 { return (0, 1, 0) }
+    if d == 2u64 { return (0, 0, -1) }
+    if d == 3u64 { return (0, 0, 1) }
+    if d == 4u64 { return (-1, 0, 0) }
+    (1, 0, 0)
+}
+
+fn chest_candidate_facing(s: Server, dim: i32, x: i32, y: i32, z: i32, self_bid: u16, dir: u64) -> i32 {
+    let (dx, dy, dz) = dir_offset(dir)
+    let nb = world_get_block_dim(s, dim, x + dx, y + dy, z + dz)
+    if !is_double_chest_state(nb) { return -1 }
+    if s.block_meta.states[nb.to_u64()].block_id != self_bid { return -1 }
+    if s.block_meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_TYPE) != 0i32 { return -1 }
+    s.block_meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_FACING)
+}
+
+fn recompute_chest_place(s: Server, dim: i32, x: i32, y: i32, z: i32, st: u16, face: i32, is_sneaking: bool) -> u16 {
+    if !is_double_chest_state(st) { return st }
+    let self_bid = s.block_meta.states[st.to_u64()].block_id
+    let facing = crimson_gameplay.placement.hfacing_to_dir(s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_FACING))
+    let ctype: u64 = 0u64 // single
+    if face >= 2 && face <= 5 && is_sneaking {
+        let fdir = face.to_u64()
+        let opp = crimson_gameplay.placement.dir_opposite(fdir)
+        let nbf_i = chest_candidate_facing(s, dim, x, y, z, self_bid, opp)
+        if nbf_i >= 0 {
+            let nbf = crimson_gameplay.placement.hfacing_to_dir(nbf_i)
+            if crimson_gameplay.placement.dir_axis(nbf) != crimson_gameplay.placement.dir_axis(fdir) {
+                facing = nbf
+                ctype = if crimson_gameplay.placement.dir_ccw(facing) == opp { 2u64 } else { 1u64 }
+            }
+        }
+    }
+    if ctype == 0u64 && !is_sneaking {
+        let cur_hf = crimson_gameplay.placement.dir_to_hfacing(facing).to_i32()
+        if chest_candidate_facing(s, dim, x, y, z, self_bid, crimson_gameplay.placement.dir_cw(facing)) == cur_hf {
+            ctype = 1u64 // left
+        } else if chest_candidate_facing(s, dim, x, y, z, self_bid, crimson_gameplay.placement.dir_ccw(facing)) == cur_hf {
+            ctype = 2u64 // right
+        }
+    }
+    let r0 = s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_FACING, crimson_gameplay.placement.dir_to_hfacing(facing))
+    s.block_meta.set_prop(r0, crimson_gameplay.block_meta.PNAME_TYPE, ctype)
+}
+
+fn recompute_chest_neighbor(s: Server, dim: i32, x: i32, y: i32, z: i32, st: u16, nb_dir: u64) -> u16 {
+    if !is_double_chest_state(st) { return st }
+    if !crimson_gameplay.placement.dir_is_horiz(nb_dir) { return st }
+    let (dx, dy, dz) = dir_offset(nb_dir)
+    let nb = world_get_block_dim(s, dim, x + dx, y + dy, z + dz)
+    let self_bid = s.block_meta.states[st.to_u64()].block_id
+    let self_type = s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_TYPE)
+    let same_kind = is_double_chest_state(nb) && s.block_meta.states[nb.to_u64()].block_id == self_bid
+    if same_kind {
+        let nb_type = s.block_meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_TYPE)
+        let self_f = s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_FACING)
+        let nb_f = s.block_meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_FACING)
+        if self_type == 0i32 && nb_type != 0i32 && self_f == nb_f && chest_connected_dir(s, nb) == crimson_gameplay.placement.dir_opposite(nb_dir) {
+            let opp_t: u64 = if nb_type == 1i32 { 2u64 } else { 1u64 }
+            return s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_TYPE, opp_t)
+        }
+        if self_type != 0i32 && chest_connected_dir(s, st) == nb_dir {
+            let expected_nb_t = if self_type == 1i32 { 2i32 } else { 1i32 }
+            if nb_type != expected_nb_t || nb_f != self_f {
+                return s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_TYPE, 0u64)
+            }
+        }
+    } else if self_type != 0i32 && chest_connected_dir(s, st) == nb_dir {
+        return s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_TYPE, 0u64)
+    }
+    st
+}
+
+fn wire_can_survive_world(s: Server, below: u16) -> bool {
+    if below == 0u16 { return false }
+    if s.block_meta.is_face_sturdy(below, crimson_gameplay.placement.DIR_UP) { return true }
+    below >= 13493u16 && below <= 13502u16
+}
+
+fn wire_connects_to_state(s: Server, nb: u16, dir: i32) -> bool {
+    if nb == 0u16 || nb.to_u64() >= s.block_meta.states.len() { return false }
+    let bid = s.block_meta.states[nb.to_u64()].block_id
+    let info = s.redstone_tables.blocks[bid.to_u64()]
+    let k = info.kind
+    if k == crimson_gameplay.redstone_tables.RK_WIRE { return true }
+    if k == crimson_gameplay.redstone_tables.RK_REPEATER {
+        if dir < 0 { return false }
+        let rep_d = s.block_meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_FACING) + 2
+        let opp_d = rep_d ^ 1
+        return rep_d == dir || opp_d == dir
+    }
+    if k == crimson_gameplay.redstone_tables.RK_OBSERVER {
+        if dir < 0 { return false }
+        let f6 = s.block_meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_FACING)
+        let obs_d = if f6 == 0 { 2 } else if f6 == 1 { 5 } else if f6 == 2 { 3 } else if f6 == 3 { 4 } else if f6 == 4 { 1 } else { 0 }
+        return dir == obs_d
+    }
+    if k == crimson_gameplay.redstone_tables.RK_TARGET { return true }
+    if k == crimson_gameplay.redstone_tables.RK_COMPARATOR { return dir >= 0 }
+    if k == crimson_gameplay.redstone_tables.RK_PISTON || k == crimson_gameplay.redstone_tables.RK_STICKY_PISTON { return false }
+    if (info.flags & crimson_gameplay.redstone_tables.RFLAG_WIRE_CONNECT_ALL) != 0u8 { return true }
+    s.block_meta.is_signal_source(nb) && dir >= 0
+}
+
+fn wire_side_world(s: Server, dim: i32, x: i32, y: i32, z: i32, dir: u64, can_up: bool) -> u64 {
+    let (dx, dy, dz) = dir_offset(dir)
+    let rx = x + dx
+    let ry = y + dy
+    let rz = z + dz
+    let rel = world_get_block_dim(s, dim, rx, ry, rz)
+    if can_up {
+        let rel_bid = if rel.to_u64() < s.block_meta.states.len() { s.block_meta.states[rel.to_u64()].block_id } else { 0u16 }
+        let is_place_above = s.redstone_tables.blocks[rel_bid.to_u64()].kind == crimson_gameplay.redstone_tables.RK_TRAPDOOR || wire_can_survive_world(s, rel)
+        if is_place_above && wire_connects_to_state(s, world_get_block_dim(s, dim, rx, ry + 1, rz), -1) {
+            if s.block_meta.is_face_sturdy(rel, crimson_gameplay.placement.dir_opposite(dir)) {
+                return 0u64 // up
+            }
+            return 1u64 // side
+        }
+    }
+    if wire_connects_to_state(s, rel, dir.to_i32()) { return 1u64 }
+    if !s.block_meta.is_redstone_conductor(rel) && wire_connects_to_state(s, world_get_block_dim(s, dim, rx, ry - 1, rz), -1) {
+        return 1u64
+    }
+    2u64 // none
+}
+
+fn recompute_redstone_wire_state(s: Server, dim: i32, x: i32, y: i32, z: i32, st: u16, is_place: bool) -> u16 {
+    if !crimson.sim.is_redstone_wire(st) { return st }
+    if !is_place && !wire_can_survive_world(s, world_get_block_dim(s, dim, x, y - 1, z)) {
+        return crimson.blocks.AIR
+    }
+    let was_dot = !is_place
+        && s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_NORTH) == 2i32
+        && s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_SOUTH) == 2i32
+        && s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_EAST) == 2i32
+        && s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_WEST) == 2i32
+    let can_up = !s.block_meta.is_redstone_conductor(world_get_block_dim(s, dim, x, y + 1, z))
+    let vn = wire_side_world(s, dim, x, y, z, crimson_gameplay.placement.DIR_NORTH, can_up)
+    let vs = wire_side_world(s, dim, x, y, z, crimson_gameplay.placement.DIR_SOUTH, can_up)
+    let ve = wire_side_world(s, dim, x, y, z, crimson_gameplay.placement.DIR_EAST, can_up)
+    let vw = wire_side_world(s, dim, x, y, z, crimson_gameplay.placement.DIR_WEST, can_up)
+    let all_none = vn == 2u64 && vs == 2u64 && ve == 2u64 && vw == 2u64
+    if was_dot && all_none {
+        let r0 = s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_NORTH, 2u64)
+        let r1 = s.block_meta.set_prop(r0, crimson_gameplay.block_meta.PNAME_SOUTH, 2u64)
+        let r2 = s.block_meta.set_prop(r1, crimson_gameplay.block_meta.PNAME_EAST, 2u64)
+        return s.block_meta.set_prop(r2, crimson_gameplay.block_meta.PNAME_WEST, 2u64)
+    }
+    let ns_empty = vn == 2u64 && vs == 2u64
+    let ew_empty = ve == 2u64 && vw == 2u64
+    let fn_v = if vn == 2u64 && ew_empty { 1u64 } else { vn }
+    let fs_v = if vs == 2u64 && ew_empty { 1u64 } else { vs }
+    let fe_v = if ve == 2u64 && ns_empty { 1u64 } else { ve }
+    let fw_v = if vw == 2u64 && ns_empty { 1u64 } else { vw }
+    let r0 = s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_NORTH, fn_v)
+    let r1 = s.block_meta.set_prop(r0, crimson_gameplay.block_meta.PNAME_SOUTH, fs_v)
+    let r2 = s.block_meta.set_prop(r1, crimson_gameplay.block_meta.PNAME_EAST, fe_v)
+    s.block_meta.set_prop(r2, crimson_gameplay.block_meta.PNAME_WEST, fw_v)
+}
+
+fn adjust_placed_block_state(s: Server, dim: i32, x: i32, y: i32, z: i32, st: u16, face: i32, is_sneaking: bool) -> u16 {
+    if is_double_chest_state(st) { return recompute_chest_place(s, dim, x, y, z, st, face, is_sneaking) }
+    if is_fence_block_state(st) { return recompute_fence_state(s, dim, x, y, z, st) }
+    if is_pane_or_bar_state(st) { return recompute_pane_bar_state(s, dim, x, y, z, st) }
+    if is_wall_block_state(s, st) { return recompute_wall_state(s, dim, x, y, z, st) }
+    if crimson.sim.is_redstone_wire(st) { return recompute_redstone_wire_state(s, dim, x, y, z, st, true) }
+    st
+}
+
+fn break_replacement_state(s: Server, old_st: u16) -> u16 {
+    if s.waterlog_lut.is_waterlogged(old_st) { crimson.sim.WATER_SOURCE } else { crimson.blocks.AIR }
+}
+
+fn propagate_update_shape_neighbors(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let dim = c.dim
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let self_st = world_get_block_dim(s, dim, cx, cy, cz)
+    let self_upd = if is_fence_block_state(self_st) {
+        recompute_fence_state(s, dim, cx, cy, cz, self_st)
+    } else if is_pane_or_bar_state(self_st) {
+        recompute_pane_bar_state(s, dim, cx, cy, cz, self_st)
+    } else if is_wall_block_state(s, self_st) {
+        recompute_wall_state(s, dim, cx, cy, cz, self_st)
+    } else if crimson.sim.is_redstone_wire(self_st) {
+        recompute_redstone_wire_state(s, dim, cx, cy, cz, self_st, false)
+    } else { self_st }
+    if self_upd != self_st {
+        let _ = world_set_block_dim(mut s, dim, cx, cy, cz, self_upd)
+        s.bcast.clear()
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, cx, cy, cz, self_upd)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), c.fd)
+    }
+    let dxs: [i32; 6] = [0, 0, 0, 0, -1, 1]
+    let dys: [i32; 6] = [-1, 1, 0, 0, 0, 0]
+    let dzs: [i32; 6] = [0, 0, -1, 1, 0, 0]
+    for d in 0..6u64 {
+        let nx = cx + dxs[d]
+        let ny = cy + dys[d]
+        let nz = cz + dzs[d]
+        let nst = world_get_block_dim(s, dim, nx, ny, nz)
+        if nst == 0u16 { continue }
+        let nb_dir = crimson_gameplay.placement.dir_opposite(d)
+        let updated = if is_fence_block_state(nst) {
+            recompute_fence_state(s, dim, nx, ny, nz, nst)
+        } else if is_pane_or_bar_state(nst) {
+            recompute_pane_bar_state(s, dim, nx, ny, nz, nst)
+        } else if is_wall_block_state(s, nst) {
+            recompute_wall_state(s, dim, nx, ny, nz, nst)
+        } else if is_double_chest_state(nst) {
+            recompute_chest_neighbor(s, dim, nx, ny, nz, nst, nb_dir)
+        } else if crimson.sim.is_redstone_wire(nst) {
+            recompute_redstone_wire_state(s, dim, nx, ny, nz, nst, false)
+        } else {
+            let env = build_place_env(s, dim, nx, ny, nz)
+            crimson_gameplay.placement.update_shape(s.block_meta, s.place_tables, nst, nb_dir, env)
+        }
+        if updated != nst {
+            let _ = world_set_block_dim(mut s, dim, nx, ny, nz, updated)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, nx, ny, nz, updated)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), c.fd)
+            if updated == 0u16 && c.gamemode == 0 {
+                spawn_vanilla_block_loot(mut s, mut poll, dim, nx, ny, nz, nst, 0u16, 0.0f32)
+            }
+            // If a wall or block changed at (nx, ny, nz), a wall directly below it may change low<->tall or up!
+            let b_st = world_get_block_dim(s, dim, nx, ny - 1, nz)
+            if is_wall_block_state(s, b_st) {
+                let b_upd = recompute_wall_state(s, dim, nx, ny - 1, nz, b_st)
+                if b_upd != b_st {
+                    let _ = world_set_block_dim(mut s, dim, nx, ny - 1, nz, b_upd)
+                    s.bcast.clear()
+                    crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, nx, ny - 1, nz, b_upd)
+                    c.outbox.push_bytes(s.bcast.view_of())
+                    broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), c.fd)
+                }
+            }
+        }
+    }
+    // Diagonal vertical redstone wire shape updates (step-up / step-down on ledges)
+    let wdxs: [i32; 8] = [0, 0, -1, 1, 0, 0, -1, 1]
+    let wdys: [i32; 8] = [1, 1, 1, 1, -1, -1, -1, -1]
+    let wdzs: [i32; 8] = [-1, 1, 0, 0, -1, 1, 0, 0]
+    for wi in 0..8u64 {
+        let wx = cx + wdxs[wi]
+        let wy = cy + wdys[wi]
+        let wz = cz + wdzs[wi]
+        let wst = world_get_block_dim(s, dim, wx, wy, wz)
+        if crimson.sim.is_redstone_wire(wst) {
+            let wupd = recompute_redstone_wire_state(s, dim, wx, wy, wz, wst, false)
+            if wupd != wst {
+                let _ = world_set_block_dim(mut s, dim, wx, wy, wz, wupd)
+                s.bcast.clear()
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, wx, wy, wz, wupd)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), c.fd)
+            }
+        }
+    }
+}
+
+fn spawn_vanilla_block_loot(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    broken_state: u16,
+    tool_item_id: u16,
+    explosion_radius: f32,
+) needs { std.sys.Poll, std.sys.Net } {
+    let below = world_get_block_dim(s, dim, bx, by - 1, bz)
+    let ctx = crimson_gameplay.loot.LootCtx {
+        state_id: broken_state,
+        tool_item_id: tool_item_id,
+        silk_touch: 0u8,
+        fortune: 0u8,
+        explosion_radius: explosion_radius,
+        has_entity: true,
+        other_state_id: below,
+    }
+    let drops: Vec<crimson_gameplay.loot.LootDrop> = []
+    let dp_bkey = "blocks/${strip_mc_prefix(s.anvil_lut.state_block_name(broken_state))}"
+    if s.datapacks.loot_overrides.get_view(dp_bkey) is .Some(ov_list) {
+        for oi in 0u64..ov_list.len() {
+            let iid = s.anvil_lut.item_id(ov_list[oi].item_name.clone())
+            if iid > 0 {
+                drops.push(crimson_gameplay.loot.LootDrop { item_id: iid.to_u16(), count: ov_list[oi].count.to_u16(), copied_components_mask: 0u16, copied_state_props: 0u8 })
+            }
+        }
+    } else {
+        s.loot_tables.roll_block(s.block_meta, ctx, mut s.loot_rng, mut drops)
+    }
+    for di in 0..drops.len() {
+        let d = drops[di]
+        if d.item_id == 0u16 || d.count == 0u16 { continue }
+        let cnt = if d.count > 64u16 { 64u8 } else { d.count.to_u8() }
+        let rx = (rand_unit(mut s) - 0.5) * 0.12
+        let rz = (rand_unit(mut s) - 0.5) * 0.12
+        spawn_item_entity_world(
+            mut s, mut poll, dim,
+            crimson.survival.ItemStack.of(d.item_id.to_i32(), cnt),
+            bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5,
+            rx, 0.18, rz, 10,
+        )
+    }
+}
+
+fn tool_kind_and_harvest(tool_id: u16) -> (u8, u8) {
+    // Exact MC 26.4.1 tool kind (1=pick,2=axe,3=shovel,4=hoe,5=sword,6=shears) & harvest level (0=wood/gold,1=stone/copper,2=iron,3=diamond/netherite)
+    if tool_id == 1050u16 || tool_id == 1065u16 { return (1u8, 0u8) }
+    if tool_id == 1060u16 || tool_id == 1055u16 { return (1u8, 1u8) }
+    if tool_id == 1070u16 { return (1u8, 2u8) }
+    if tool_id == 1075u16 || tool_id == 1080u16 { return (1u8, 3u8) }
+    if tool_id == 1051u16 || tool_id == 1066u16 { return (2u8, 0u8) }
+    if tool_id == 1061u16 || tool_id == 1056u16 { return (2u8, 1u8) }
+    if tool_id == 1071u16 { return (2u8, 2u8) }
+    if tool_id == 1076u16 || tool_id == 1081u16 { return (2u8, 3u8) }
+    if tool_id == 1049u16 || tool_id == 1064u16 { return (3u8, 0u8) }
+    if tool_id == 1059u16 || tool_id == 1054u16 { return (3u8, 1u8) }
+    if tool_id == 1069u16 { return (3u8, 2u8) }
+    if tool_id == 1074u16 || tool_id == 1079u16 { return (3u8, 3u8) }
+    if tool_id == 1052u16 || tool_id == 1067u16 { return (4u8, 0u8) }
+    if tool_id == 1062u16 || tool_id == 1057u16 { return (4u8, 1u8) }
+    if tool_id == 1072u16 { return (4u8, 2u8) }
+    if tool_id == 1077u16 || tool_id == 1082u16 { return (4u8, 3u8) }
+    if tool_id == 1048u16 || tool_id == 1053u16 || tool_id == 1058u16 || tool_id == 1063u16 || tool_id == 1068u16 || tool_id == 1073u16 || tool_id == 1078u16 { return (5u8, 0u8) }
+    if tool_id == 1279u16 { return (6u8, 0u8) }
+    (0u8, 0u8)
+}
+
+fn spawn_vanilla_block_loot_for_player(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    broken_state: u16,
+    tool_item_id: u16,
+    silk_touch: u8,
+    fortune: u8,
+) needs { std.sys.Poll, std.sys.Net } {
+    emit_sculk_vibration(mut s, c.dim, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, crimson.tech_mechanics.VIB_BLOCK_DESTROY)
+    // Exact Vanilla MC 26.4.1 requiresCorrectToolForDrops + harvest tier enforcement!
+    if broken_state.to_u64() < s.block_meta.states.len() {
+        let sm_l = s.block_meta.states[broken_state.to_u64()]
+        if (sm_l.flags & crimson_gameplay.block_meta.FLAG_REQUIRES_TOOL) != 0u8 {
+            let bi_l = s.block_meta.blocks[sm_l.block_id.to_u64()]
+            let (tk, th) = tool_kind_and_harvest(tool_item_id)
+            let ok_tool = false
+            if tk >= 1u8 && tk <= 4u8 {
+                let mbit: u8 = if tk == 1u8 { crimson_gameplay.block_meta.MINE_PICKAXE }
+                    else if tk == 2u8 { crimson_gameplay.block_meta.MINE_AXE }
+                    else if tk == 3u8 { crimson_gameplay.block_meta.MINE_SHOVEL }
+                    else { crimson_gameplay.block_meta.MINE_HOE }
+                if (bi_l.mine_mask & mbit) != 0u8 && th >= bi_l.tier_req {
+                    ok_tool = true
+                }
+            } else if tk == 5u8 && (bi_l.extra & crimson_gameplay.block_meta.EXTRA_COBWEB) != 0u8 {
+                ok_tool = true
+            } else if tk == 6u8 && ((bi_l.mine_mask & (crimson_gameplay.block_meta.MINE_WOOL | crimson_gameplay.block_meta.MINE_LEAVES)) != 0u8 || (bi_l.extra & crimson_gameplay.block_meta.EXTRA_COBWEB) != 0u8) {
+                ok_tool = true
+            }
+            if !ok_tool {
+                return
+            }
+        }
+    }
+    let below = world_get_block_dim(s, c.dim, bx, by - 1, bz)
+    let ctx = crimson_gameplay.loot.LootCtx {
+        state_id: broken_state,
+        tool_item_id: tool_item_id,
+        silk_touch: silk_touch,
+        fortune: fortune,
+        explosion_radius: 0.0f32,
+        has_entity: true,
+        other_state_id: below,
+    }
+    let drops: Vec<crimson_gameplay.loot.LootDrop> = []
+    let dp_bkey = "blocks/${strip_mc_prefix(s.anvil_lut.state_block_name(broken_state))}"
+    if s.datapacks.loot_overrides.get_view(dp_bkey) is .Some(ov_list) {
+        for oi in 0u64..ov_list.len() {
+            let iid = s.anvil_lut.item_id(ov_list[oi].item_name.clone())
+            if iid > 0 {
+                drops.push(crimson_gameplay.loot.LootDrop { item_id: iid.to_u16(), count: ov_list[oi].count.to_u16(), copied_components_mask: 0u16, copied_state_props: 0u8 })
+            }
+        }
+    } else {
+        s.loot_tables.roll_block(s.block_meta, ctx, mut s.loot_rng, mut drops)
+    }
+    for di in 0..drops.len() {
+        let d = drops[di]
+        if d.item_id == 0u16 || d.count == 0u16 { continue }
+        let cnt = if d.count > 64u16 { 64u8 } else { d.count.to_u8() }
+        let rx = (rand_unit(mut s) - 0.5) * 0.12
+        let rz = (rand_unit(mut s) - 0.5) * 0.12
+        spawn_item_entity(
+            mut s, mut poll, mut c,
+            crimson.survival.ItemStack.of(d.item_id.to_i32(), cnt),
+            bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5,
+            rx, 0.18, rz, 10,
+        )
+    }
+}
+
+// ---- Exact MC 26.4.1 Random Ticks (Crops, Saplings, Leaves, Grass, Farmland, Ice/Snow, Copper, Amethyst, Dripstone, Chorus) ----
+fn tick_random_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    if s.random_tick_speed <= 0 || s.online_play == 0u64 { return }
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    s.rt_visited.clear()
+    let hits_x: Vec<i32> = Vec.with_capacity(16u64)
+    let hits_y: Vec<i32> = Vec.with_capacity(16u64)
+    let hits_z: Vec<i32> = Vec.with_capacity(16u64)
+    let hits_st: Vec<u16> = Vec.with_capacity(16u64)
+    let mut_wx: Vec<i32> = Vec.with_capacity(16u64)
+    let mut_wy: Vec<i32> = Vec.with_capacity(16u64)
+    let mut_wz: Vec<i32> = Vec.with_capacity(16u64)
+    let mut_st: Vec<u16> = Vec.with_capacity(16u64)
+    for i in 0..s.active_fds.len() {
+        let fd = s.active_fds[i]
+        let idx = fd.to_u64()
+        let p_dim = -1
+        let p_cx = 0
+        let p_cz = 0
+        if s.conns[idx] is .Some(c) {
+            if c.state == .Play {
+                p_dim = c.dim
+                p_cx = c.center_cx
+                p_cz = c.center_cz
+            }
+        }
+        if p_dim < 0 { continue }
+        let min_y = if p_dim == crimson.sim.DIM_OVERWORLD { -64 } else { 0 }
+        let n_secs = if p_dim == crimson.sim.DIM_OVERWORLD { 24 } else { 16 }
+        let is_ne = p_dim == crimson.sim.DIM_THE_NETHER
+        for dz in (-4i32)..=4i32 {
+            for dx in (-4i32)..=4i32 {
+                let cx = p_cx + dx
+                let cz = p_cz + dz
+                let ck = crimson.chunk.chunk_key(cx, cz)
+                let vkey = (ck ^ (p_dim.to_i64() << 56i64)) ^ p_dim.to_i64()
+                if s.rt_visited.contains(vkey) { continue }
+                s.rt_visited.insert(vkey)
+                // Single chunk lookup + fast uniform/empty skip + O(1) RtStates.is_tickable LUT!
+                let bx0 = cx << 4
+                let bz0 = cz << 4
+                hits_x.clear(); hits_y.clear(); hits_z.clear(); hits_st.clear()
+                let ch_opt = if p_dim == crimson.sim.DIM_OVERWORLD {
+                    s.chunks.get_view(ck)
+                } else if p_dim == crimson.sim.DIM_THE_NETHER {
+                    s.nether_chunks.get_view(ck)
+                } else {
+                    s.end_chunks.get_view(ck)
+                }
+                let .Some(ch_v) = ch_opt else { continue }
+                if ch_v.sections.len() < n_secs.to_u64() { continue }
+                if p_dim == crimson.sim.DIM_OVERWORLD {
+                    if !ch_v.decorated || s.decor_locked.contains(ck) || s.pending_lw.contains(ck) { continue }
+                }
+                let rmask = ch_v.rt_mask
+                if rmask == 0u32 { continue }
+                let si: i32 = 0
+                while si < n_secs {
+                    if (rmask & (1u32 << si.to_u32())) == 0u32 { si += 1; continue }
+                    let sec = ch_v.sections[si.to_u64()]
+                    if sec.non_empty > 0i16 {
+                        if sec.uniform >= 0 {
+                            if crimson.ws_random_ticks.RtStates.is_tickable(s.rt_states, sec.uniform.to_u16()) {
+                                let sy0 = min_y + si * 16
+                                let rti = 0
+                                while rti < s.random_tick_speed {
+                                    let rpos = crimson.ws_random_ticks.get_block_random_pos(s.rand_tick_lcg, bx0, sy0, bz0, 15)
+                                    s.rand_tick_lcg = rpos.next_rand_value
+                                    hits_x.push(rpos.x); hits_y.push(rpos.y); hits_z.push(rpos.z); hits_st.push(sec.uniform.to_u16())
+                                    rti += 1
+                                }
+                            }
+                        } else if sec.blocks.len() == 4096u64 {
+                            let sy0 = min_y + si * 16
+                            let rti = 0
+                            while rti < s.random_tick_speed {
+                                let rpos = crimson.ws_random_ticks.get_block_random_pos(s.rand_tick_lcg, bx0, sy0, bz0, 15)
+                                s.rand_tick_lcg = rpos.next_rand_value
+                                let lx_u = (rpos.x & 15).to_u64()
+                                let ly_u = (rpos.y - sy0).to_u64()
+                                let lz_u = (rpos.z & 15).to_u64()
+                                let st = sec.blocks[(ly_u << 8u64) | (lz_u << 4u64) | lx_u]
+                                if crimson.ws_random_ticks.RtStates.is_tickable(s.rt_states, st) {
+                                    hits_x.push(rpos.x); hits_y.push(rpos.y); hits_z.push(rpos.z); hits_st.push(st)
+                                }
+                                rti += 1
+                            }
+                        }
+                    }
+                    si += 1
+                }
+                if hits_x.len() == 0u64 { continue }
+                let max_y_r = if p_dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MAX_Y } else { 255 }
+                mut_wx.clear(); mut_wy.clear(); mut_wz.clear(); mut_st.clear()
+                let rt_gf = s.rt_states.grass_false.to_u16()
+                let rt_gt = s.rt_states.grass_true.to_u16()
+                let rt_mf = s.rt_states.mycelium_false.to_u16()
+                let rt_mt = s.rt_states.mycelium_true.to_u16()
+                let rt_l7 = s.rt_states.oak_leaves_d7_np.to_u16()
+                let rt_dirt = s.rt_states.dirt.to_u16()
+                let rt_snow1 = s.rt_states.snow_1.to_u16()
+                let rt_snow3 = s.rt_states.snow_3.to_u16()
+                let rt_water = s.rt_states.water.to_u16()
+                let rt_lava = s.rt_states.lava.to_u16()
+                let rt_stone = s.rt_states.stone.to_u16()
+                let rt_obs = s.rt_states.obsidian.to_u16()
+                let rt_bed = s.rt_states.bedrock.to_u16()
+                for hi in 0..hits_x.len() {
+                    let rx = hits_x[hi]; let ry = hits_y[hi]; let rz = hits_z[hi]
+                    let hst = hits_st[hi]
+                    if hst == rt_l7 {
+                        mut_wx.push(rx); mut_wy.push(ry); mut_wz.push(rz); mut_st.push(0u16)
+                        continue
+                    }
+                    if hst == rt_gf || hst == rt_gt || hst == rt_mf || hst == rt_mt {
+                        let is_myc = hst == rt_mf || hst == rt_mt
+                        let above = if ry + 1 <= max_y_r {
+                            crimson.chunk.Chunk.get_block(ch_v, (rx & 15).to_u64(), ry + 1, (rz & 15).to_u64())
+                        } else { 0u16 }
+                        let alive = if above == rt_snow1 { true }
+                            else if above == rt_water || above == rt_lava || above == rt_stone || above == rt_dirt || above == rt_gf || above == rt_gt || above == rt_obs || above == rt_bed { false }
+                            else { true }
+                        if !alive {
+                            mut_wx.push(rx); mut_wy.push(ry); mut_wz.push(rz); mut_st.push(rt_dirt)
+                        } else {
+                            let gi: i32 = 0
+                            while gi < 4 {
+                                let tx = rx + s.rt_rng.bounded(3u64).to_i32() - 1
+                                let ty = ry + s.rt_rng.bounded(5u64).to_i32() - 3
+                                let tz = rz + s.rt_rng.bounded(3u64).to_i32() - 1
+                                let in_ch = (tx >> 4) == cx && (tz >> 4) == cz
+                                let tb = if in_ch && ty >= min_y && ty <= max_y_r {
+                                    crimson.chunk.Chunk.get_block(ch_v, (tx & 15).to_u64(), ty, (tz & 15).to_u64())
+                                } else {
+                                    world_get_block_dim(s, p_dim, tx, ty, tz)
+                                }
+                                if tb == rt_dirt {
+                                    let ta = if in_ch && ty + 1 >= min_y && ty + 1 <= max_y_r {
+                                        crimson.chunk.Chunk.get_block(ch_v, (tx & 15).to_u64(), ty + 1, (tz & 15).to_u64())
+                                    } else {
+                                        world_get_block_dim(s, p_dim, tx, ty + 1, tz)
+                                    }
+                                    let t_alive = if ta == rt_snow1 { true }
+                                        else if ta == rt_water || ta == rt_lava || ta == rt_stone || ta == rt_dirt || ta == rt_gf || ta == rt_gt || ta == rt_obs || ta == rt_bed { false }
+                                        else { true }
+                                    if t_alive && ta != rt_water {
+                                        let snowy = ta == rt_snow1 || ta == rt_snow3
+                                        let ns = if is_myc {
+                                            if snowy { rt_mt } else { rt_mf }
+                                        } else {
+                                            if snowy { rt_gt } else { rt_gf }
+                                        }
+                                        mut_wx.push(tx); mut_wy.push(ty); mut_wz.push(tz); mut_st.push(ns)
+                                    }
+                                }
+                                gi += 1
+                            }
+                        }
+                        continue
+                    }
+                    let lw = crimson.ws_portals_end.LocalWorld.new(rx - 2, ry - 2, rz - 2, 5, 5, 5)
+                    let orig: [u16; 125] = [0u16; 125]
+                    let rl_x = rx & 15
+                    let rl_z = rz & 15
+                    let interior = rl_x >= 2 && rl_x <= 13 && rl_z >= 2 && rl_z <= 13
+                    let oi: u64 = 0u64
+                    if interior {
+                        for ly in (-2i32)..=2i32 {
+                            let wy = ry + ly
+                            let y_ok = wy >= min_y && wy <= max_y_r
+                            for lz in (-2i32)..=2i32 {
+                                let lz_u = (rl_z + lz).to_u64()
+                                for lx in (-2i32)..=2i32 {
+                                    let bs = if y_ok {
+                                        crimson.chunk.Chunk.get_block(ch_v, (rl_x + lx).to_u64(), wy, lz_u)
+                                    } else { 0u16 }
+                                    orig[oi] = bs
+                                    if bs != 0u16 { lw.set(rx + lx, wy, rz + lz, bs.to_i32()) }
+                                    oi += 1u64
+                                }
+                            }
+                        }
+                    } else {
+                        for ly in (-2i32)..=2i32 {
+                            for lz in (-2i32)..=2i32 {
+                                for lx in (-2i32)..=2i32 {
+                                    let bs = world_get_block_dim(s, p_dim, rx + lx, ry + ly, rz + lz)
+                                    orig[oi] = bs
+                                    if bs != 0u16 { lw.set(rx + lx, ry + ly, rz + lz, bs.to_i32()) }
+                                    oi += 1u64
+                                }
+                            }
+                        }
+                    }
+                    let env = crimson.ws_random_ticks.RandomTickEnv {
+                        is_nether: is_ne,
+                        is_raining: s.srv_state.raining,
+                        raw_brightness_pos: 15,
+                        raw_brightness_above: 15,
+                        block_light_pos: 0,
+                        max_local_raw_brightness_above: 15,
+                    }
+                    crimson.ws_random_ticks.run_random_tick(s.rt_states, mut lw, rx, ry, rz, env, mut s.rt_rng)
+                    let ci_o: u64 = 0u64
+                    for ly in (-2i32)..=2i32 {
+                        for lz in (-2i32)..=2i32 {
+                            for lx in (-2i32)..=2i32 {
+                                let wx = rx + lx; let wy = ry + ly; let wz = rz + lz
+                                let nst = lw.get(wx, wy, wz).to_u16()
+                                if nst != orig[ci_o] {
+                                    mut_wx.push(wx); mut_wy.push(wy); mut_wz.push(wz); mut_st.push(nst)
+                                }
+                                ci_o += 1u64
+                            }
+                        }
+                    }
+                }
+                for mi in 0..mut_wx.len() {
+                    let wx = mut_wx[mi]; let wy = mut_wy[mi]; let wz = mut_wz[mi]; let nst = mut_st[mi]
+                    if p_dim == crimson.sim.DIM_OVERWORLD {
+                        let wck = crimson.chunk.chunk_key(crimson.chunk.floor_div(wx, 16), crimson.chunk.floor_div(wz, 16))
+                        if s.decor_locked.contains(wck) || s.pending_lw.contains(wck) { continue }
+                        let w_ok = if s.chunks.get_view(wck) is .Some(wch) { wch.decorated && wch.sections.len() > 0u64 } else { false }
+                        if !w_ok { continue }
+                    }
+                    let _ = world_set_block_dim(mut s, p_dim, wx, wy, wz, nst)
+                    s.bcast.clear()
+                    crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, wx, wy, wz, nst)
+                    broadcast_dim(mut s, mut poll, p_dim, s.bcast.view_of(), -1)
+                }
+            }
+        }
+    }
+}
+
+fn tick_scheduled_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs , std.sys.Stdio } {
+    crimson.sim.TickQueue.pop_due(mut s.tick_queue, s.tick_count, mut s.due_ticks)
+    let count = s.due_ticks.len()
+    let copy: Vec<crimson.sim.ScheduledTick> = Vec.with_capacity(count)
+    for i in 0..count { copy.push(s.due_ticks[i]) }
+    for i in 0..count {
+        let t = copy[i]
+        if t.kind == crimson.sim.TICK_FLUID {
+            process_fluid_tick(mut s, mut poll, t.dim, t.x, t.y, t.z)
+        } else if t.kind == crimson.sim.TICK_GRAVITY {
+            process_gravity_tick(mut s, mut poll, t.dim, t.x, t.y, t.z)
+        } else if t.kind == crimson.sim.TICK_REDSTONE {
+            process_redstone_tick(mut s, mut poll, t.dim, t.x, t.y, t.z)
+        } else if t.kind == crimson.sim.TICK_BUTTON_OFF {
+            process_button_off(mut s, mut poll, t.dim, t.x, t.y, t.z)
+        } else if t.kind == crimson.sim.TICK_OBSERVER {
+            process_observer_tick(mut s, mut poll, t.dim, t.x, t.y, t.z)
+        }
+    }
+}
+
+fn process_observer_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: i32, y: i32, z: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs , std.sys.Stdio } {
+    let st = world_get_block_dim(s, dim, x, y, z)
+    if st < 17662u16 || st > 17673u16 { return }
+    let dir_idx = (st - 17662u16) / 2u16
+    let fdx: i32 = if dir_idx == 1u16 { 1 } else if dir_idx == 3u16 { -1 } else { 0 }
+    let fdy: i32 = if dir_idx == 4u16 { 1 } else if dir_idx == 5u16 { -1 } else { 0 }
+    let fdz: i32 = if dir_idx == 0u16 { -1 } else if dir_idx == 2u16 { 1 } else { 0 }
+    let ox = x - fdx
+    let oy = y - fdy
+    let oz = z - fdz
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let is_pow = s.block_meta.get_prop(st, crimson_gameplay.block_meta.PNAME_POWERED) == 0i32
+    if !is_pow {
+        // Turn ON for 2 ticks
+        let on_st = s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_POWERED, 0u64)
+        let _ = world_set_block_dim(mut s, dim, x, y, z, on_st)
+        s.bcast.clear()
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, x, y, z, on_st)
+        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+        process_redstone_tick(mut s, mut poll, dim, ox, oy, oz)
+        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 2i64, dim, x, y, z, crimson.sim.TICK_OBSERVER)
+    } else {
+        // Turn OFF
+        let off_st = s.block_meta.set_prop(st, crimson_gameplay.block_meta.PNAME_POWERED, 1u64)
+        let _ = world_set_block_dim(mut s, dim, x, y, z, off_st)
+        s.bcast.clear()
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, x, y, z, off_st)
+        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+        process_redstone_tick(mut s, mut poll, dim, ox, oy, oz)
+    }
+}
+
+// ---- Mobs & AI ----
+

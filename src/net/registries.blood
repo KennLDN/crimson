@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Protocol 779 runtime table loader (data/tables/, outside git).
+namespace crimson.registries
+
+pub const DIMENSION_OVERWORLD: i32 = 0
+pub const CLOCK_OVERWORLD: i32 = 0
+pub const BIOME_PLAINS: i32 = 42
+pub const BIOME_BEACH: i32 = 3
+pub const BIOME_OCEAN: i32 = 37
+pub const BIOME_FOREST: i32 = 22
+
+pub fn load_config_burst() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let _ = std.sys.Fs.read_into("data/config_burst.bin", mut out)?
+    out
+}

@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Self-describing runtime block metadata loader (data/tables/block_meta.bin, outside git).
+namespace crimson_gameplay.block_meta
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+pub const BLOCK_COUNT: u64 = 1311u64
+pub const STATE_COUNT: u64 = 37840u64
+
+// State flag bits:
+pub const FLAG_REQUIRES_TOOL: u8 = 1u8
+pub const FLAG_IS_AIR: u8 = 2u8
+pub const FLAG_REPLACEABLE: u8 = 4u8
+pub const FLAG_REDSTONE_CONDUCTOR: u8 = 8u8
+pub const FLAG_SIGNAL_SOURCE: u8 = 16u8
+pub const FLAG_FULL_COLLISION: u8 = 32u8
+pub const FLAG_IS_WATERLOGGED: u8 = 64u8
+pub const FLAG_HAS_WATERLOGGED: u8 = 128u8
+
+// Block mineable mask bits:
+pub const MINE_PICKAXE: u8 = 1u8
+pub const MINE_AXE: u8 = 2u8
+pub const MINE_SHOVEL: u8 = 4u8
+pub const MINE_HOE: u8 = 8u8
+pub const MINE_SWORD_EFF: u8 = 16u8
+pub const MINE_SWORD_INSTANT: u8 = 32u8
+pub const MINE_WOOL: u8 = 64u8
+pub const MINE_LEAVES: u8 = 128u8
+
+// PushReaction codes (low 3 bits of block extra):
+pub const PUSH_NORMAL: u8 = 0u8
+pub const PUSH_DESTROY: u8 = 1u8
+pub const PUSH_BLOCK: u8 = 2u8
+pub const PUSH_IGNORE: u8 = 3u8
+pub const PUSH_ONLY: u8 = 4u8
+pub const EXTRA_SLIME: u8 = 8u8
+pub const EXTRA_HONEY: u8 = 16u8
+pub const EXTRA_COBWEB: u8 = 32u8
+
+// Tool kinds & tiers:
+pub const TOOL_HAND: u8 = 0u8
+pub const TOOL_PICKAXE: u8 = 1u8
+pub const TOOL_AXE: u8 = 2u8
+pub const TOOL_SHOVEL: u8 = 3u8
+pub const TOOL_HOE: u8 = 4u8
+pub const TOOL_SWORD: u8 = 5u8
+pub const TOOL_SHEARS: u8 = 6u8
+
+pub const TIER_NONE: u8 = 0u8
+pub const TIER_WOOD: u8 = 1u8
+pub const TIER_STONE: u8 = 2u8
+pub const TIER_COPPER: u8 = 3u8
+pub const TIER_IRON: u8 = 4u8
+pub const TIER_DIAMOND: u8 = 5u8
+pub const TIER_NETHERITE: u8 = 6u8
+pub const TIER_GOLD: u8 = 7u8
+
+pub const PNAME_FACING: u8 = 10u8
+pub const PNAME_HALF: u8 = 19u8
+pub const PNAME_SHAPE: u8 = 17u8
+pub const PNAME_TYPE: u8 = 21u8
+pub const PNAME_AXIS: u8 = 1u8
+pub const PNAME_WATERLOGGED: u8 = 5u8
+pub const PNAME_OPEN: u8 = 42u8
+pub const PNAME_POWERED: u8 = 14u8
+pub const PNAME_LIT: u8 = 39u8
+pub const PNAME_DELAY: u8 = 49u8
+pub const PNAME_LOCKED: u8 = 50u8
+pub const PNAME_MODE: u8 = 59u8
+pub const PNAME_POWER: u8 = 37u8
+pub const PNAME_EXTENDED: u8 = 18u8
+pub const PNAME_SHORT: u8 = 20u8
+pub const PNAME_FACE: u8 = 44u8
+pub const PNAME_PART: u8 = 16u8
+pub const PNAME_OCCUPIED: u8 = 15u8
+pub const PNAME_HINGE: u8 = 41u8
+pub const PNAME_IN_WALL: u8 = 52u8
+pub const PNAME_NORTH: u8 = 31u8
+pub const PNAME_SOUTH: u8 = 32u8
+pub const PNAME_EAST: u8 = 30u8
+pub const PNAME_WEST: u8 = 34u8
+pub const PNAME_UP: u8 = 33u8
+pub const PNAME_DOWN: u8 = 51u8
+pub const PNAME_AGE: u8 = 3u8
+pub const PNAME_LAYERS: u8 = 45u8
+pub const PNAME_SNOWY: u8 = 0u8
+pub const PNAME_ATTACHED: u8 = 43u8
+pub const PNAME_TRIGGERED: u8 = 11u8
+pub const PNAME_ENABLED: u8 = 61u8
+pub const PNAME_INVERTED: u8 = 60u8
+pub const PNAME_SIGNAL_FIRE: u8 = 71u8
+pub const PNAME_CANDLES: u8 = 75u8
+pub const PNAME_LEVEL: u8 = 6u8
+pub const PNAME_ROTATION: u8 = 40u8
+
+@derive(Copy)
+pub struct BlockInfo {
+    pub first_state: u16,
+    pub state_count: u16,
+    pub default_state: u16,
+    pub blast_resistance: f32,
+    pub mine_mask: u8,
+    pub tier_req: u8,
+    pub shears_level: u8,
+    pub extra: u8,
+    pub prop_start: u16,
+    pub prop_count: u8,
+}
+
+@derive(Copy)
+pub struct PropEntry {
+    pub prop_def_id: u16,
+    pub prop_name_id: u8,
+    pub num_vals: u8,
+    pub stride: u16,
+}
+
+@derive(Copy)
+pub struct StateMeta {
+    pub block_id: u16,
+    pub hardness: f32,
+    pub flags: u8,
+    pub sturdy_mask: u8,
+    pub waterlog_toggle: u16,
+}
+
+pub struct BlockMetaTables {
+    pub blocks: Vec<BlockInfo>,
+    pub states: Vec<StateMeta>,
+    pub prop_entries: Vec<PropEntry>,
+}
+
+@inline
+@overflow(wrap)
+priv fn rd_u16_v(d: Vec<u8>, o: u64) -> u16 {
+    d[o].to_u16() | (d[o + 1u64].to_u16() << 8u16)
+}
+
+@inline
+@overflow(wrap)
+priv fn rd_u32_v(d: Vec<u8>, o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn rd_f32_v(d: Vec<u8>, o: u64) -> f32 {
+    std.f32.from_bits(rd_u32_v(d, o))
+}
+
+@overflow(wrap)
+pub fn BlockMetaTables.new() -> BlockMetaTables needs { std.sys.Fs } {
+    let raw = read_table_bin("block_meta.bin")
+    let n_blocks = rd_u32_v(raw, 4u64).to_u64()
+    let n_states = rd_u32_v(raw, 8u64).to_u64()
+    let n_props = rd_u32_v(raw, 12u64).to_u64()
+    let off: u64 = 16u64
+
+    let blocks: Vec<BlockInfo> = Vec.with_capacity(n_blocks)
+    let i: u64 = 0u64
+    while i < n_blocks {
+        blocks.push(BlockInfo {
+            first_state: rd_u16_v(raw, off),
+            state_count: rd_u16_v(raw, off + 2u64),
+            default_state: rd_u16_v(raw, off + 4u64),
+            blast_resistance: rd_f32_v(raw, off + 6u64),
+            mine_mask: raw[off + 10u64],
+            tier_req: raw[off + 11u64],
+            shears_level: raw[off + 12u64],
+            extra: raw[off + 13u64],
+            prop_start: rd_u16_v(raw, off + 14u64),
+            prop_count: raw[off + 16u64],
+        })
+        off = off + 17u64
+        i = i + 1u64
+    }
+
+    let states: Vec<StateMeta> = Vec.with_capacity(n_states)
+    i = 0u64
+    while i < n_states {
+        states.push(StateMeta {
+            block_id: rd_u16_v(raw, off),
+            hardness: rd_f32_v(raw, off + 2u64),
+            flags: raw[off + 6u64],
+            sturdy_mask: raw[off + 7u64],
+            waterlog_toggle: rd_u16_v(raw, off + 8u64),
+        })
+        off = off + 10u64
+        i = i + 1u64
+    }
+
+    let prop_entries: Vec<PropEntry> = Vec.with_capacity(n_props)
+    i = 0u64
+    while i < n_props {
+        prop_entries.push(PropEntry {
+            prop_def_id: rd_u16_v(raw, off),
+            prop_name_id: raw[off + 2u64],
+            num_vals: raw[off + 3u64],
+            stride: rd_u16_v(raw, off + 4u64),
+        })
+        off = off + 6u64
+        i = i + 1u64
+    }
+
+    BlockMetaTables { blocks, states, prop_entries }
+}
+
+// ============================================================================
+// Exact Cartesian Property Encoder / Decoder for all 37,840 states
+// ============================================================================
+
+@inline
+pub fn BlockMetaTables.state_meta(t: BlockMetaTables, sid: u16) -> StateMeta {
+    t.states[sid.to_u64()]
+}
+
+@inline
+pub fn BlockMetaTables.block_info(t: BlockMetaTables, bid: u16) -> BlockInfo {
+    t.blocks[bid.to_u64()]
+}
+
+@inline
+pub fn BlockMetaTables.block_of(t: BlockMetaTables, sid: u16) -> BlockInfo {
+    t.blocks[t.states[sid.to_u64()].block_id.to_u64()]
+}
+
+@inline
+pub fn BlockMetaTables.is_air(t: BlockMetaTables, sid: u16) -> bool {
+    (t.states[sid.to_u64()].flags & FLAG_IS_AIR) != 0u8
+}
+
+@inline
+pub fn BlockMetaTables.can_be_replaced(t: BlockMetaTables, sid: u16) -> bool {
+    (t.states[sid.to_u64()].flags & FLAG_REPLACEABLE) != 0u8
+}
+
+@inline
+pub fn BlockMetaTables.is_redstone_conductor(t: BlockMetaTables, sid: u16) -> bool {
+    (t.states[sid.to_u64()].flags & FLAG_REDSTONE_CONDUCTOR) != 0u8
+}
+
+@inline
+pub fn BlockMetaTables.is_signal_source(t: BlockMetaTables, sid: u16) -> bool {
+    (t.states[sid.to_u64()].flags & FLAG_SIGNAL_SOURCE) != 0u8
+}
+
+@inline
+pub fn BlockMetaTables.is_face_sturdy(t: BlockMetaTables, sid: u16, dir: u64) -> bool {
+    ((t.states[sid.to_u64()].sturdy_mask >> dir.to_u8()) & 1u8) != 0u8
+}
+
+@inline
+pub fn BlockMetaTables.is_waterlogged(t: BlockMetaTables, sid: u16) -> bool {
+    (t.states[sid.to_u64()].flags & FLAG_IS_WATERLOGGED) != 0u8
+}
+
+@inline
+pub fn BlockMetaTables.has_waterlogged(t: BlockMetaTables, sid: u16) -> bool {
+    (t.states[sid.to_u64()].flags & FLAG_HAS_WATERLOGGED) != 0u8
+}
+
+@inline
+pub fn BlockMetaTables.set_waterlogged(t: BlockMetaTables, sid: u16, wl: bool) -> u16 {
+    let sm = t.states[sid.to_u64()]
+    if (sm.flags & FLAG_HAS_WATERLOGGED) == 0u8 { return sid }
+    let cur = (sm.flags & FLAG_IS_WATERLOGGED) != 0u8
+    if cur == wl { sid } else { sm.waterlog_toggle }
+}
+
+// Get property value index by property name ID (returns -1 if block lacks property)
+@overflow(wrap)
+pub fn BlockMetaTables.get_prop(t: BlockMetaTables, sid: u16, pname_id: u8) -> i32 {
+    let sm = t.states[sid.to_u64()]
+    let bi = t.blocks[sm.block_id.to_u64()]
+    let off = (sid - bi.first_state).to_u64()
+    let start = bi.prop_start.to_u64()
+    let cnt = bi.prop_count.to_u64()
+    for i in 0..cnt {
+        let pe = t.prop_entries[start + i]
+        if pe.prop_name_id == pname_id {
+            return ((off / pe.stride.to_u64()) % pe.num_vals.to_u64()).to_i32()
+        }
+    }
+    -1i32
+}
+
+// Set property value index by property name ID (returns unchanged sid if block lacks property or val out of range)
+@overflow(wrap)
+pub fn BlockMetaTables.set_prop(t: BlockMetaTables, sid: u16, pname_id: u8, new_val: u64) -> u16 {
+    let sm = t.states[sid.to_u64()]
+    let bi = t.blocks[sm.block_id.to_u64()]
+    let off = (sid - bi.first_state).to_u64()
+    let start = bi.prop_start.to_u64()
+    let cnt = bi.prop_count.to_u64()
+    for i in 0..cnt {
+        let pe = t.prop_entries[start + i]
+        if pe.prop_name_id == pname_id {
+            let nv = pe.num_vals.to_u64()
+            if new_val >= nv { return sid }
+            let st = pe.stride.to_u64()
+            let cur_val = (off / st) % nv
+            let new_off = off - cur_val * st + new_val * st
+            return (bi.first_state.to_u64() + new_off).to_u16()
+        }
+    }
+    sid
+}
+
+// ============================================================================
+// 100% Exact Vanilla MC 26.4.1 getDestroyProgress
+// ============================================================================
+
+@inline
+priv fn tool_tier_speed(tier: u8) -> f32 {
+    if tier == TIER_WOOD { return 2.0f32 }
+    if tier == TIER_STONE { return 4.0f32 }
+    if tier == TIER_COPPER { return 5.0f32 }
+    if tier == TIER_IRON { return 6.0f32 }
+    if tier == TIER_DIAMOND { return 8.0f32 }
+    if tier == TIER_NETHERITE { return 9.0f32 }
+    if tier == TIER_GOLD { return 12.0f32 }
+    1.0f32
+}
+
+// Effective harvest tier capability: wood/gold=0, stone/copper=1, iron=2, diamond/netherite=3
+@inline
+priv fn tool_harvest_level(tier: u8) -> u8 {
+    if tier == TIER_DIAMOND || tier == TIER_NETHERITE { return 3u8 }
+    if tier == TIER_IRON { return 2u8 }
+    if tier == TIER_STONE || tier == TIER_COPPER { return 1u8 }
+    0u8
+}
+
+// Exact Vanilla MC 26.4.1 BlockState.getDestroyProgress:
+//   haste_level: 0 = none, 1 = Haste I (amp 0), 2 = Haste II (amp 1), ...
+//   fatigue_level: 0 = none, 1 = Mining Fatigue I (amp 0), 2 = II (amp 1), ...
+@derive(Copy)
+pub struct MiningEnv {
+    pub in_water: bool,
+    pub aqua_affinity: bool,
+    pub on_ground: bool,
+}
+
+pub fn BlockMetaTables.get_destroy_progress(
+    t: BlockMetaTables,
+    sid: u16,
+    tool_kind: u8,
+    tool_tier: u8,
+    eff_level: u8,
+    haste_level: u8,
+    fatigue_level: u8,
+    env: MiningEnv,
+) -> f32 {
+    let in_water = env.in_water
+    let aqua_affinity = env.aqua_affinity
+    let on_ground = env.on_ground
+    let sm = t.states[sid.to_u64()]
+    let hardness = sm.hardness
+    if hardness == -1.0f32 { return 0.0f32 }
+
+    let bi = t.blocks[sm.block_id.to_u64()]
+    let base_speed = 1.0f32
+    let tool_correct = false
+
+    if tool_kind >= TOOL_PICKAXE && tool_kind <= TOOL_HOE {
+        let mask_bit = if tool_kind == TOOL_PICKAXE { MINE_PICKAXE }
+            else if tool_kind == TOOL_AXE { MINE_AXE }
+            else if tool_kind == TOOL_SHOVEL { MINE_SHOVEL }
+            else { MINE_HOE }
+        let mines_eff = (bi.mine_mask & mask_bit) != 0u8
+        let denied = tool_harvest_level(tool_tier) < bi.tier_req
+        if mines_eff {
+            base_speed = tool_tier_speed(tool_tier)
+        }
+        if !denied && mines_eff {
+            tool_correct = true
+        }
+    } else if tool_kind == TOOL_SWORD {
+        if (bi.extra & EXTRA_COBWEB) != 0u8 {
+            base_speed = 15.0f32
+            tool_correct = true
+        } else if (bi.mine_mask & MINE_SWORD_INSTANT) != 0u8 {
+            base_speed = 3.4028235e38f32
+        } else if (bi.mine_mask & MINE_SWORD_EFF) != 0u8 {
+            base_speed = 1.5f32
+        }
+    } else if tool_kind == TOOL_SHEARS {
+        if (bi.extra & EXTRA_COBWEB) != 0u8 {
+            base_speed = 15.0f32
+            tool_correct = true
+        } else if bi.shears_level == 3u8 {
+            base_speed = 15.0f32
+        } else if bi.shears_level == 2u8 {
+            base_speed = 5.0f32
+        } else if bi.shears_level == 1u8 {
+            base_speed = 2.0f32
+        }
+    }
+
+    let has_correct = ((sm.flags & FLAG_REQUIRES_TOOL) == 0u8) || tool_correct
+
+    let speed = base_speed
+    if speed > 1.0f32 && eff_level > 0u8 {
+        let e = eff_level.to_i32()
+        speed = speed + (e * e + 1i32).to_f32()
+    }
+    if haste_level > 0u8 {
+        speed = speed * (1.0f32 + haste_level.to_f32() * 0.2f32)
+    }
+    if fatigue_level > 0u8 {
+        // Exact Vanilla 26.4.1: (float)Math.pow(0.3, amplifier + 1)
+        let scale_f64 = 1.0f64
+        for _ in 0..fatigue_level.to_u64() {
+            scale_f64 = scale_f64 * 0.3f64
+        }
+        speed = speed * scale_f64.to_f32()
+    }
+    if in_water && !aqua_affinity {
+        speed = speed * 0.2f32
+    }
+    if !on_ground {
+        speed = speed / 5.0f32
+    }
+
+    let denom = if has_correct { 30.0f32 } else { 100.0f32 }
+    if hardness == 0.0f32 {
+        return if speed > 0.0f32 { 1.0f32 / 0.0f32 } else { 0.0f32 }
+    }
+    speed / hardness / denom
+}
+
+@inline
+@overflow(wrap)
+priv fn rd_u16(d: [u8], o: u64) -> u16 { d[o].to_u16() | (d[o + 1u64].to_u16() << 8u16) }
+
+@inline
+@overflow(wrap)
+priv fn rd_u32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+test "block metadata tables load" {
+    provide { std.sys.Host } {
+        let t = BlockMetaTables.new()
+        assert t.blocks.len() == BLOCK_COUNT
+        assert t.states.len() == STATE_COUNT
+    }
+}

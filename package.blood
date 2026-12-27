@@ -1,0 +1,27 @@
+Package {
+    name: "crimson"
+    version: "0.1.0"
+    entry: "crimson.main"
+    ffi: Ffi {
+        symbols: [
+            "crimson_pl_open",
+            "crimson_pl_close",
+            "crimson_pl_meta",
+            "crimson_pl_dispatch",
+            "crimson_gate_spawn",
+            "crimson_gate_poll",
+            "crimson_gate_kill",
+        ]
+        linux: Link {
+            c_sources: ["csrc/crimson_sys_bridge.c"]
+            libs: ["dl"]
+        }
+    }
+    deps: [
+        Dep { name: "crimson_gameplay", source: .Path { path: "pkgs/crimson-gameplay" } }
+        Dep { name: "crimson_entities", source: .Path { path: "pkgs/crimson-entities" } }
+        Dep { name: "crimson_mobs", source: .Path { path: "pkgs/crimson-mobs" } }
+        Dep { name: "crimson_server_core", source: .Path { path: "pkgs/crimson-server-core" } }
+        Dep { name: "crimson_structures_classic", source: .Path { path: "pkgs/crimson-structures-classic" } }
+    ]
+}

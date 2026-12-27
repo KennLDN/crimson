@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.server
+
+fn save_conn_playerdata(mut s: Server, c: Conn) needs { std.sys.Fs } {
+    if c.state != .Play { return }
+    let slots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(46)
+    for i in 0..c.inv.slots.len() {
+        slots.push(c.inv.slots[i])
+    }
+    let pd = crimson.persist.PlayerData {
+        dim: c.dim,
+        x: c.x, y: c.y, z: c.z,
+        yaw: c.yaw, pitch: c.pitch,
+        gamemode: c.gamemode,
+        health: c.health, food: c.food, saturation: c.saturation,
+        held_slot: c.held_slot,
+        xp_level: c.xp_level, xp_total: c.xp_total, xp_progress: c.xp_progress,
+        has_respawn: c.has_respawn, respawn_x: c.respawn_x, respawn_y: c.respawn_y, respawn_z: c.respawn_z,
+        slots: slots,
+    }
+    let _ = crimson.persist.save_player(s.cfg.world_dir, c.uuid_hi, c.uuid_lo, pd, s.anvil_lut, mut s.tx.cs, mut s.tx.cbuf)
+}
+
+
+fn bundle_stack_weight(st: crimson.survival.ItemStack) -> i32 {
+    if st.is_empty() { return 0 }
+    let id = st.item_id
+    // Unstackable items (swords, tools, armor, bows, potions, enchanted books, shulker boxes, beds, etc.) = weight 64
+    let is_16 = id == 1289 || id == 1155 || id == 1172 || id == 1559 || id == 1151 || id == 1430 || id == 1395 || st.max_stack_size == 16u8
+    if is_16 { return 4 * st.count.to_i32() }
+    let is_unstack = (id >= 1048 && id <= 1165) || (id >= 678 && id <= 694) || id == 1244 || id == 1372 || id == 1463 || id == 1466 || id == 1467 || id == 1413 || st.max_stack_size == 1u8 || st.ench_count > 0u8 || st.damage > 0 || st.potion_id >= 0i16
+    if is_unstack { return 64 * st.count.to_i32() }
+    st.count.to_i32()
+}
+
+fn bundle_get_rich_items(tx: crimson.packets.PacketTx, b: crimson.survival.ItemStack) -> Vec<crimson.survival.ItemStack> {
+    if b.nested_id > 0u32 && crimson.packets.PacketTx.is_nested_bundle(tx, b.nested_id) {
+        return crimson.packets.PacketTx.get_nested_clone(tx, b.nested_id)
+    }
+    let out: Vec<crimson.survival.ItemStack> = []
+    let n = crimson.survival.ItemStack.bundle_count(b)
+    for i in 0u8..n {
+        let (iid, cnt) = crimson.survival.ItemStack.bundle_entry_at(b, i)
+        if iid > 0i16 && cnt > 0u8 { out.push(crimson.survival.ItemStack.of(iid.to_i32(), cnt)) }
+    }
+    out
+}
+
+fn bundle_rich_count(tx: crimson.packets.PacketTx, b: crimson.survival.ItemStack) -> u64 {
+    if b.nested_id > 0u32 && crimson.packets.PacketTx.is_nested_bundle(tx, b.nested_id) {
+        let idx = (b.nested_id - 1u32).to_u64()
+        if idx < tx.nested_pool.len() { return tx.nested_pool[idx].len() }
+    }
+    crimson.survival.ItemStack.bundle_count(b).to_u64()
+}
+
+fn bundle_push_rich(mut tx: crimson.packets.PacketTx, mut b: crimson.survival.ItemStack, item: crimson.survival.ItemStack) -> u8 {
+    if item.is_empty() { return 0u8 }
+    let items = bundle_get_rich_items(tx, b)
+    let used: i32 = 0
+    for i in 0u64..items.len() { used += bundle_stack_weight(items[i]) }
+    let unit_w = bundle_stack_weight(crimson.survival.ItemStack.with_count(item, 1u8))
+    let avail = 64 - used
+    if avail < unit_w || unit_w <= 0 { return item.count }
+    let max_fit = avail / unit_w
+    let take: u8 = if item.count.to_i32() <= max_fit { item.count } else { max_fit.to_u8() }
+    let rem = item.count - take
+    let merged = false
+    if unit_w < 64 {
+        for i in 0u64..items.len() {
+            if crimson.survival.ItemStack.same_meta(items[i], item) && items[i].count.to_i32() + take.to_i32() <= 64 {
+                items[i].count = items[i].count + take
+                merged = true
+                break
+            }
+        }
+    }
+    if !merged {
+        let new_items: Vec<crimson.survival.ItemStack> = Vec.with_capacity(items.len() + 1u64)
+        new_items.push(crimson.survival.ItemStack.with_count(item, take))
+        for i in 0u64..items.len() { new_items.push(items[i]) }
+        items = move new_items
+    }
+    b.bundle_item_id = items[0].item_id.to_i16()
+    b.bundle_item_cnt = items[0].count
+    b.bundle_extra_len = 0u8
+    b.nested_id = crimson.packets.PacketTx.alloc_nested(mut tx, move items, true)
+    rem
+}
+
+fn bundle_pop_rich(mut tx: crimson.packets.PacketTx, mut b: crimson.survival.ItemStack) -> crimson.survival.ItemStack {
+    let items = bundle_get_rich_items(tx, b)
+    if items.len() == 0u64 { return crimson.survival.ItemStack.empty() }
+    let top = items[0]
+    let rest: Vec<crimson.survival.ItemStack> = Vec.with_capacity(items.len() - 1u64)
+    for i in 1u64..items.len() { rest.push(items[i]) }
+    if rest.len() > 0u64 {
+        b.bundle_item_id = rest[0].item_id.to_i16()
+        b.bundle_item_cnt = rest[0].count
+        b.bundle_extra_len = 0u8
+        b.nested_id = crimson.packets.PacketTx.alloc_nested(mut tx, move rest, true)
+    } else {
+        b.bundle_item_id = 0i16
+        b.bundle_item_cnt = 0u8
+        b.bundle_extra_len = 0u8
+        b.nested_id = 0u32
+    }
+    top
+}
+
+fn pack_shulker_break_item(mut tx: crimson.packets.PacketTx, old_st: u16, ch: Vec<crimson.survival.ItemStack>) -> crimson.survival.ItemStack {
+    let sh_iid = 678 + ((old_st - 17674u16) / 6u16).to_i32()
+    let sh_item = crimson.survival.ItemStack.of(sh_iid, 1u8)
+    let any_item = false
+    let copy_v: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+    for ci in 0u64..27u64 {
+        let st = if ci < ch.len() { ch[ci] } else { crimson.survival.ItemStack.empty() }
+        if !st.is_empty() {
+            any_item = true
+            crimson.survival.ItemStack.cont_set_slot(mut sh_item, ci.to_u8(), st.item_id.to_i16(), st.count)
+        }
+        copy_v.push(st)
+    }
+    if any_item {
+        sh_item.nested_id = crimson.packets.PacketTx.alloc_nested(mut tx, move copy_v, false)
+    }
+    sh_item
+}
+
+fn restore_shulker_on_place(mut s: Server, tx: i32, ty: i32, tz: i32, held: crimson.survival.ItemStack) {
+    if held.nested_id > 0u32 && !crimson.packets.PacketTx.is_nested_bundle(s.tx, held.nested_id) {
+        let full_v = crimson.packets.PacketTx.get_nested_clone(s.tx, held.nested_id)
+        while full_v.len() < 27u64 { full_v.push(crimson.survival.ItemStack.empty()) }
+        let pk = crimson.proto.pack_block_pos(tx, ty, tz)
+        s.chests.insert(pk, move full_v)
+        s.chest_keys.push(pk)
+        return
+    }
+    if !crimson.survival.ItemStack.cont_has_any(held) { return }
+    let slots_sh: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+    for si in 0u8..27u8 {
+        let (sid, scnt) = crimson.survival.ItemStack.cont_get_slot(held, si)
+        if sid > 0i16 && scnt > 0u8 { slots_sh.push(crimson.survival.ItemStack.of(sid.to_i32(), scnt)) }
+        else { slots_sh.push(crimson.survival.ItemStack.empty()) }
+    }
+    let pk = crimson.proto.pack_block_pos(tx, ty, tz)
+    s.chests.insert(pk, move slots_sh)
+    s.chest_keys.push(pk)
+}
+
+fn send_mob_metadata_to(s: Server, mut out: std.bytes.Bytes, mut tx: crimson.packets.PacketTx, thr: i32, m: crimson.sim.MobEntity) {
+    let sh_fl: u8 = if s.mob_glowing.get(m.eid) ?? false { 0x40u8 } else { 0u8 }
+    if sh_fl != 0u8 {
+        crimson.packets.write_entity_shared_flags(mut out, mut tx, thr, m.eid, sh_fl)
+    }
+    if s.mob_custom_names.get_view(m.eid) is .Some(cn) {
+        crimson.packets.write_entity_custom_name_str(mut out, mut tx, thr, m.eid, cn)
+    }
+    if s.mob_name_visible.get(m.eid) ?? false {
+        crimson.packets.write_entity_bool_meta(mut out, mut tx, thr, m.eid, 3u8, true)
+    }
+    if s.mob_silent.get(m.eid) ?? false {
+        crimson.packets.write_entity_bool_meta(mut out, mut tx, thr, m.eid, 4u8, true)
+    }
+    if s.mob_no_gravity.get(m.eid) ?? false {
+        crimson.packets.write_entity_bool_meta(mut out, mut tx, thr, m.eid, 5u8, true)
+    }
+    if m.kind != crimson.sim.ENTITY_END_CRYSTAL {
+        if m.health != m.max_health {
+            crimson.packets.write_entity_float_meta(mut out, mut tx, thr, m.eid, 9u8, m.health)
+        }
+        if m.no_ai {
+            crimson.packets.write_entity_byte_meta(mut out, mut tx, thr, m.eid, 15u8, 1u8)
+        }
+    }
+    if m.is_baby && is_ageable_or_baby_mob(m.kind) {
+        crimson.packets.write_entity_bool_meta(mut out, mut tx, thr, m.eid, 16u8, true)
+    }
+    if m.kind == crimson.sim.ENTITY_SLIME || m.kind == crimson.sim.ENTITY_MAGMA_CUBE {
+        crimson.packets.write_entity_varint_meta(mut out, mut tx, thr, m.eid, 18u8, m.size)
+    }
+    if m.kind == crimson.sim.ENTITY_CREEPER && m.is_charged {
+        crimson.packets.write_entity_bool_meta(mut out, mut tx, thr, m.eid, 17u8, true)
+    }
+    if m.kind == crimson.sim.ENTITY_VILLAGER {
+        let vp = s.villager_profs.get(m.eid) ?? 0
+        if vp > 0 { crimson.packets.write_entity_villager_data(mut out, mut tx, thr, m.eid, 2, vp, m.villager_level) }
+    }
+}
+
+fn save_crimson_meta(s: Server, wdir: str) needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    // Save Mob rich metadata keyed by (uuid_hi, uuid_lo)
+    for mi in 0u64..s.mobs.len() {
+        let m = s.mobs[mi]
+        if m.dead { continue }
+        let cn = if s.mob_custom_names.get_view(m.eid) is .Some(v) { v.to_owned() } else { "" }
+        let nv: i32 = if s.mob_name_visible.get(m.eid) ?? false { 1 } else { 0 }
+        let sl: i32 = if s.mob_silent.get(m.eid) ?? false { 1 } else { 0 }
+        let gl: i32 = if s.mob_glowing.get(m.eid) ?? false { 1 } else { 0 }
+        let ng: i32 = if s.mob_no_gravity.get(m.eid) ?? false { 1 } else { 0 }
+        let iv: i32 = if s.mob_invuln.get(m.eid) ?? false { 1 } else { 0 }
+        let na: i32 = if m.no_ai { 1 } else { 0 }
+        let bb: i32 = if m.is_baby { 1 } else { 0 }
+        let ch: i32 = if m.is_charged { 1 } else { 0 }
+        let vp = s.villager_profs.get(m.eid) ?? 0
+        let tags_s = ""
+        if s.mob_tags.get_view(m.eid) is .Some(tv) {
+            for ti in 0u64..tv.len() {
+                let sep = if ti > 0u64 { "," } else { "" }
+                tags_s = "$tags_s$sep${tv[ti]}"
+            }
+        }
+        if cn.len() > 0u64 || nv == 1 || sl == 1 || gl == 1 || ng == 1 || iv == 1 || na == 1 || bb == 1 || ch == 1 || vp > 0 || m.size > 0 || tags_s.len() > 0u64 {
+            let ln = "M|${m.uuid_hi}|${m.uuid_lo}|$cn|$nv|$sl|$gl|$ng|$iv|$na|$bb|${m.size}|$ch|$vp|$tags_s\n"
+            for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
+        }
+    }
+    // Save Signs (full text + color + glow + waxed)
+    for si in 0u64..s.sign_keys.len() {
+        let pk = s.sign_keys[si]
+        if s.signs.get_view(pk) is .Some(sg) {
+            let f0 = if sg.front.len() > 0u64 { sg.front[0] } else { "" }
+            let f1 = if sg.front.len() > 1u64 { sg.front[1] } else { "" }
+            let f2 = if sg.front.len() > 2u64 { sg.front[2] } else { "" }
+            let f3 = if sg.front.len() > 3u64 { sg.front[3] } else { "" }
+            let b0 = if sg.back.len() > 0u64 { sg.back[0] } else { "" }
+            let b1 = if sg.back.len() > 1u64 { sg.back[1] } else { "" }
+            let b2 = if sg.back.len() > 2u64 { sg.back[2] } else { "" }
+            let b3 = if sg.back.len() > 3u64 { sg.back[3] } else { "" }
+            let wx: i32 = if sg.waxed { 1 } else { 0 }
+            let fg: i32 = if sg.front_glow { 1 } else { 0 }
+            let bg: i32 = if sg.back_glow { 1 } else { 0 }
+            let ln = "S|$pk|${sg.be_kind}|$wx|${sg.front_color}|$fg|${sg.back_color}|$bg|$f0|$f1|$f2|$f3|$b0|$b1|$b2|$b3\n"
+            for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
+        }
+    }
+    try { std.sys.Fs.write("$wdir/crimson_meta.tsv", buf.into_vec())? } catch { _ => () }
+}
+
+fn load_crimson_meta(mut s: Server, wdir: str) needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    let ok = try { let _ = std.sys.Fs.read_into("$wdir/crimson_meta.tsv", mut raw)?; true } catch { _ => false }
+    if !ok || raw.len() == 0u64 { return }
+    let txt = std.text.from_utf8_slice(raw.view_of()) ?? ""
+    let lines = txt.split("\n")
+    for li in 0u64..lines.len() {
+        let ln = lines[li]
+        if ln.len() < 3u64 { continue }
+        let ps = ln.split("|")
+        if ps[0] == "M" && ps.len() >= 15u64 {
+            let uhi = try { std.num.parse_u64(ps[1])? } catch { _ => 0u64 }
+            let ulo = try { std.num.parse_u64(ps[2])? } catch { _ => 0u64 }
+            for mi in 0u64..s.mobs.len() {
+                if s.mobs[mi].uuid_hi == uhi && s.mobs[mi].uuid_lo == ulo {
+                    let mm = s.mobs[mi]
+                    if ps[3].len() > 0u64 { s.mob_custom_names.insert(mm.eid, ps[3].clone()) }
+                    if ps[4] == "1" { s.mob_name_visible.insert(mm.eid, true) }
+                    if ps[5] == "1" { s.mob_silent.insert(mm.eid, true) }
+                    if ps[6] == "1" { s.mob_glowing.insert(mm.eid, true) }
+                    if ps[7] == "1" { s.mob_no_gravity.insert(mm.eid, true) }
+                    if ps[8] == "1" { s.mob_invuln.insert(mm.eid, true) }
+                    if ps[9] == "1" { mm.no_ai = true }
+                    if ps[10] == "1" { mm.is_baby = true }
+                    let sz_v = try { std.num.parse_i64(ps[11])?.to_i32() } catch { _ => 0 }
+                    if sz_v > 0 { mm.size = sz_v }
+                    if ps[12] == "1" { mm.is_charged = true }
+                    let vp_v = try { std.num.parse_i64(ps[13])?.to_i32() } catch { _ => 0 }
+                    if vp_v > 0 { s.villager_profs.insert(mm.eid, vp_v) }
+                    if ps[14].len() > 0u64 {
+                        let tgs = ps[14].split(",")
+                        for ti in 0u64..tgs.len() {
+                            if tgs[ti].len() > 0u64 { let _ = entity_add_tag(mut s, mm.eid, tgs[ti].clone()) }
+                        }
+                    }
+                    s.mobs[mi] = mm
+                    break
+                }
+            }
+        } else if ps[0] == "S" && ps.len() >= 16u64 {
+            let pk = try { std.num.parse_i64(ps[1])? } catch { _ => 0i64 }
+            let bek = try { std.num.parse_i64(ps[2])?.to_i32() } catch { _ => 7 }
+            let wx = ps[3] == "1"
+            let fg = ps[5] == "1"
+            let bg = ps[7] == "1"
+            s.signs.insert(pk, SignData {
+                front: [ps[8].clone(), ps[9].clone(), ps[10].clone(), ps[11].clone()],
+                back: [ps[12].clone(), ps[13].clone(), ps[14].clone(), ps[15].clone()],
+                be_kind: bek, waxed: wx,
+                front_color: ps[4].clone(), front_glow: fg,
+                back_color: ps[6].clone(), back_glow: bg,
+            })
+            s.sign_keys.push(pk)
+        }
+    }
+}
+
+fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    // Save level.dat
+    let lvl = crimson.persist.LevelData {
+        seed: s.world_seed,
+        game_time: s.tick_count,
+        day_time: s.day_time,
+        spawn_x: s.spawn_x,
+        spawn_y: s.spawn_y,
+        spawn_z: s.spawn_z,
+        difficulty: difficulty_id_of(s.srv_state.difficulty),
+        raining: s.srv_state.raining,
+        border_cx: s.srv_state.border.cx,
+        border_cz: s.srv_state.border.cz,
+        border_size: s.srv_state.border.size,
+    }
+    let wdir = s.cfg.world_dir
+    let _ = crimson.persist.save_level(wdir, lvl, mut s.tx.cs, mut s.tx.cbuf)
+    save_persistent_mobs(s, "$wdir/entities.dat")
+    let _ = crimson.anvil_entities.save_entities_mca(wdir, s.mobs, s.anvil_lut, mut s.tx.cs, mut s.tx.cbuf)
+    save_crimson_meta(s, wdir)
+    let _ = crimson.persist.save_nested_pool(wdir, s.tx.nested_pool, s.tx.nested_is_bundle, mut s.tx.cs, mut s.tx.cbuf)
+
+    // Gather chests, furnaces & signs BEFORE chunk save so region/r.*.mca embeds native Vanilla MC 26.4.1 block_entities!
+    let sv_chests: Vec<crimson.persist.SavedChest> = []
+    let be_chunks: Vec<i64> = []
+    for i in 0..s.chest_keys.len() {
+        let pk = s.chest_keys[i]
+        if s.chests.get_view(pk) is .Some(slots) {
+            let copy: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+            for k in 0..slots.len() { copy.push(slots[k]) }
+            sv_chests.push(crimson.persist.SavedChest { pos_key: pk, slots: copy })
+            let (bx, _, bz) = crimson.proto.unpack_block_pos(pk)
+            be_chunks.push(crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16)))
+        }
+    }
+    let sv_furnaces: Vec<crimson.persist.SavedFurnace> = []
+    for i in 0..s.furnace_keys.len() {
+        let pk = s.furnace_keys[i]
+        if s.furnaces.get_view(pk) is .Some(f) {
+            sv_furnaces.push(crimson.persist.SavedFurnace {
+                pos_key: pk,
+                input: f.input, fuel: f.fuel, output: f.output,
+                burn_time: f.burn_time, burn_total: f.burn_total, cook_time: f.cook_time,
+                kind: f.kind,
+            })
+            let (bx, _, bz) = crimson.proto.unpack_block_pos(pk)
+            be_chunks.push(crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16)))
+        }
+    }
+    let sv_signs: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    for i in 0..s.sign_keys.len() {
+        let pk = s.sign_keys[i]
+        if s.signs.get_view(pk) is .Some(sg) {
+            let l0 = if sg.front.len() > 0u64 { sg.front[0u64].clone() } else { "" }
+            let l1 = if sg.front.len() > 1u64 { sg.front[1u64].clone() } else { "" }
+            let l2 = if sg.front.len() > 2u64 { sg.front[2u64].clone() } else { "" }
+            let l3 = if sg.front.len() > 3u64 { sg.front[3u64].clone() } else { "" }
+            let b0 = if sg.back.len() > 0u64 { sg.back[0u64].clone() } else { "" }
+            let b1 = if sg.back.len() > 1u64 { sg.back[1u64].clone() } else { "" }
+            let b2 = if sg.back.len() > 2u64 { sg.back[2u64].clone() } else { "" }
+            let b3 = if sg.back.len() > 3u64 { sg.back[3u64].clone() } else { "" }
+            sv_signs.push(crimson.anvil_entities.AnvilSavedSign {
+                pos_key: pk, l0: l0, l1: l1, l2: l2, l3: l3, b0: b0, b1: b1, b2: b2, b3: b3,
+            })
+            let (bx, _, bz) = crimson.proto.unpack_block_pos(pk)
+            be_chunks.push(crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16)))
+        }
+    }
+    for bi in 0u64..be_chunks.len() {
+        let bk = be_chunks[bi]
+        if s.chunks.remove(bk) is .Some(ch) {
+            if !ch.disk_dirty {
+                ch.disk_dirty = true
+                s.dirty_chunk_keys.push(bk)
+            }
+            s.chunks.insert(bk, move ch)
+        }
+        if s.nether_chunks.remove(bk) is .Some(ch) {
+            if !ch.disk_dirty {
+                ch.disk_dirty = true
+                s.dirty_nether_keys.push(bk)
+            }
+            s.nether_chunks.insert(bk, move ch)
+        }
+        if s.end_chunks.remove(bk) is .Some(ch) {
+            if !ch.disk_dirty {
+                ch.disk_dirty = true
+                s.dirty_end_keys.push(bk)
+            }
+            s.end_chunks.insert(bk, move ch)
+        }
+    }
+
+    // Save dirty Overworld, Nether (DIM-1), and End (DIM1) chunks to Anvil .mca (with native block_entities!)
+    let saved_chunks: u64 = 0
+    for i in 0..s.dirty_chunk_keys.len() {
+        let key = s.dirty_chunk_keys[i]
+        if s.chunks.remove(key) is .Some(ch) {
+            if ch.disk_dirty {
+                if crimson.persist.save_chunk_mca_dim_be(wdir, 0, ch, s.anvil_lut, sv_chests, sv_furnaces, sv_signs, mut s.tx.cs, mut s.tx.cbuf) {
+                    let rk = crimson.chunk.chunk_key(crimson.chunk.floor_div(ch.cx, 32), crimson.chunk.floor_div(ch.cz, 32))
+                    let _ = s.missing_regions.remove(rk)
+                    ch.disk_dirty = false
+                    saved_chunks += 1
+                }
+            }
+            s.chunks.insert(key, move ch)
+        }
+    }
+    s.dirty_chunk_keys.clear()
+    for i in 0..s.dirty_nether_keys.len() {
+        let key = s.dirty_nether_keys[i]
+        if s.nether_chunks.remove(key) is .Some(ch) {
+            if ch.disk_dirty {
+                if crimson.persist.save_chunk_mca_dim_be(wdir, -1, ch, s.anvil_lut, sv_chests, sv_furnaces, sv_signs, mut s.tx.cs, mut s.tx.cbuf) {
+                    ch.disk_dirty = false
+                    saved_chunks += 1
+                }
+            }
+            s.nether_chunks.insert(key, move ch)
+        }
+    }
+    s.dirty_nether_keys.clear()
+    for i in 0..s.dirty_end_keys.len() {
+        let key = s.dirty_end_keys[i]
+        if s.end_chunks.remove(key) is .Some(ch) {
+            if ch.disk_dirty {
+                if crimson.persist.save_chunk_mca_dim_be(wdir, 1, ch, s.anvil_lut, sv_chests, sv_furnaces, sv_signs, mut s.tx.cs, mut s.tx.cbuf) {
+                    ch.disk_dirty = false
+                    saved_chunks += 1
+                }
+            }
+            s.end_chunks.insert(key, move ch)
+        }
+    }
+    s.dirty_end_keys.clear()
+
+    // Save all online players
+    for i in 0..s.active_fds.len() {
+        let idx = s.active_fds[i].to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(c) {
+            save_conn_playerdata(mut s, c)
+            let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+        }
+    }
+
+    if sv_chests.len() > 0 || sv_furnaces.len() > 0 {
+        let _ = crimson.persist.save_containers(wdir, sv_chests, sv_furnaces, mut s.tx.cs, mut s.tx.cbuf)
+    }
+
+    if saved_chunks > 0 {
+        log_line("[crimson] autosaved $saved_chunks dirty chunks, ${s.online_play} players")
+    }
+}
+
+// ---- Chunk cache + .mca loading ----
+
+fn ingest_mca_block_entities(
+    mut s: Server,
+    oc: Vec<crimson.persist.SavedChest>,
+    of: Vec<crimson.persist.SavedFurnace>,
+    os: Vec<crimson.anvil_entities.AnvilSavedSign>,
+) {
+    for i in 0u64..oc.len() {
+        let sc = oc[i]
+        if s.chests.get_view(sc.pos_key) is .None {
+            let copy: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+            for k in 0u64..sc.slots.len() { copy.push(sc.slots[k]) }
+            s.chests.insert(sc.pos_key, move copy)
+            s.chest_keys.push(sc.pos_key)
+        }
+    }
+    for i in 0u64..of.len() {
+        let sf = of[i]
+        if s.furnaces.get_view(sf.pos_key) is .None {
+            s.furnaces.insert(sf.pos_key, FurnaceState {
+                input: sf.input, fuel: sf.fuel, output: sf.output,
+                burn_time: sf.burn_time, burn_total: sf.burn_total, cook_time: sf.cook_time,
+                kind: sf.kind,
+            })
+            s.furnace_keys.push(sf.pos_key)
+        }
+    }
+    for i in 0u64..os.len() {
+        let sg = os[i]
+        if s.signs.get_view(sg.pos_key) is .None {
+            s.signs.insert(sg.pos_key, SignData {
+                front: [sg.l0.clone(), sg.l1.clone(), sg.l2.clone(), sg.l3.clone()],
+                back: [sg.b0.clone(), sg.b1.clone(), sg.b2.clone(), sg.b3.clone()],
+                be_kind: 7,
+                waxed: false,
+                front_color: "black", front_glow: false, back_color: "black", back_glow: false,
+            })
+            s.sign_keys.push(sg.pos_key)
+        }
+    }
+}
+
+fn load_chunk_mca_into_server(
+    mut s: Server,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    thr: i32,
+) -> Option<crimson.chunk.Chunk> needs { std.sys.Fs } {
+    let oc: Vec<crimson.persist.SavedChest> = []
+    let of: Vec<crimson.persist.SavedFurnace> = []
+    let os: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    let loaded = crimson.persist.load_chunk_mca_dim_be(
+        s.cfg.world_dir, dim, cx, cz, s.tables, s.anvil_lut, thr,
+        mut s.tx.cs, mut s.tx.cbuf, mut s.rx_isc, mut s.rx_ibuf,
+        mut oc, mut of, mut os,
+    )
+    if oc.len() > 0u64 || of.len() > 0u64 || os.len() > 0u64 {
+        ingest_mca_block_entities(mut s, oc, of, os)
+    }
+    loaded
+}
+

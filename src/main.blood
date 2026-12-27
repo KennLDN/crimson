@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let exe_path = "/proc/self/exe"
+        let gate_mode = false
+        let pregen_radius: i32 = -1
+        let pregen_cx: i32 = 0
+        let pregen_cz: i32 = 0
+        let pregen_threads: u64 = 8u64
+        let backend_port_ovr: u16 = 0u16
+        let gate_secret_ovr = ""
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai]
+            if a == "--gate" {
+                gate_mode = true
+            } else if a == "--pregen" && ai + 1u64 < args.len() {
+                ai += 1u64
+                pregen_radius = try { std.num.parse_i64(args[ai])?.to_i32() } catch { _ => 256 }
+            } else if a == "--cx" && ai + 1u64 < args.len() {
+                ai += 1u64
+                pregen_cx = try { std.num.parse_i64(args[ai])?.to_i32() } catch { _ => 0 }
+            } else if a == "--cz" && ai + 1u64 < args.len() {
+                ai += 1u64
+                pregen_cz = try { std.num.parse_i64(args[ai])?.to_i32() } catch { _ => 0 }
+            } else if a == "--threads" && ai + 1u64 < args.len() {
+                ai += 1u64
+                pregen_threads = try { std.num.parse_u64(args[ai])? } catch { _ => 8u64 }
+            } else if a == "--backend-port" && ai + 1u64 < args.len() {
+                ai += 1u64
+                let pv = try { std.num.parse_u64(args[ai])? } catch { _ => 0u64 }
+                if pv > 0u64 && pv <= 65535u64 { backend_port_ovr = pv.to_u16() }
+            } else if a == "--gate-secret" && ai + 1u64 < args.len() {
+                ai += 1u64
+                gate_secret_ovr = args[ai].clone()
+            }
+            ai += 1u64
+        }
+
+        let sig_w_opt: Option<std.sys.SignalWatcher> = try {
+            let sw = std.sys.Signals.open([.Int, .Term])?
+            .Some(move sw)
+        } catch { _ => .None }
+        let rc = provide { std.tasks.PoolTasks, crimson.server.CrimsonSys, crimson.server.PluginBridge.Live } {
+            let cfg = crimson.config.ServerConfig.load(std.sys.Env.var("CRIMSON_PROPS") ?? "server.properties")
+            if backend_port_ovr > 0u16 { cfg.port = backend_port_ovr }
+            if gate_secret_ovr.len() > 0u64 { cfg.gate_secret = gate_secret_ovr }
+            if pregen_radius >= 0 {
+                let (cnt, _) = crimson.server.run_headless_pregen(cfg, pregen_radius, pregen_cx, pregen_cz, pregen_threads)
+                if cnt > 0u64 { 0u8 } else { 1u8 }
+            } else if gate_mode {
+                try {
+                    crimson.server.run_gate(move cfg, exe_path, sig_w_opt)?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("[crimson/gate] fatal: ${err.path}")
+                        1u8
+                    },
+                }
+            } else {
+                try {
+                    let want_restart = crimson.server.serve(move cfg, sig_w_opt)?
+                    if want_restart { 75u8 } else { 0u8 }
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("[crimson] fatal: ${err.path}")
+                        1u8
+                    },
+                }
+            }
+        }
+        if move sig_w_opt is .Some(sw_c) {
+            let _ = try { std.sys.Signals.close(move sw_c)? } catch { _ => () }
+        }
+        rc
+    }
+}

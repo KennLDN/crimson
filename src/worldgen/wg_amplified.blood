@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.wg_amplified
+
+// Runtime cubic Hermite spline evaluator for terrain elevation, factor, and jaggedness.
+// Loads spline knot tables from local data/tables/terrain_splines.bin (outside git).
+
+@derive(Copy)
+pub struct SplineNode {
+    pub coord: u8,
+    pub count: u16,
+    pub first_pt: u32,
+    pub const_val: f32,
+}
+
+@derive(Copy)
+pub struct SplinePoint {
+    pub loc: f32,
+    pub deriv: f32,
+    pub val_node: u32,
+}
+
+pub struct SplineTable {
+    pub nodes: Vec<SplineNode>,
+    pub points: Vec<SplinePoint>,
+    pub roots: [u32; 6],
+    pub loaded: bool,
+}
+
+priv fn rd_u16_le(b: Vec<u8>, p: u64) -> u16 {
+    b[p].to_u16() | (b[p + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_u32_le(b: Vec<u8>, p: u64) -> u32 {
+    b[p].to_u32()
+        | (b[p + 1u64].to_u32() << 8u32)
+        | (b[p + 2u64].to_u32() << 16u32)
+        | (b[p + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_f32_le(b: Vec<u8>, p: u64) -> f32 {
+    std.f32.from_bits(rd_u32_le(b, p))
+}
+
+priv fn read_splines_file() -> Vec<u8> needs { std.sys.Fs } {
+    let r1: Vec<u8> = try { std.sys.Fs.read("data/tables/terrain_splines.bin")? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    try { std.sys.Fs.read("../../data/tables/terrain_splines.bin")? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+pub fn SplineTable.load() -> SplineTable needs { std.sys.Fs } {
+    let raw = read_splines_file()
+    if raw.len() < 36u64 {
+        return SplineTable {
+            nodes: Vec.new(),
+            points: Vec.new(),
+            roots: [0u32; 6],
+            loaded: false,
+        }
+    }
+    let n_nodes = rd_u32_le(raw, 4u64).to_u64()
+    let n_pts = rd_u32_le(raw, 8u64).to_u64()
+    let roots: [u32; 6] = [
+        rd_u32_le(raw, 12u64),
+        rd_u32_le(raw, 16u64),
+        rd_u32_le(raw, 20u64),
+        rd_u32_le(raw, 24u64),
+        rd_u32_le(raw, 28u64),
+        rd_u32_le(raw, 32u64),
+    ]
+    let p: u64 = 36u64
+    let nodes: Vec<SplineNode> = Vec.with_capacity(n_nodes)
+    for _ in 0..n_nodes {
+        let coord = raw[p]
+        let count = rd_u16_le(raw, p + 2u64)
+        let first_pt = rd_u32_le(raw, p + 4u64)
+        let const_val = rd_f32_le(raw, p + 8u64)
+        nodes.push(SplineNode { coord, count, first_pt, const_val })
+        p += 12u64
+    }
+    let points: Vec<SplinePoint> = Vec.with_capacity(n_pts)
+    for _ in 0..n_pts {
+        let loc = rd_f32_le(raw, p)
+        let deriv = rd_f32_le(raw, p + 4u64)
+        let val_node = rd_u32_le(raw, p + 8u64)
+        points.push(SplinePoint { loc, deriv, val_node })
+        p += 12u64
+    }
+    SplineTable { nodes, points, roots, loaded: true }
+}
+
+priv fn eval_node(tbl: SplineTable, node_idx: u32, c0: f32, c1: f32, c2: f32, c3: f32) -> f32 {
+    let nd = tbl.nodes[node_idx.to_u64()]
+    if nd.coord == 255u8 {
+        return nd.const_val
+    }
+    let x = if nd.coord == 0u8 { c0 }
+        else if nd.coord == 1u8 { c1 }
+        else if nd.coord == 2u8 { c2 }
+        else { c3 }
+    let fp = nd.first_pt.to_u64()
+    let cnt = nd.count.to_u64()
+    let first = tbl.points[fp]
+    if x <= first.loc {
+        let v0 = eval_node(tbl, first.val_node, c0, c1, c2, c3)
+        return v0 + first.deriv * (x - first.loc)
+    }
+    let last = tbl.points[fp + cnt - 1u64]
+    if x >= last.loc {
+        let vn = eval_node(tbl, last.val_node, c0, c1, c2, c3)
+        return vn + last.deriv * (x - last.loc)
+    }
+    // Find segment [i, i+1] containing x
+    let i: u64 = 0u64
+    while i + 1u64 < cnt {
+        let p1 = tbl.points[fp + i]
+        let p2 = tbl.points[fp + i + 1u64]
+        if x < p2.loc || i + 2u64 == cnt {
+            let y1 = eval_node(tbl, p1.val_node, c0, c1, c2, c3)
+            let y2 = eval_node(tbl, p2.val_node, c0, c1, c2, c3)
+            let t = (x - p1.loc) / (p2.loc - p1.loc)
+            return crimson.wg_noise.hermite_f32(t, p1.loc, p2.loc, y1, y2, p1.deriv, p2.deriv)
+        }
+        i += 1u64
+    }
+    0.0f32
+}
+
+pub fn eval_offset(tbl: SplineTable, is_amp: bool, cont: f32, eros: f32, ridges_folded: f32) -> f32 {
+    if !tbl.loaded { return -0.1f32 + cont * 0.25f32 }
+    let root = if is_amp { tbl.roots[3u64] } else { tbl.roots[0u64] }
+    eval_node(tbl, root, cont, eros, 0.0f32, ridges_folded)
+}
+
+pub fn eval_factor(tbl: SplineTable, is_amp: bool, cont: f32, eros: f32, ridges: f32, ridges_folded: f32) -> f32 {
+    if !tbl.loaded { return 3.0f32 }
+    let root = if is_amp { tbl.roots[4u64] } else { tbl.roots[1u64] }
+    eval_node(tbl, root, cont, eros, ridges, ridges_folded)
+}
+
+pub fn eval_jaggedness(tbl: SplineTable, is_amp: bool, cont: f32, eros: f32, ridges: f32, ridges_folded: f32) -> f32 {
+    if !tbl.loaded { return 0.0f32 }
+    let root = if is_amp { tbl.roots[5u64] } else { tbl.roots[2u64] }
+    eval_node(tbl, root, cont, eros, ridges, ridges_folded)
+}

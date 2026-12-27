@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.random
+
+// Longs use u64 bit patterns. Java promotes the *signed* low int in nextLong.
+@derive(Copy)
+pub struct Lcg48Rng { priv state: u64 }
+
+pub fn Lcg48Rng.new(seed: u64) -> Lcg48Rng {
+    Lcg48Rng { state: (seed ^ 0x5DEECE66Du64) & 0xFFFFFFFFFFFFu64 }
+}
+
+@overflow(wrap)
+priv fn Lcg48Rng.bits(mut r: Lcg48Rng, n: u64) -> u64 {
+    r.state = (r.state * 0x5DEECE66Du64 + 11) & 0xFFFFFFFFFFFFu64
+    r.state >> (48 - n)
+}
+
+@overflow(wrap)
+pub fn Lcg48Rng.next_long(mut r: Lcg48Rng) -> u64 {
+    let hi = r.bits(32)
+    (hi << 32) + r.bits(32).to_i32().to_i64().to_u64()
+}
+
+@overflow(wrap)
+pub fn Lcg48Rng.bounded(mut r: Lcg48Rng, bound: u64) -> u64 {
+    assert bound > 0 && bound <= 2147483647
+    if (bound & (bound - 1)) == 0 { return (r.bits(31) * bound) >> 31 }
+    loop {
+        let bits = r.bits(31)
+        let v = bits % bound
+        if bits - v + bound <= 2147483648 { return v }
+    }
+}
+
+pub fn Lcg48Rng.next_double(mut r: Lcg48Rng) -> f64 {
+    let a = r.bits(26)
+    (a * 134217728 + r.bits(27)).to_f64() / 9007199254740992.0
+}
+
+pub fn Lcg48Rng.fork(mut r: Lcg48Rng) -> Lcg48Rng {
+    Lcg48Rng.new(r.next_long())
+}
+
+pub fn Lcg48Rng.fork_positional(mut r: Lcg48Rng) -> LegacyFactory {
+    LegacyFactory { salt: r.next_long() }
+}
+
+@derive(Copy)
+pub struct LegacyFactory { priv salt: u64 }
+
+pub fn LegacyFactory.at(f: LegacyFactory, x: i32, y: i32, z: i32) -> Lcg48Rng {
+    Lcg48Rng.new(f.salt ^ position(x, y, z))
+}
+
+@overflow(wrap)
+pub fn position(x: i32, y: i32, z: i32) -> u64 {
+    let h = (x * 3129871).to_i64() ^ (z.to_i64() * 116129781) ^ y.to_i64()
+    ((h * h * 42317861 + h * 11) >> 16).to_u64()
+}
+
+priv const GOLD: u64 = 0x9E3779B97F4A7C15u64
+priv const SILVER: u64 = 0x6A09E667F3BCC909u64
+
+@overflow(wrap)
+pub fn mix64(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+    let b = (a ^ (a >> 27)) * 0x94D049BB133111EBu64
+    b ^ (b >> 31)
+}
+
+@derive(Copy)
+pub struct XoroshiroRandomSource { priv lo: u64, priv hi: u64 }
+@derive(Copy)
+pub struct Positional { priv lo: u64, priv hi: u64 }
+
+pub fn XoroshiroRandomSource.pair(lo: u64, hi: u64) -> XoroshiroRandomSource {
+    if (lo | hi) == 0 { return XoroshiroRandomSource { lo: GOLD, hi: SILVER } }
+    XoroshiroRandomSource { lo: lo, hi: hi }
+}
+
+@overflow(wrap)
+pub fn XoroshiroRandomSource.new(seed: u64) -> XoroshiroRandomSource {
+    let a = seed ^ SILVER
+    XoroshiroRandomSource.pair(mix64(a), mix64(a + GOLD))
+}
+
+@overflow(wrap)
+pub fn XoroshiroRandomSource.next_long(mut r: XoroshiroRandomSource) -> u64 {
+    let a = r.lo
+    let s = a + r.hi
+    let b = r.hi ^ a
+    r.lo = ((a << 49) | (a >> 15)) ^ b ^ (b << 21)
+    r.hi = (b << 28) | (b >> 36)
+    ((s << 17) | (s >> 47)) + a
+}
+
+@overflow(wrap)
+pub fn XoroshiroRandomSource.next_double(mut r: XoroshiroRandomSource) -> f64 {
+    (r.next_long() >> 11).to_f64() / 9007199254740992.0
+}
+
+@overflow(wrap)
+pub fn XoroshiroRandomSource.bounded(mut r: XoroshiroRandomSource, bound: u64) -> u64 {
+    assert bound > 0 && bound <= 2147483647
+    loop {
+        let m = (r.next_long() & 0xFFFFFFFFu64) * bound
+        let low = m & 0xFFFFFFFFu64
+        if low >= bound || low >= 4294967296u64 % bound { return m >> 32 }
+    }
+}
+
+pub fn XoroshiroRandomSource.fork(mut r: XoroshiroRandomSource) -> XoroshiroRandomSource {
+    let a = r.next_long()
+    XoroshiroRandomSource.pair(a, r.next_long())
+}
+
+pub fn XoroshiroRandomSource.fork_positional(mut r: XoroshiroRandomSource) -> Positional {
+    let a = r.next_long()
+    Positional { lo: a, hi: r.next_long() }
+}
+
+pub fn Positional.at(f: Positional, x: i32, y: i32, z: i32) -> XoroshiroRandomSource {
+    XoroshiroRandomSource.pair(f.lo ^ position(x, y, z), f.hi)
+}
+
+@overflow(wrap)
+pub fn Positional.named(f: Positional, name: str) -> XoroshiroRandomSource {
+    let digest = std.crypto.md5(std.bytes.of_str(name))
+    let a = 0u64
+    let b = 0u64
+    for i in 0..8u64 {
+        a = (a << 8) | digest[i].to_u64()
+        b = (b << 8) | digest[8 + i].to_u64()
+    }
+    XoroshiroRandomSource.pair(f.lo ^ a, f.hi ^ b)
+}
+
+test "26.4.1 Java random source and positional vectors" {
+    let a = Lcg48Rng.new(42)
+    assert a.next_long() == 0xba419d350dfe8af7u64
+    assert a.next_long() == 0xaee7bbe10c45c028u64
+    assert a.bounded(193) == 109
+    assert a.next_double() == 0.9420735430282128
+    let p = a.fork_positional().at(-12345, 64, 7000)
+    assert p.next_long() == 0x4ded0f55da6f8318u64
+    let b = XoroshiroRandomSource.new(42)
+    assert b.next_long() == 0xbed4a3d469c5d91fu64
+    assert b.next_long() == 0x65e301cb50e8f4abu64
+    assert b.bounded(193) == 165
+    assert b.next_double() == 0.2650272295535885
+    let q = b.fork_positional().at(-12345, 64, 7000)
+    assert q.next_long() == 0x942a1a90604c6563u64
+    let c = XoroshiroRandomSource.new(42)
+    let named = c.fork_positional().named("minecraft:terrain")
+    assert named.next_long() == 0x4a3ffb894683052au64
+}
+
+pub fn Lcg48Rng.next_int(mut r: Lcg48Rng) -> i32 { r.bits(32).to_i32() }
+
+pub fn Lcg48Rng.next_boolean(mut r: Lcg48Rng) -> bool { r.bits(1) != 0 }
+
+pub fn Lcg48Rng.next_float(mut r: Lcg48Rng) -> f32 {
+    (r.bits(24).to_f64() / 16777216.0).to_f32()
+}
+
+pub fn XoroshiroRandomSource.next_int(mut r: XoroshiroRandomSource) -> i32 { r.next_long().to_i32() }
+
+pub fn XoroshiroRandomSource.next_boolean(mut r: XoroshiroRandomSource) -> bool {
+    (r.next_long() & 1) != 0
+}
+
+@overflow(wrap)
+pub fn XoroshiroRandomSource.next_float(mut r: XoroshiroRandomSource) -> f32 {
+    ((r.next_long() >> 40).to_f64() / 16777216.0).to_f32()
+}
+
+pub fn Positional.from_seed(f: Positional, seed: u64) -> XoroshiroRandomSource {
+    XoroshiroRandomSource.pair(f.lo ^ seed, f.hi ^ seed)
+}
+
+pub fn LegacyFactory.from_seed(f: LegacyFactory, seed: u64) -> Lcg48Rng {
+    Lcg48Rng.new(f.salt ^ seed)
+}
+
+// Java String.hashCode iterates UTF-16 code units.
+@overflow(wrap)
+pub fn LegacyFactory.named(f: LegacyFactory, name: str) -> Lcg48Rng {
+    let hash = 0u32
+    for cp in name.chars() {
+        if cp < 65536 { hash = hash * 31 + cp }
+        else {
+            let v = cp - 65536
+            hash = hash * 31 + 0xd800 + (v >> 10)
+            hash = hash * 31 + 0xdc00 + (v & 1023)
+        }
+    }
+    f.from_seed(hash.to_i32().to_i64().to_u64())
+}
+
+test "Java integer, boolean, float and string seeds" {
+    let a = Lcg48Rng.new(42)
+    assert a.next_int() == -1170105035
+    assert !a.next_boolean()
+    assert a.next_float() == 0.683223426f32
+    let ar = a.fork_positional().named("minecraft:terrain")
+    assert ar.next_long() == 0x90397cf977abee06u64
+    let b = XoroshiroRandomSource.new(42)
+    assert b.next_int() == 1774573855
+    assert b.next_boolean()
+    assert b.next_float() == 0.591107547f32
+    let br = b.fork_positional().named("minecraft:terrain")
+    assert br.next_long() == 0xf154b54988ad55d9u64
+}
+
+@overflow(wrap)
+pub fn Lcg48Rng.set_seed(mut r: Lcg48Rng, seed: u64) {
+    r.state = (seed ^ 0x5DEECE66Du64) & 0xFFFFFFFFFFFFu64
+}
+
+@overflow(wrap)
+pub fn Lcg48Rng.set_large_feature_seed(mut r: Lcg48Rng, world_seed: u64, cx: i32, cz: i32) {
+    r.set_seed(world_seed)
+    let a = r.next_long()
+    let b = r.next_long()
+    let s = (cx.to_i64().to_u64() * a) ^ (cz.to_i64().to_u64() * b) ^ world_seed
+    r.set_seed(s)
+}

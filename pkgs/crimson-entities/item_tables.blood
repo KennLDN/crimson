@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson_entities.item_tables
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+
+// Runtime binary table loader (data/tables/*.bin, outside git).
+pub const NUM_ITEMS: u64 = 1686u64
+pub const NUM_ENCHANTMENTS: u64 = 43u64
+pub const NUM_EFFECTS: u64 = 41u64
+
+pub const IFLAG_SWORD: u32 = 1u32
+pub const IFLAG_AXE: u32 = 2u32
+pub const IFLAG_PICKAXE: u32 = 4u32
+pub const IFLAG_SHOVEL: u32 = 8u32
+pub const IFLAG_HOE: u32 = 16u32
+pub const IFLAG_MACE: u32 = 32u32
+pub const IFLAG_SPEAR: u32 = 64u32
+pub const IFLAG_TRIDENT: u32 = 128u32
+pub const IFLAG_BOW: u32 = 256u32
+pub const IFLAG_CROSSBOW: u32 = 512u32
+pub const IFLAG_SHIELD: u32 = 1024u32
+pub const IFLAG_EDIBLE: u32 = 2048u32
+pub const IFLAG_ENCHANTABLE: u32 = 4096u32
+
+pub const EFF_SPEED: i32 = 0i32
+pub const EFF_SLOWNESS: i32 = 1i32
+pub const EFF_HASTE: i32 = 2i32
+pub const EFF_MINING_FATIGUE: i32 = 3i32
+pub const EFF_STRENGTH: i32 = 4i32
+pub const EFF_INSTANT_HEALTH: i32 = 5i32
+pub const EFF_INSTANT_DAMAGE: i32 = 6i32
+pub const EFF_JUMP_BOOST: i32 = 7i32
+pub const EFF_NAUSEA: i32 = 8i32
+pub const EFF_REGENERATION: i32 = 9i32
+pub const EFF_RESISTANCE: i32 = 10i32
+pub const EFF_FIRE_RESISTANCE: i32 = 11i32
+pub const EFF_WATER_BREATHING: i32 = 12i32
+pub const EFF_INVISIBILITY: i32 = 13i32
+pub const EFF_BLINDNESS: i32 = 14i32
+pub const EFF_NIGHT_VISION: i32 = 15i32
+pub const EFF_HUNGER: i32 = 16i32
+pub const EFF_WEAKNESS: i32 = 17i32
+pub const EFF_POISON: i32 = 18i32
+pub const EFF_WITHER: i32 = 19i32
+pub const EFF_HEALTH_BOOST: i32 = 20i32
+pub const EFF_ABSORPTION: i32 = 21i32
+pub const EFF_SATURATION: i32 = 22i32
+pub const EFF_GLOWING: i32 = 23i32
+pub const EFF_LEVITATION: i32 = 24i32
+pub const EFF_LUCK: i32 = 25i32
+pub const EFF_UNLUCK: i32 = 26i32
+pub const EFF_SLOW_FALLING: i32 = 27i32
+pub const EFF_CONDUIT_POWER: i32 = 28i32
+pub const EFF_DOLPHINS_GRACE: i32 = 29i32
+pub const EFF_BAD_OMEN: i32 = 30i32
+pub const EFF_HERO_OF_THE_VILLAGE: i32 = 31i32
+pub const EFF_DARKNESS: i32 = 32i32
+pub const EFF_TRIAL_OMEN: i32 = 33i32
+pub const EFF_RAID_OMEN: i32 = 34i32
+pub const EFF_WIND_CHARGED: i32 = 35i32
+pub const EFF_WEAVING: i32 = 36i32
+pub const EFF_OOZING: i32 = 37i32
+pub const EFF_INFESTED: i32 = 38i32
+pub const EFF_BREATH_OF_THE_NAUTILUS: i32 = 39i32
+pub const EFF_FREEZING: i32 = 40i32
+
+pub const ENCH_AQUA_AFFINITY: i32 = 0i32
+pub const ENCH_BANE_OF_ARTHROPODS: i32 = 1i32
+pub const ENCH_BINDING_CURSE: i32 = 2i32
+pub const ENCH_BLAST_PROTECTION: i32 = 3i32
+pub const ENCH_BREACH: i32 = 4i32
+pub const ENCH_CHANNELING: i32 = 5i32
+pub const ENCH_DENSITY: i32 = 6i32
+pub const ENCH_DEPTH_STRIDER: i32 = 7i32
+pub const ENCH_EFFICIENCY: i32 = 8i32
+pub const ENCH_FEATHER_FALLING: i32 = 9i32
+pub const ENCH_FIRE_ASPECT: i32 = 10i32
+pub const ENCH_FIRE_PROTECTION: i32 = 11i32
+pub const ENCH_FLAME: i32 = 12i32
+pub const ENCH_FORTUNE: i32 = 13i32
+pub const ENCH_FROST_WALKER: i32 = 14i32
+pub const ENCH_IMPALING: i32 = 15i32
+pub const ENCH_INFINITY: i32 = 16i32
+pub const ENCH_KNOCKBACK: i32 = 17i32
+pub const ENCH_LOOTING: i32 = 18i32
+pub const ENCH_LOYALTY: i32 = 19i32
+pub const ENCH_LUCK_OF_THE_SEA: i32 = 20i32
+pub const ENCH_LUNGE: i32 = 21i32
+pub const ENCH_LURE: i32 = 22i32
+pub const ENCH_MENDING: i32 = 23i32
+pub const ENCH_MULTISHOT: i32 = 24i32
+pub const ENCH_PIERCING: i32 = 25i32
+pub const ENCH_POWER: i32 = 26i32
+pub const ENCH_PROJECTILE_PROTECTION: i32 = 27i32
+pub const ENCH_PROTECTION: i32 = 28i32
+pub const ENCH_PUNCH: i32 = 29i32
+pub const ENCH_QUICK_CHARGE: i32 = 30i32
+pub const ENCH_RESPIRATION: i32 = 31i32
+pub const ENCH_RIPTIDE: i32 = 32i32
+pub const ENCH_SHARPNESS: i32 = 33i32
+pub const ENCH_SILK_TOUCH: i32 = 34i32
+pub const ENCH_SMITE: i32 = 35i32
+pub const ENCH_SOUL_SPEED: i32 = 36i32
+pub const ENCH_SWEEPING_EDGE: i32 = 37i32
+pub const ENCH_SWIFT_SNEAK: i32 = 38i32
+pub const ENCH_THORNS: i32 = 39i32
+pub const ENCH_UNBREAKING: i32 = 40i32
+pub const ENCH_VANISHING_CURSE: i32 = 41i32
+pub const ENCH_WIND_BURST: i32 = 42i32
+
+@derive(Copy)
+pub struct ItemStat {
+    pub max_stack: u8,
+    pub equip_slot: u8,
+    pub max_damage: u16,
+    pub attack_damage: f32,
+    pub attack_speed: f32,
+    pub armor: f32,
+    pub armor_toughness: f32,
+    pub knockback_resistance: f32,
+    pub food_nutrition: u8,
+    pub food_always_eat: u8,
+    pub enchantability: u8,
+    pub food_saturation: f32,
+    pub flags: u32,
+}
+
+@derive(Copy)
+pub struct EnchantmentDef {
+    pub max_level: u8,
+    pub weight: u8,
+    pub anvil_cost: u8,
+    pub min_cost_base: i16,
+    pub min_cost_per_lvl: i16,
+    pub max_cost_base: i16,
+    pub max_cost_per_lvl: i16,
+    pub flags: u32,
+}
+
+@derive(Copy)
+pub struct MobEffectDef {
+    pub category: u8,
+    pub instantaneous: u8,
+    pub color: u32,
+}
+
+pub struct ItemTables {
+    pub items: Vec<ItemStat>,
+    pub enchantments: Vec<EnchantmentDef>,
+    pub effects: Vec<MobEffectDef>,
+}
+
+priv fn b64_val(c: u8) -> u32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_u32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 71u8).to_u32() }
+    if c >= 48u8 && c <= 57u8 { return (c + 4u8).to_u32() }
+    if c == 43u8 { return 62u32 }
+    if c == 47u8 { return 63u32 }
+    return 0u32
+}
+
+priv fn b64_decode(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1u64)
+        let c2 = s.byte(i + 2u64)
+        let c3 = s.byte(i + 3u64)
+        let v = (b64_val(c0) << 18u32) | (b64_val(c1) << 12u32) | (b64_val(c2) << 6u32) | b64_val(c3)
+        out.push(((v >> 16u32) & 255u32).to_u8())
+        if c2 != 61u8 { out.push(((v >> 8u32) & 255u32).to_u8()) }
+        if c3 != 61u8 { out.push((v & 255u32).to_u8()) }
+        i = i + 4u64
+    }
+    out
+}
+
+priv fn rd_u16(b: Vec<u8>, off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_i16(b: Vec<u8>, off: u64) -> i16 {
+    rd_u16(b, off).to_i16()
+}
+
+priv fn rd_u32(b: Vec<u8>, off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_f32(b: Vec<u8>, off: u64) -> f32 {
+    std.f32.from_bits(rd_u32(b, off))
+}
+
+
+pub fn load_item_tables() -> ItemTables needs { std.sys.Fs } {
+    let blob = read_table_bin("item_tables.bin")
+    let off: u64 = 0u64
+    let num_profs = rd_u32(blob, off).to_u64()
+    off = off + 4u64
+    let profs: Vec<ItemStat> = Vec.with_capacity(num_profs)
+    let i: u64 = 0u64
+    while i < num_profs {
+        profs.push(ItemStat {
+            max_stack: blob[off],
+            equip_slot: blob[off + 1u64],
+            max_damage: rd_u16(blob, off + 2u64),
+            attack_damage: rd_f32(blob, off + 4u64),
+            attack_speed: rd_f32(blob, off + 8u64),
+            armor: rd_f32(blob, off + 12u64),
+            armor_toughness: rd_f32(blob, off + 16u64),
+            knockback_resistance: rd_f32(blob, off + 20u64),
+            food_nutrition: blob[off + 24u64],
+            food_always_eat: blob[off + 25u64],
+            enchantability: blob[off + 26u64],
+            food_saturation: rd_f32(blob, off + 28u64),
+            flags: rd_u32(blob, off + 32u64),
+        })
+        off = off + 36u64
+        i = i + 1u64
+    }
+    let items: Vec<ItemStat> = Vec.with_capacity(NUM_ITEMS)
+    i = 0u64
+    while i < NUM_ITEMS {
+        items.push(profs[rd_u16(blob, off).to_u64()])
+        off = off + 2u64
+        i = i + 1u64
+    }
+    let enchantments: Vec<EnchantmentDef> = Vec.with_capacity(NUM_ENCHANTMENTS)
+    i = 0u64
+    while i < NUM_ENCHANTMENTS {
+        enchantments.push(EnchantmentDef {
+            max_level: blob[off],
+            weight: blob[off + 1u64],
+            anvil_cost: blob[off + 2u64],
+            min_cost_base: rd_i16(blob, off + 4u64),
+            min_cost_per_lvl: rd_i16(blob, off + 6u64),
+            max_cost_base: rd_i16(blob, off + 8u64),
+            max_cost_per_lvl: rd_i16(blob, off + 10u64),
+            flags: rd_u32(blob, off + 12u64),
+        })
+        off = off + 16u64
+        i = i + 1u64
+    }
+    let effects: Vec<MobEffectDef> = Vec.with_capacity(NUM_EFFECTS)
+    i = 0u64
+    while i < NUM_EFFECTS {
+        effects.push(MobEffectDef {
+            category: blob[off],
+            instantaneous: blob[off + 1u64],
+            color: rd_u32(blob, off + 4u64),
+        })
+        off = off + 8u64
+        i = i + 1u64
+    }
+    ItemTables { items, enchantments, effects }
+}

@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.proto
+
+pub const PROTOCOL_VERSION: i32 = 779
+pub const GAME_VERSION: str = "26.4.1"
+pub const MAX_FRAME: u64 = 2097151
+pub const COMPRESSION_THRESHOLD: i32 = 256
+
+@derive(Copy)
+pub struct Reader {
+    pub pos: u64,
+}
+
+@derive(Copy)
+pub enum FrameStatus {
+    Ready { payload_start: u64, payload_end: u64, next_pos: u64 }
+    NeedMore
+    Invalid
+}
+
+@derive(Copy)
+pub enum DecodedFrame {
+    Slice { start: u64, end: u64 }
+    Inflated
+}
+
+pub enum DecodeErr {
+    Truncated
+    TooBig
+    InvalidUtf8
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { pos: 0 }
+}
+
+pub fn Reader.at(pos: u64) -> Reader {
+    Reader { pos: pos }
+}
+
+@overflow(wrap)
+pub fn varint_size(v: i32) -> u64 {
+    let u: u32 = v.to_u32()
+    if (u & 0xFFFF_FF80u32) == 0u32 { return 1 }
+    if (u & 0xFFFF_C000u32) == 0u32 { return 2 }
+    if (u & 0xFFE0_0000u32) == 0u32 { return 3 }
+    if (u & 0xF000_0000u32) == 0u32 { return 4 }
+    5
+}
+
+@overflow(wrap)
+pub fn push_varint(mut out: std.bytes.Bytes, v: i32) {
+    let u: u32 = v.to_u32()
+    loop (cur: u32 = u) {
+        if (cur & 0xFFFF_FF80u32) == 0u32 {
+            out.push_byte(cur.to_u8())
+            break
+        }
+        out.push_byte(((cur & 0x7Fu32) | 0x80u32).to_u8())
+        continue(cur >> 7u32)
+    }
+}
+
+@overflow(wrap)
+pub fn push_varlong(mut out: std.bytes.Bytes, v: i64) {
+    let u: u64 = v.to_u64()
+    loop (cur: u64 = u) {
+        if (cur & 0xFFFF_FFFF_FFFF_FF80u64) == 0u64 {
+            out.push_byte(cur.to_u8())
+            break
+        }
+        out.push_byte(((cur & 0x7Fu64) | 0x80u64).to_u8())
+        continue(cur >> 7u64)
+    }
+}
+
+pub fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    out.push_byte(if b { 1u8 } else { 0u8 })
+}
+
+@overflow(wrap)
+pub fn push_i16_be(mut out: std.bytes.Bytes, v: i16) {
+    out.push_u16_be(v.to_u16())
+}
+
+@overflow(wrap)
+pub fn push_i32_be(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_be(v.to_u32())
+}
+
+@overflow(wrap)
+pub fn push_i64_be(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_be(v.to_u64())
+}
+
+pub fn push_f32_be(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_be(v.to_bits())
+}
+
+pub fn push_f64_be(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_be(v.to_bits())
+}
+
+pub fn push_str(mut out: std.bytes.Bytes, s: str) {
+    push_varint(mut out, s.len().to_i32())
+    out.push_str(s)
+}
+
+pub fn push_uuid(mut out: std.bytes.Bytes, hi: u64, lo: u64) {
+    out.push_u64_be(hi)
+    out.push_u64_be(lo)
+}
+
+@overflow(wrap)
+pub fn pack_block_pos(x: i32, y: i32, z: i32) -> i64 {
+    let lx: u64 = (x.to_i64().to_u64() & 0x3FF_FFFFu64) << 38u64
+    let lz: u64 = (z.to_i64().to_u64() & 0x3FF_FFFFu64) << 12u64
+    let ly: u64 = y.to_i64().to_u64() & 0xFFFu64
+    (lx | lz | ly).to_i64()
+}
+
+pub fn push_block_pos(mut out: std.bytes.Bytes, x: i32, y: i32, z: i32) {
+    push_i64_be(mut out, pack_block_pos(x, y, z))
+}
+
+@overflow(wrap)
+priv fn lp_pack_axis(v: f64) -> u64 {
+    let q = ((v * 0.5 + 0.5) * 32766.0 + 0.5)
+    let qi = if q < 0.0 { 0i64 } else if q > 32766.0 { 32766i64 } else { q.to_i64() }
+    qi.to_u64() & 0x7FFFu64
+}
+
+@overflow(wrap)
+pub fn push_lp_vec3(mut out: std.bytes.Bytes, vx: f64, vy: f64, vz: f64) {
+    let ax = if vx < 0.0 { -vx } else { vx }
+    let ay = if vy < 0.0 { -vy } else { vy }
+    let az = if vz < 0.0 { -vz } else { vz }
+    let m1 = if ax > ay { ax } else { ay }
+    let m = if m1 > az { m1 } else { az }
+    if m < 0.00003051944088384301 {
+        out.push_byte(0u8)
+        return
+    }
+    let fl = m.to_i64()
+    let scale = if fl.to_f64() < m { fl + 1i64 } else { fl }
+    let su = scale.to_u64()
+    let cont = (su & 3u64) != su
+    let hdr = if cont { (su & 3u64) | 4u64 } else { su }
+    let sf = scale.to_f64()
+    let px = lp_pack_axis(vx / sf) << 3u64
+    let py = lp_pack_axis(vy / sf) << 18u64
+    let pz = lp_pack_axis(vz / sf) << 33u64
+    let packed = hdr | px | py | pz
+    out.push_byte((packed & 0xFFu64).to_u8())
+    out.push_byte(((packed >> 8u64) & 0xFFu64).to_u8())
+    out.push_u32_be(((packed >> 16u64) & 0xFFFF_FFFFu64).to_u32())
+    if cont {
+        push_varint(mut out, (su >> 2u64).to_i32())
+    }
+}
+
+pub fn frame_uncompressed(mut out: std.bytes.Bytes, body: [u8]) {
+    push_varint(mut out, body.len().to_i32())
+    out.push_bytes(body)
+}
+
+/// Frames a packet with optional zlib compression when `threshold >= 0`.
+pub fn frame_packet(
+    mut out: std.bytes.Bytes,
+    body: [u8],
+    threshold: i32,
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut comp_buf: Vec<u8>,
+) {
+    if threshold < 0 {
+        frame_uncompressed(mut out, body)
+        return
+    }
+    let blen = body.len()
+    if blen < threshold.to_u64() {
+        push_varint(mut out, (1 + blen).to_i32())
+        out.push_byte(0u8)
+        out.push_bytes(body)
+        return
+    }
+    comp_buf.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(body, 1u8, mut scratch, mut comp_buf)
+    let dlen = blen.to_i32()
+    let total = varint_size(dlen) + comp_buf.len()
+    push_varint(mut out, total.to_i32())
+    push_varint(mut out, dlen)
+    out.push_bytes(comp_buf)
+}
+
+/// Decodes a framed payload when compression is enabled (`threshold >= 0`).
+/// If uncompressed (data_len == 0), returns Slice without copying; otherwise inflates into `out`.
+pub fn decode_compressed_frame(
+    frame: [u8],
+    threshold: i32,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut out: Vec<u8>,
+) -> DecodedFrame fails { DecodeErr } {
+    if threshold < 0 {
+        return .Slice { start: 0, end: frame.len() }
+    }
+    let r = Reader.new()
+    let data_len = read_varint(frame, mut r)?
+    if data_len < 0 || data_len.to_u64() > MAX_FRAME {
+        fail .TooBig
+    }
+    if data_len == 0 {
+        return .Slice { start: r.pos, end: frame.len() }
+    }
+    out.clear()
+    let opts = std.compress.deflate.Options {
+        max_out: MAX_FRAME,
+        max_blocks: 100_000u64,
+        size_hint: data_len.to_u64(),
+    }
+    let ok = try {
+        let written = std.compress.deflate.inflate_zlib_with_scratch_into(frame[r.pos..], opts, mut scratch, mut out)?
+        written == data_len.to_u64()
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        fail .TooBig
+    }
+    .Inflated
+}
+
+/// Converts a buffer of uncompressed MC frames into compressed frames at `threshold`.
+pub fn reframe_uncompressed_burst(
+    raw: [u8],
+    threshold: i32,
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut comp_buf: Vec<u8>,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len() / 2 + 1024)
+    let at: u64 = 0
+    while at < raw.len() {
+        match try_read_frame(raw, at) {
+            .Ready { payload_start, payload_end, next_pos } => {
+                frame_packet(mut out, raw[payload_start..payload_end], threshold, mut scratch, mut comp_buf)
+                at = next_pos
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn try_read_frame(data: [u8], start: u64) -> FrameStatus {
+    let n = data.len()
+    if start >= n {
+        return .NeedMore
+    }
+    let b0 = data[start]
+    if (b0 & 0x80u8) == 0u8 {
+        let flen = b0.to_u64()
+        let pstart = start + 1
+        let pend = pstart + flen
+        if pend > n {
+            return .NeedMore
+        }
+        return .Ready { payload_start: pstart, payload_end: pend, next_pos: pend }
+    }
+    let val: u32 = (b0 & 0x7Fu8).to_u32()
+    let shift: u32 = 7u32
+    let idx: u64 = start + 1
+    loop (v: u32 = val, sh: u32 = shift, i: u64 = idx) {
+        if i >= n {
+            break .NeedMore
+        }
+        let b = data[i]
+        let nv = v | ((b & 0x7Fu8).to_u32() << sh)
+        if (b & 0x80u8) == 0u8 {
+            let flen = nv.to_u64()
+            if flen > MAX_FRAME {
+                break .Invalid
+            }
+            let pstart = i + 1
+            let pend = pstart + flen
+            if pend > n {
+                break .NeedMore
+            }
+            break .Ready { payload_start: pstart, payload_end: pend, next_pos: pend }
+        }
+        if sh >= 21u32 {
+            break .Invalid
+        }
+        continue(nv, sh + 7u32, i + 1)
+    }
+}
+
+pub fn read_u8(data: [u8], mut r: Reader) -> u8 fails { DecodeErr } {
+    if r.pos >= data.len() {
+        fail .Truncated
+    }
+    let b = data[r.pos]
+    r.pos += 1
+    b
+}
+
+pub fn read_bool(data: [u8], mut r: Reader) -> bool fails { DecodeErr } {
+    read_u8(data, mut r)? != 0u8
+}
+
+@overflow(wrap)
+pub fn read_u16_be(data: [u8], mut r: Reader) -> u16 fails { DecodeErr } {
+    if r.pos + 2 > data.len() {
+        fail .Truncated
+    }
+    let hi = data[r.pos].to_u16() << 8u16
+    let lo = data[r.pos + 1].to_u16()
+    r.pos += 2
+    hi | lo
+}
+
+@overflow(wrap)
+pub fn read_i16_be(data: [u8], mut r: Reader) -> i16 fails { DecodeErr } {
+    read_u16_be(data, mut r)?.to_i16()
+}
+
+@overflow(wrap)
+pub fn read_u32_be(data: [u8], mut r: Reader) -> u32 fails { DecodeErr } {
+    if r.pos + 4 > data.len() {
+        fail .Truncated
+    }
+    let b0 = data[r.pos].to_u32() << 24u32
+    let b1 = data[r.pos + 1].to_u32() << 16u32
+    let b2 = data[r.pos + 2].to_u32() << 8u32
+    let b3 = data[r.pos + 3].to_u32()
+    r.pos += 4
+    b0 | b1 | b2 | b3
+}
+
+@overflow(wrap)
+pub fn read_i32_be(data: [u8], mut r: Reader) -> i32 fails { DecodeErr } {
+    read_u32_be(data, mut r)?.to_i32()
+}
+
+@overflow(wrap)
+pub fn read_u64_be(data: [u8], mut r: Reader) -> u64 fails { DecodeErr } {
+    if r.pos + 8 > data.len() {
+        fail .Truncated
+    }
+    let hi = read_u32_be(data, mut r)?.to_u64() << 32u64
+    let lo = read_u32_be(data, mut r)?.to_u64()
+    hi | lo
+}
+
+@overflow(wrap)
+pub fn read_i64_be(data: [u8], mut r: Reader) -> i64 fails { DecodeErr } {
+    read_u64_be(data, mut r)?.to_i64()
+}
+
+pub fn read_f32_be(data: [u8], mut r: Reader) -> f32 fails { DecodeErr } {
+    f32.from_bits(read_u32_be(data, mut r)?)
+}
+
+pub fn read_f64_be(data: [u8], mut r: Reader) -> f64 fails { DecodeErr } {
+    f64.from_bits(read_u64_be(data, mut r)?)
+}
+
+@overflow(wrap)
+pub fn read_varint(data: [u8], mut r: Reader) -> i32 fails { DecodeErr } {
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    loop (v: u32 = val, sh: u32 = shift) {
+        if r.pos >= data.len() {
+            fail .Truncated
+        }
+        let b = data[r.pos]
+        r.pos += 1
+        let nv = v | ((b & 0x7Fu8).to_u32() << sh)
+        if (b & 0x80u8) == 0u8 {
+            break nv.to_i32()
+        }
+        if sh >= 28u32 {
+            fail .TooBig
+        }
+        continue(nv, sh + 7u32)
+    }
+}
+
+pub fn read_str(data: [u8], mut r: Reader, max_len: u64) -> str fails { DecodeErr } {
+    let slen = read_varint(data, mut r)?
+    if slen < 0 || slen.to_u64() > max_len {
+        fail .TooBig
+    }
+    let n = slen.to_u64()
+    if r.pos + n > data.len() {
+        fail .Truncated
+    }
+    let slice = data[r.pos..(r.pos + n)]
+    r.pos += n
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+}
+
+@overflow(wrap)
+pub fn unpack_block_pos(packed: i64) -> (i32, i32, i32) {
+    let x = (packed >> 38i64).to_i32()
+    let z = ((packed << 26i64) >> 38i64).to_i32()
+    let y = ((packed << 52i64) >> 52i64).to_i32()
+    (x, y, z)
+}
+
+pub fn read_block_pos(data: [u8], mut r: Reader) -> (i32, i32, i32) fails { DecodeErr } {
+    unpack_block_pos(read_i64_be(data, mut r)?)
+}
+
+test "varint roundtrip" {
+    let b = std.bytes.Bytes.new()
+    let vals: [i32; 6] = [0, 1, 127, 128, 779, -1]
+    for i in 0..6u64 {
+        push_varint(mut b, vals[i])
+    }
+    let r = Reader.new()
+    for i in 0..6u64 {
+        let got = read_varint(b, mut r)?
+        assert got == vals[i]
+    }
+    assert r.pos == b.len()
+}
+
+test "compressed frame roundtrip small and large" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let isc = std.compress.deflate.InflateScratch.new()
+    let cbuf: Vec<u8> = []
+    let ibuf: Vec<u8> = []
+
+    let wire = std.bytes.Bytes.new()
+    let small: [u8; 4] = [42u8, 1u8, 2u8, 3u8]
+    frame_packet(mut wire, small, 256, mut cs, mut cbuf)
+
+    let large = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..1024u64 {
+        large.push_byte((i % 7u64).to_u8())
+    }
+    frame_packet(mut wire, large, 256, mut cs, mut cbuf)
+
+    // Small packet should decode as Slice without inflating
+    let st1 = try_read_frame(wire, 0)
+    assert st1 is .Ready { .. }
+    if st1 is .Ready { payload_start, payload_end, next_pos } {
+        let f1 = wire.view_range(payload_start, payload_end)
+        let d1 = decode_compressed_frame(f1, 256, mut isc, mut ibuf)?
+        assert d1 is .Slice { .. }
+        if d1 is .Slice { start, end } {
+            assert end - start == 4
+            assert f1[start] == 42u8
+        }
+        // Large packet should deflate smaller than 1024 and inflate back identically
+        let st2 = try_read_frame(wire, next_pos)
+        assert st2 is .Ready { .. }
+        if st2 is .Ready { payload_start: s2, payload_end: e2, next_pos: n2 } {
+            assert (e2 - s2) < 200
+            let f2 = wire.view_range(s2, e2)
+            let d2 = decode_compressed_frame(f2, 256, mut isc, mut ibuf)?
+            assert d2 is .Inflated
+            assert ibuf.len() == 1024
+            assert ibuf[0] == 0u8
+            assert ibuf[1023] == (1023u64 % 7u64).to_u8()
+            assert n2 == wire.len()
+        }
+    }
+}
+
+test "block pos pack/unpack negative coords" {
+    let p = pack_block_pos(-17, -64, 42)
+    let (x, y, z) = unpack_block_pos(p)
+    assert x == -17
+    assert y == -64
+    assert z == 42
+}

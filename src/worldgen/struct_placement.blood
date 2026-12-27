@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.struct_placement
+
+// Exact MC 26.4.1 Structure Placement, NoiseColumn Height, Biome Search & Beardifier:
+// - RandomSpreadStructurePlacement (LINEAR + TRIANGULAR)
+// - ConcentricRingsStructurePlacement (128 Stronghold rings + exact BiomeSource.findBiomeHorizontal)
+// - All 4 FrequencyReductionMethods (default, legacy_type_1, legacy_type_2, legacy_type_3)
+// - ExclusionZone (pillager_outposts vs villages)
+// - NoiseBasedChunkGenerator.getFirstFreeHeight (exact final_density column)
+// - Beardifier (BEARD_KERNEL[13824], BURY, BEARD_THIN, BEARD_BOX, ENCAPSULATE + JigsawJunctions)
+
+@derive(Copy)
+pub struct BoundingBox {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub max_z: i32,
+}
+
+pub fn BoundingBox.new(min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32) -> BoundingBox {
+    BoundingBox { min_x: min_x, min_y: min_y, min_z: min_z, max_x: max_x, max_y: max_y, max_z: max_z }
+}
+
+pub fn BoundingBox.from_corners(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> BoundingBox {
+    BoundingBox {
+        min_x: if x0 < x1 { x0 } else { x1 },
+        min_y: if y0 < y1 { y0 } else { y1 },
+        min_z: if z0 < z1 { z0 } else { z1 },
+        max_x: if x0 > x1 { x0 } else { x1 },
+        max_y: if y0 > y1 { y0 } else { y1 },
+        max_z: if z0 > z1 { z0 } else { z1 },
+    }
+}
+
+pub fn BoundingBox.is_inside(b: BoundingBox, x: i32, y: i32, z: i32) -> bool {
+    x >= b.min_x && x <= b.max_x && y >= b.min_y && y <= b.max_y && z >= b.min_z && z <= b.max_z
+}
+
+pub fn BoundingBox.moved(b: BoundingBox, dx: i32, dy: i32, dz: i32) -> BoundingBox {
+    BoundingBox {
+        min_x: b.min_x + dx, min_y: b.min_y + dy, min_z: b.min_z + dz,
+        max_x: b.max_x + dx, max_y: b.max_y + dy, max_z: b.max_z + dz,
+    }
+}
+
+pub fn BoundingBox.encapsulate_pt(mut b: BoundingBox, x: i32, y: i32, z: i32) {
+    if x < b.min_x { b.min_x = x }
+    if y < b.min_y { b.min_y = y }
+    if z < b.min_z { b.min_z = z }
+    if x > b.max_x { b.max_x = x }
+    if y > b.max_y { b.max_y = y }
+    if z > b.max_z { b.max_z = z }
+}
+
+pub fn BoundingBox.encapsulate_box(mut b: BoundingBox, o: BoundingBox) {
+    if o.min_x < b.min_x { b.min_x = o.min_x }
+    if o.min_y < b.min_y { b.min_y = o.min_y }
+    if o.min_z < b.min_z { b.min_z = o.min_z }
+    if o.max_x > b.max_x { b.max_x = o.max_x }
+    if o.max_y > b.max_y { b.max_y = o.max_y }
+    if o.max_z > b.max_z { b.max_z = o.max_z }
+}
+
+pub fn BoundingBox.intersects(a: BoundingBox, b: BoundingBox) -> bool {
+    a.max_x >= b.min_x && a.min_x <= b.max_x && a.max_z >= b.min_z && a.min_z <= b.max_z && a.max_y >= b.min_y && a.min_y <= b.max_y
+}
+
+pub fn BoundingBox.y_span(b: BoundingBox) -> i32 {
+    b.max_y - b.min_y + 1
+}
+
+@overflow(wrap)
+pub fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((a ^ b) < 0) { q - 1 } else { q }
+}
+
+@overflow(wrap)
+pub fn set_large_feature_with_salt(mut rng: crimson.random.Lcg48Rng, seed: i64, rx: i32, rz: i32, salt: i32) {
+    let s = rx.to_i64() * 341873128712i64 + rz.to_i64() * 132897987541i64 + seed + salt.to_i64()
+    rng.set_seed(s.to_u64())
+}
+
+@overflow(wrap)
+pub fn mth_get_seed(x: i32, y: i32, z: i32) -> i64 {
+    let i = (x * 3129871).to_i64() ^ (z.to_i64() * 116129781i64) ^ y.to_i64()
+    let j = i * i * 42317861i64 + i * 11i64
+    j >> 16
+}
+
+priv fn java_round(x: f64) -> i32 {
+    (x + 0.5).floor().to_i32()
+}
+
+// ---- World Structure Context ----
+pub struct StructWorldCtx {
+    pub seed: i64,
+    pub st: crimson.struct_tables.StructTables,
+    pub bt: crimson.wg_biomes.BiomeTables,
+    pub ow: crimson.wg_density.OverworldState,
+    pub ne: crimson.wg_density.NetherState,
+    pub en: crimson.wg_density.EndState,
+    pub ow_cache: crimson.wg_density.OverworldCache,
+    pub ne_cache: crimson.wg_density.NetherCache,
+    pub en_cache: crimson.wg_density.EndCache,
+    pub col_buf: Vec<f32>,
+    pub sh_rings_x: Vec<i32>,
+    pub sh_rings_z: Vec<i32>,
+    pub sh_rings_ready: bool,
+    pub ow_last_leaf: i32,
+    pub ne_last_leaf: i32,
+}
+
+pub fn StructWorldCtx.new(
+    seed: i64,
+    move st: crimson.struct_tables.StructTables,
+    move bt: crimson.wg_biomes.BiomeTables
+) -> StructWorldCtx needs { std.sys.Fs } {
+    StructWorldCtx.new_with_type(seed, crimson.wg_density.LEVEL_NORMAL, move st, move bt)
+}
+
+pub fn StructWorldCtx.new_with_type(
+    seed: i64,
+    level_type: u8,
+    move st: crimson.struct_tables.StructTables,
+    move bt: crimson.wg_biomes.BiomeTables
+) -> StructWorldCtx needs { std.sys.Fs } {
+    let col_buf: Vec<f32> = Vec.with_capacity(384u64)
+    for _ in 0..384 { col_buf.push(0.0f32) }
+    StructWorldCtx {
+        seed: seed,
+        st: st,
+        bt: bt,
+        ow: crimson.wg_density.OverworldState.new_with_type(seed.to_u64(), level_type),
+        ne: crimson.wg_density.NetherState.new(seed.to_u64()),
+        en: crimson.wg_density.EndState.new(seed.to_u64()),
+        ow_cache: crimson.wg_density.OverworldCache.new(),
+        ne_cache: crimson.wg_density.NetherCache.new(),
+        en_cache: crimson.wg_density.EndCache.new(),
+        col_buf: col_buf,
+        sh_rings_x: Vec.new(),
+        sh_rings_z: Vec.new(),
+        sh_rings_ready: false,
+        ow_last_leaf: -1,
+        ne_last_leaf: -1,
+    }
+}
+
+// Exact MC 26.4.1 MultiNoise / End noise biome at quart coordinates (qx, qy, qz)
+pub fn StructWorldCtx.get_noise_biome(mut ctx: StructWorldCtx, dim: i32, qx: i32, qy: i32, qz: i32) -> i32 {
+    let bx = qx << 2
+    let by = qy << 2
+    let bz = qz << 2
+    if dim == 0 {
+        let t = crimson.wg_density.overworld_temperature_val(ctx.ow, mut ctx.ow_cache, bx, by, bz)
+        let h = crimson.wg_density.overworld_vegetation_val(ctx.ow, mut ctx.ow_cache, bx, by, bz)
+        let c = crimson.wg_density.overworld_continents_val(ctx.ow, mut ctx.ow_cache, bx, by, bz)
+        let e = crimson.wg_density.overworld_erosion_val(ctx.ow, mut ctx.ow_cache, bx, by, bz)
+        let d = crimson.wg_density.overworld_depth_val(ctx.ow, mut ctx.ow_cache, bx, by, bz)
+        let w = crimson.wg_density.overworld_ridges_val(ctx.ow, mut ctx.ow_cache, bx, by, bz)
+        return ctx.bt.ow.search(t, h, c, e, d, w, mut ctx.ow_last_leaf).to_i32()
+    }
+    if dim == 1 {
+        let t = crimson.wg_density.nether_temperature_val(ctx.ne, mut ctx.ne_cache, bx, by, bz)
+        let h = crimson.wg_density.nether_vegetation_val(ctx.ne, mut ctx.ne_cache, bx, by, bz)
+        let c = crimson.wg_density.nether_continents_val(ctx.ne, mut ctx.ne_cache, bx, by, bz)
+        let e = crimson.wg_density.nether_erosion_val(ctx.ne, mut ctx.ne_cache, bx, by, bz)
+        let d = crimson.wg_density.nether_depth_val(ctx.ne, mut ctx.ne_cache, bx, by, bz)
+        let w = crimson.wg_density.nether_ridges_val(ctx.ne, mut ctx.ne_cache, bx, by, bz)
+        return ctx.bt.ne.search(t, h, c, e, d, w, mut ctx.ne_last_leaf).to_i32()
+    }
+    crimson.wg_biomes.end_noise_biome(ctx.en, mut ctx.en_cache, qx, qy, qz).to_i32()
+}
+
+// Exact Structure.GenerationContext.couldStructureExistInColumn
+pub fn StructWorldCtx.could_structure_exist_in_column(
+    mut ctx: StructWorldCtx, dim: i32, struct_id: i32, bx: i32, bz: i32, min_y: i32, max_y: i32
+) -> bool {
+    let qx = bx >> 2
+    let qz = bz >> 2
+    let qy0 = min_y >> 2
+    let qy1 = max_y >> 2
+    let qy = qy0
+    while qy <= qy1 {
+        let bid = ctx.get_noise_biome(dim, qx, qy, qz)
+        if ctx.st.struct_allows_biome(struct_id, bid) { return true }
+        qy += 1
+    }
+    false
+}
+
+// Exact NoiseBasedChunkGenerator.getFirstFreeHeight (WORLD_SURFACE_WG=0, WORLD_SURFACE=1, OCEAN_FLOOR_WG=2, ...)
+pub fn StructWorldCtx.get_first_free_height(mut ctx: StructWorldCtx, dim: i32, bx: i32, bz: i32, hm_type: i32) -> i32 {
+    let min_y = if dim == 0 { -64 } else { 0 }
+    let height = if dim == 0 { 384 } else { 128 }
+    let vol = crimson.wg_noise.DensityVolume.unit(1, height, 1, bx, min_y, bz)
+    let include_fluid = hm_type == 0 || hm_type == 1
+    if dim == 0 {
+        ctx.ow_cache.reset()
+        let aq = crimson.wg_aquifer.OverworldAquifer.new(ctx.ow, mut ctx.ow_cache, vol)
+        crimson.wg_density.overworld_final_density_vol(ctx.ow, mut ctx.ow_cache, mut ctx.col_buf, vol)
+        let y = height - 1
+        while y >= 0 {
+            let by = min_y + y
+            let st = aq.compute_substance(ctx.ow, mut ctx.ow_cache, bx, by, bz, ctx.col_buf[y.to_u64()].to_f64())
+            if include_fluid {
+                if st != crimson.wg_aquifer.STATE_AIR { return by + 1 }
+            } else {
+                if st == crimson.wg_aquifer.STATE_SOLID { return by + 1 }
+            }
+            y -= 1
+        }
+        return min_y
+    }
+    if dim == 1 {
+        ctx.ne_cache.reset()
+        crimson.wg_density.nether_final_density_vol(ctx.ne, mut ctx.ne_cache, mut ctx.col_buf, vol)
+        let y = height - 1
+        while y >= 0 {
+            let by = min_y + y
+            let st = crimson.wg_aquifer.compute_substance_nether(by, ctx.col_buf[y.to_u64()].to_f64())
+            if include_fluid {
+                if st != crimson.wg_aquifer.STATE_AIR { return by + 1 }
+            } else {
+                if st == crimson.wg_aquifer.STATE_SOLID { return by + 1 }
+            }
+            y -= 1
+        }
+        return min_y
+    }
+    ctx.en_cache.reset()
+    crimson.wg_density.end_final_density_vol(ctx.en, mut ctx.en_cache, mut ctx.col_buf, vol)
+    let y = height - 1
+    while y >= 0 {
+        let by = min_y + y
+        let st = crimson.wg_aquifer.compute_substance_end(ctx.col_buf[y.to_u64()].to_f64())
+        if st != crimson.wg_aquifer.STATE_AIR { return by + 1 }
+        y -= 1
+    }
+    min_y
+}
+
+// Exact NoiseBasedChunkGenerator.getBaseColumn: returns Vec<u8> of length height
+// (0 = AIR/empty, 1 = SOLID, 2 = FLUID water/lava)
+pub fn StructWorldCtx.get_base_column(mut ctx: StructWorldCtx, dim: i32, bx: i32, bz: i32) -> Vec<u8> {
+    let min_y = if dim == 0 { -64 } else { 0 }
+    let height = if dim == 0 { 384 } else { 128 }
+    let out: Vec<u8> = Vec.with_capacity(height.to_u64())
+    let vol = crimson.wg_noise.DensityVolume.unit(1, height, 1, bx, min_y, bz)
+    if dim == 0 {
+        ctx.ow_cache.reset()
+        let aq = crimson.wg_aquifer.OverworldAquifer.new(ctx.ow, mut ctx.ow_cache, vol)
+        crimson.wg_density.overworld_final_density_vol(ctx.ow, mut ctx.ow_cache, mut ctx.col_buf, vol)
+        let y: i32 = 0
+        while y < height {
+            let by = min_y + y
+            let st = aq.compute_substance(ctx.ow, mut ctx.ow_cache, bx, by, bz, ctx.col_buf[y.to_u64()].to_f64())
+            if st == crimson.wg_aquifer.STATE_AIR {
+                out.push(0u8)
+            } else if st == crimson.wg_aquifer.STATE_SOLID {
+                out.push(1u8)
+            } else {
+                out.push(2u8)
+            }
+            y += 1
+        }
+        return out
+    }
+    if dim == 1 {
+        ctx.ne_cache.reset()
+        crimson.wg_density.nether_final_density_vol(ctx.ne, mut ctx.ne_cache, mut ctx.col_buf, vol)
+        let y: i32 = 0
+        while y < height {
+            let by = min_y + y
+            let st = crimson.wg_aquifer.compute_substance_nether(by, ctx.col_buf[y.to_u64()].to_f64())
+            if st == crimson.wg_aquifer.STATE_AIR {
+                out.push(0u8)
+            } else if st == crimson.wg_aquifer.STATE_SOLID {
+                out.push(1u8)
+            } else {
+                out.push(2u8)
+            }
+            y += 1
+        }
+        return out
+    }
+    ctx.en_cache.reset()
+    crimson.wg_density.end_final_density_vol(ctx.en, mut ctx.en_cache, mut ctx.col_buf, vol)
+    let y: i32 = 0
+    while y < height {
+        let st = crimson.wg_aquifer.compute_substance_end(ctx.col_buf[y.to_u64()].to_f64())
+        if st == crimson.wg_aquifer.STATE_AIR { out.push(0u8) } else { out.push(1u8) }
+        y += 1
+    }
+    out
+}
+
+// Exact Vanilla Structure.getLowestYIn5by5Box (used by EndCityStructure & WoodlandMansionStructure)
+pub fn StructWorldCtx.get_lowest_y_in_5x5(mut ctx: StructWorldCtx, dim: i32, bx: i32, bz: i32, rot: i32) -> i32 {
+    let ox = if rot == 1 || rot == 2 { -5 } else { 5 }
+    let oz = if rot == 2 || rot == 3 { -5 } else { 5 }
+    let h0 = ctx.get_first_free_height(dim, bx, bz, 0) - 1
+    let h1 = ctx.get_first_free_height(dim, bx, bz + oz, 0) - 1
+    let h2 = ctx.get_first_free_height(dim, bx + ox, bz, 0) - 1
+    let h3 = ctx.get_first_free_height(dim, bx + ox, bz + oz, 0) - 1
+    let m01 = if h0 < h1 { h0 } else { h1 }
+    let m23 = if h2 < h3 { h2 } else { h3 }
+    if m01 < m23 { m01 } else { m23 }
+}
+
+// Exact BiomeSource.findBiomeHorizontal(originX, 0, originZ, 112, preferredBiomes, rng, false)
+priv fn find_stronghold_biome(
+    mut ctx: StructWorldCtx, origin_x: i32, origin_z: i32,
+    mut rng: crimson.random.Lcg48Rng
+) -> (bool, i32, i32) {
+    let ncx = origin_x >> 2
+    let ncz = origin_z >> 2
+    let nr = 112 >> 2
+    let found: i32 = 0
+    let has_res = false
+    let res_x: i32 = 0
+    let res_z: i32 = 0
+
+    let dz = -nr
+    while dz <= nr {
+        let dx = -nr
+        while dx <= nr {
+            let nx = ncx + dx
+            let nz = ncz + dz
+            let bid = ctx.get_noise_biome(0, nx, 0, nz)
+            if ctx.st.sh_prefers_biome(bid) {
+                if !has_res || rng.bounded((found + 1).to_u64()) == 0u64 {
+                    has_res = true
+                    res_x = nx << 2
+                    res_z = nz << 2
+                }
+                found += 1
+            }
+            dx += 1
+        }
+        dz += 1
+    }
+    (has_res, res_x, res_z)
+}
+
+// Exact ChunkGeneratorStructureState.generateRingPositions for ConcentricRingsStructurePlacement
+pub fn StructWorldCtx.ensure_stronghold_rings(mut ctx: StructWorldCtx, set_id: i32) {
+    if ctx.sh_rings_ready { return }
+    let base = (set_id * 12).to_u64()
+    let distance = ctx.st.sets[base + 1u64]
+    let spread = ctx.st.sets[base + 2u64]
+    let count = ctx.st.sets[base + 3u64]
+
+    let rng = crimson.random.Lcg48Rng.new(ctx.seed.to_u64())
+    let pi2 = 6.283185307179586
+    let angle = rng.next_double() * pi2
+    let pos_in_circle: i32 = 0
+    let circle: i32 = 0
+    let i: i32 = 0
+    while i < count {
+        let dist = (4 * distance + distance * circle * 6).to_f64() + (rng.next_double() - 0.5) * (distance.to_f64() * 2.5)
+        let init_x = java_round(angle.cos() * dist)
+        let init_z = java_round(angle.sin() * dist)
+        let biome_rng = rng.fork()
+        let (ok, bx, bz) = find_stronghold_biome(mut ctx, (init_x << 4) + 8, (init_z << 4) + 8, mut biome_rng)
+        if ok {
+            ctx.sh_rings_x.push(bx >> 4)
+            ctx.sh_rings_z.push(bz >> 4)
+        } else {
+            ctx.sh_rings_x.push(init_x)
+            ctx.sh_rings_z.push(init_z)
+        }
+        angle += pi2 / spread.to_f64()
+        pos_in_circle += 1
+        if pos_in_circle == spread {
+            circle += 1
+            pos_in_circle = 0
+            spread += 2 * spread / (circle + 1)
+            let rem = count - i
+            if rem < spread { spread = rem }
+            angle += rng.next_double() * pi2
+        }
+        i += 1
+    }
+    ctx.sh_rings_ready = true
+}
+
+// Exact AbstractSpreadingStructurePlacement.applyAdditionalChunkRestrictions
+@overflow(wrap)
+priv fn apply_freq_reduction(seed: i64, method: i32, salt: i32, freq: f32, cx: i32, cz: i32) -> bool {
+    if !(freq < 1.0f32) { return true }
+    let rng = crimson.random.Lcg48Rng.new(0u64)
+    if method == 0 {
+        set_large_feature_with_salt(mut rng, seed, salt, cx, cz)
+        return rng.next_float() < freq
+    }
+    if method == 1 {
+        let sx = cx >> 4
+        let sz = cz >> 4
+        let s = (sx ^ (sz << 4)).to_i64() ^ seed
+        rng.set_seed(s.to_u64())
+        let _ = rng.next_int()
+        let bound = (1.0f32 / freq).to_i32()
+        return rng.bounded(bound.to_u64()) == 0u64
+    }
+    if method == 2 {
+        set_large_feature_with_salt(mut rng, seed, cx, cz, 10387320)
+        return rng.next_float() < freq
+    }
+    // method == 3 (legacy_type_3: mineshafts)
+    rng.set_large_feature_seed(seed.to_u64(), cx, cz)
+    rng.next_double() < freq.to_f64()
+}
+
+// Exact StructurePlacement.isStructureChunk
+pub fn StructWorldCtx.is_structure_chunk(mut ctx: StructWorldCtx, set_id: i32, cx: i32, cz: i32) -> bool {
+    let base = (set_id * 12).to_u64()
+    let pkind = ctx.st.sets[base]
+    let p1 = ctx.st.sets[base + 1u64]
+    let p2 = ctx.st.sets[base + 2u64]
+    let p3 = ctx.st.sets[base + 3u64]
+    let salt = ctx.st.sets[base + 4u64]
+    let freq = f32.from_bits(ctx.st.sets[base + 5u64].to_u32())
+    let fmeth = ctx.st.sets[base + 6u64]
+    let excl_set = ctx.st.sets[base + 7u64]
+    let excl_cnt = ctx.st.sets[base + 8u64]
+
+    let placed = false
+    if pkind == 0 {
+        // RandomSpreadStructurePlacement
+        let gx = floor_div(cx, p1)
+        let gz = floor_div(cz, p1)
+        let rng = crimson.random.Lcg48Rng.new(0u64)
+        set_large_feature_with_salt(mut rng, ctx.seed, gx, gz, salt)
+        let lim = (p1 - p2).to_u64()
+        let sx: i32 = 0
+        let sz: i32 = 0
+        if p3 == 0 {
+            sx = rng.bounded(lim).to_i32()
+            sz = rng.bounded(lim).to_i32()
+        } else {
+            sx = ((rng.bounded(lim) + rng.bounded(lim)) >> 1).to_i32()
+            sz = ((rng.bounded(lim) + rng.bounded(lim)) >> 1).to_i32()
+        }
+        placed = (gx * p1 + sx == cx) && (gz * p1 + sz == cz)
+    } else {
+        // ConcentricRingsStructurePlacement
+        ctx.ensure_stronghold_rings(set_id)
+        let n = ctx.sh_rings_x.len()
+        let i: u64 = 0u64
+        while i < n {
+            if ctx.sh_rings_x[i] == cx && ctx.sh_rings_z[i] == cz {
+                placed = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if !placed { return false }
+    if !apply_freq_reduction(ctx.seed, fmeth, salt, freq, cx, cz) { return false }
+    if excl_set >= 0 {
+        let tx = cx - excl_cnt
+        while tx <= cx + excl_cnt {
+            let tz = cz - excl_cnt
+            while tz <= cz + excl_cnt {
+                if ctx.is_structure_chunk(excl_set, tx, tz) { return false }
+                tz += 1
+            }
+            tx += 1
+        }
+    }
+    true
+}
+
+// ---- Exact MC 26.4.1 Beardifier ----
+@derive(Copy)
+pub struct BeardRigid {
+    pub bb: BoundingBox,
+    pub terrain_adapt: i32, // 0=none, 1=bury, 2=beard_thin, 3=beard_box, 4=encapsulate
+    pub ground_level_delta: i32,
+}
+
+@derive(Copy)
+pub struct JigsawJunction {
+    pub source_x: i32,
+    pub source_ground_y: i32,
+    pub source_z: i32,
+    pub delta_y: i32,
+    pub dest_proj: i32, // 0=rigid, 1=terrain_matching
+}
+
+pub struct Beardifier {
+    pub kernel: Vec<f32>, // 24*24*24 = 13824
+    pub rigids: Vec<BeardRigid>,
+    pub junctions: Vec<JigsawJunction>,
+    pub has_box: bool,
+    pub affected_box: BoundingBox,
+}
+
+priv fn compute_beard_kernel_val(dx: i32, dy: i32, dz: i32) -> f32 {
+    let dfx = dx.to_f64()
+    let dfy = dy.to_f64() + 0.5
+    let dfz = dz.to_f64()
+    let dist_sq = dfx * dfx + dfy * dfy + dfz * dfz
+    ((-dist_sq / 16.0).exp()).to_f32()
+}
+
+// Exact Mth.fastInvSqrt(double) (IEEE-754 double Quake III bit hack + 1 NR step)
+@overflow(wrap)
+priv fn fast_inv_sqrt(x: f64) -> f64 {
+    let half = 0.5 * x
+    let i = x.to_bits().to_i64()
+    let j = 6910469410427058089i64 - (i >> 1)
+    let y = f64.from_bits(j.to_u64())
+    y * (1.5 - half * y * y)
+}
+
+pub fn Beardifier.new(move rigids: Vec<BeardRigid>, move junctions: Vec<JigsawJunction>, has_box: bool, affected_box: BoundingBox) -> Beardifier {
+    let kernel: Vec<f32> = Vec.with_capacity(13824u64)
+    let zi: i32 = 0
+    while zi < 24 {
+        let xi: i32 = 0
+        while xi < 24 {
+            let yi: i32 = 0
+            while yi < 24 {
+                kernel.push(compute_beard_kernel_val(xi - 12, yi - 12, zi - 12))
+                yi += 1
+            }
+            xi += 1
+        }
+        zi += 1
+    }
+    Beardifier {
+        kernel: kernel,
+        rigids: rigids,
+        junctions: junctions,
+        has_box: has_box,
+        affected_box: affected_box,
+    }
+}
+
+priv fn get_bury_contrib(dx: f32, dy: f32, dz: f32) -> f32 {
+    let dsq = dx * dx + dy * dy + dz * dz
+    if dsq >= 36.0f32 { 0.0f32 } else { 1.0f32 - dsq.sqrt() / 6.0f32 }
+}
+
+priv fn get_beard_contrib(kernel: Vec<f32>, dx: i32, dy: i32, dz: i32, y_to_ground: i32) -> f32 {
+    let xi = dx + 12
+    let yi = dy + 12
+    let zi = dz + 12
+    if xi >= 0 && xi < 24 && yi >= 0 && yi < 24 && zi >= 0 && zi < 24 {
+        let dy_off = y_to_ground.to_f32() + 0.5f32
+        let fdx = dx.to_f32()
+        let fdz = dz.to_f32()
+        let dsq = fdx * fdx + dy_off * dy_off + fdz * fdz
+        let val = -dy_off * fast_inv_sqrt((dsq / 2.0f32).to_f64()).to_f32() / 2.0f32
+        return val * kernel[(zi * 576 + xi * 24 + yi).to_u64()]
+    }
+    0.0f32
+}
+
+pub fn Beardifier.sample_value(b: Beardifier, bx: i32, by: i32, bz: i32) -> f32 {
+    if !b.has_box || !b.affected_box.is_inside(bx, by, bz) { return 0.0f32 }
+    let noise: f32 = 0.0f32
+    let n_r = b.rigids.len()
+    let i: u64 = 0u64
+    while i < n_r {
+        let r = b.rigids[i]
+        let box = r.bb
+        let dxa = box.min_x - bx
+        let dxb = bx - box.max_x
+        let dx = if dxa > dxb { dxa } else { dxb }
+        if dx < 0 { dx = 0 }
+        let dza = box.min_z - bz
+        let dzb = bz - box.max_z
+        let dz = if dza > dzb { dza } else { dzb }
+        if dz < 0 { dz = 0 }
+        let ground_y = box.min_y + r.ground_level_delta
+        let dy_to_ground = by - ground_y
+        let ta = r.terrain_adapt
+        let dy: i32 = 0
+        if ta == 1 || ta == 2 {
+            dy = dy_to_ground
+        } else if ta == 3 {
+            let a = ground_y - by
+            let c = by - box.max_y
+            dy = if a > c { a } else { c }
+            if dy < 0 { dy = 0 }
+        } else if ta == 4 {
+            let a = box.min_y - by
+            let c = by - box.max_y
+            dy = if a > c { a } else { c }
+            if dy < 0 { dy = 0 }
+        }
+        if ta == 1 {
+            noise += get_bury_contrib(dx.to_f32(), dy.to_f32() / 2.0f32, dz.to_f32())
+        } else if ta == 2 || ta == 3 {
+            noise += get_beard_contrib(b.kernel, dx, dy, dz, dy_to_ground) * 0.8f32
+        } else if ta == 4 {
+            noise += get_bury_contrib(dx.to_f32() / 2.0f32, dy.to_f32() / 2.0f32, dz.to_f32() / 2.0f32) * 0.8f32
+        }
+        i += 1u64
+    }
+    let n_j = b.junctions.len()
+    let j: u64 = 0u64
+    while j < n_j {
+        let junc = b.junctions[j]
+        let dx = bx - junc.source_x
+        let dy = by - junc.source_ground_y
+        let dz = bz - junc.source_z
+        noise += get_beard_contrib(b.kernel, dx, dy, dz, dy) * 0.4f32
+        j += 1u64
+    }
+    noise
+}

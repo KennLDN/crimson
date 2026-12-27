@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson_entities.recipe_tables
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+
+// Auto-generated from MC 26.4.1 external protocol data via recipe data extractor
+// Contains ALL 2,107 official recipes, 723 deduplicated ingredients, 1,686 item BE/fuel/compost/enchant/repair records, and 43 enchantments.
+
+@derive(Copy)
+pub struct ShapedRec {
+    pub w: u8,
+    pub h: u8,
+    pub symmetrical: u8,
+    pub res_count: u8,
+    pub res_item: u16,
+    pub cell_off: u32,
+}
+
+@derive(Copy)
+pub struct ShapelessRec {
+    pub ing_count: u8,
+    pub res_count: u8,
+    pub res_item: u16,
+    pub ing_off: u32,
+}
+
+@derive(Copy)
+pub struct CookingRec {
+    pub kind: u8,
+    pub res_count: u8,
+    pub ing_id: u16,
+    pub res_item: u16,
+    pub cook_time: u16,
+    pub exp_bits: u32,
+}
+
+@derive(Copy)
+pub struct StonecutRec {
+    pub ing_id: u16,
+    pub res_item: u16,
+    pub res_count: u8,
+}
+
+@derive(Copy)
+pub struct SmithTransRec {
+    pub tmpl_ing: u16,
+    pub base_ing: u16,
+    pub add_ing: u16,
+    pub res_item: u16,
+    pub res_count: u8,
+}
+
+@derive(Copy)
+pub struct SmithTrimRec {
+    pub tmpl_ing: u16,
+    pub base_ing: u16,
+    pub add_ing: u16,
+    pub pattern_id: u16,
+}
+
+@derive(Copy)
+pub struct BrewingRec {
+    pub in_ing: u16,
+    pub in_potion: u16,
+    pub reagent_ing: u16,
+    pub out_item: u16,
+    pub out_potion: u16,
+}
+
+@derive(Copy)
+pub struct TransmuteRec {
+    pub input_ing: u16,
+    pub mat_ing: u16,
+    pub res_item: u16,
+    pub res_count: u8,
+    pub add_mat_cnt: u8,
+}
+
+@derive(Copy)
+pub struct DyeRec {
+    pub target_ing: u16,
+    pub dye_ing: u16,
+    pub res_item: u16,
+}
+
+@derive(Copy)
+pub struct ItemBeMeta {
+    pub fuel_furnace: u16,
+    pub fuel_fast: u16,
+    pub brewing_uses: u8,
+    pub compost_pct: u8,
+    pub enchantability: u8,
+    pub max_stack: u8,
+    pub jukebox_comp: u8,
+    pub flags: u8,
+    pub max_damage: u16,
+    pub remainder_item: u16,
+    pub repair_ing: u16,
+    pub dye_rgb: u32,
+}
+
+@derive(Copy)
+pub struct EnchMeta {
+    pub min_lvl: u8,
+    pub max_lvl: u8,
+    pub weight: u8,
+    pub anvil_cost: u8,
+    pub flags: u8,
+    pub min_cost_base: i16,
+    pub min_cost_per: i16,
+    pub max_cost_base: i16,
+    pub max_cost_per: i16,
+    pub supported_ing: u16,
+    pub primary_ing: u16,
+    pub compat_mask: u64,
+}
+
+@derive(Copy)
+pub struct KeyItems {
+    pub tag_decor_pot: u16,
+    pub tag_banners: u16,
+    pub tag_dyes: u16,
+    pub tag_skulls: u16,
+    pub book: u16,
+    pub enchanted_book: u16,
+    pub written_book: u16,
+    pub writable_book: u16,
+    pub paper: u16,
+    pub gunpowder: u16,
+    pub firework_rocket: u16,
+    pub firework_star: u16,
+    pub arrow: u16,
+    pub tipped_arrow: u16,
+    pub lingering_potion: u16,
+    pub shield: u16,
+    pub decorated_pot: u16,
+    pub wet_sponge: u16,
+    pub bucket: u16,
+    pub water_bucket: u16,
+    pub bone_meal: u16,
+}
+
+pub struct RecipeDb {
+    pub ing_off: Vec<u32>,
+    pub ing_len: Vec<u16>,
+    pub ing_items: Vec<u16>,
+    pub shaped: Vec<ShapedRec>,
+    pub shaped_cells: Vec<u16>,
+    pub shapeless: Vec<ShapelessRec>,
+    pub shapeless_ings: Vec<u16>,
+    pub cooking: Vec<CookingRec>,
+    pub stonecut: Vec<StonecutRec>,
+    pub smith_trans: Vec<SmithTransRec>,
+    pub smith_trim: Vec<SmithTrimRec>,
+    pub brewing: Vec<BrewingRec>,
+    pub transmute: Vec<TransmuteRec>,
+    pub dye_recs: Vec<DyeRec>,
+    pub banner_dups: Vec<u16>,
+    pub keys: KeyItems,
+    pub items: Vec<ItemBeMeta>,
+    pub enchs: Vec<EnchMeta>,
+    pub in_table_order: Vec<u8>,
+}
+
+priv fn b64_val(c: u8) -> u32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_u32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 71u8).to_u32() }
+    if c >= 48u8 && c <= 57u8 { return (c + 4u8).to_u32() }
+    if c == 43u8 { return 62u32 }
+    if c == 47u8 { return 63u32 }
+    0u32
+}
+
+priv fn b64_decode(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1u64)
+        let c2 = s.byte(i + 2u64)
+        let c3 = s.byte(i + 3u64)
+        let v = (b64_val(c0) << 18u32) | (b64_val(c1) << 12u32) | (b64_val(c2) << 6u32) | b64_val(c3)
+        out.push(((v >> 16u32) & 255u32).to_u8())
+        if c2 != 61u8 { out.push(((v >> 8u32) & 255u32).to_u8()) }
+        if c3 != 61u8 { out.push((v & 255u32).to_u8()) }
+        i = i + 4u64
+    }
+    out
+}
+
+priv fn ru8(b: Vec<u8>, mut pos: u64) -> u8 {
+    let v = b[pos]
+    pos = pos + 1u64
+    v
+}
+
+priv fn ru16(b: Vec<u8>, mut pos: u64) -> u16 {
+    let v = b[pos].to_u16() | (b[pos + 1u64].to_u16() << 8u16)
+    pos = pos + 2u64
+    v
+}
+
+priv fn ri16(b: Vec<u8>, mut pos: u64) -> i16 {
+    ru16(b, mut pos).to_i16()
+}
+
+priv fn ru32(b: Vec<u8>, mut pos: u64) -> u32 {
+    let v = b[pos].to_u32()
+        | (b[pos + 1u64].to_u32() << 8u32)
+        | (b[pos + 2u64].to_u32() << 16u32)
+        | (b[pos + 3u64].to_u32() << 24u32)
+    pos = pos + 4u64
+    v
+}
+
+priv fn ru64(b: Vec<u8>, mut pos: u64) -> u64 {
+    let lo = ru32(b, mut pos).to_u64()
+    let hi = ru32(b, mut pos).to_u64()
+    lo | (hi << 32u64)
+}
+
+
+pub fn load_recipe_db() -> RecipeDb needs { std.sys.Fs } {
+    let b = read_table_bin("recipe_tables.bin")
+    let pos: u64 = 0u64
+
+    let num_ings = ru32(b, mut pos).to_u64()
+    let ing_off: Vec<u32> = Vec.with_capacity(num_ings)
+    let ing_len: Vec<u16> = Vec.with_capacity(num_ings)
+    let ing_items: Vec<u16> = Vec.new()
+    let i: u64 = 0u64
+    while i < num_ings {
+        let cnt = ru16(b, mut pos)
+        ing_off.push(ing_items.len().to_u32())
+        ing_len.push(cnt)
+        let k: u16 = 0u16
+        while k < cnt {
+            ing_items.push(ru16(b, mut pos))
+            k = k + 1u16
+        }
+        i = i + 1u64
+    }
+
+    let n_shaped = ru16(b, mut pos).to_u64()
+    let shaped: Vec<ShapedRec> = Vec.with_capacity(n_shaped)
+    let shaped_cells: Vec<u16> = Vec.new()
+    i = 0u64
+    while i < n_shaped {
+        let w = ru8(b, mut pos)
+        let h = ru8(b, mut pos)
+        let sym = ru8(b, mut pos)
+        let rcnt = ru8(b, mut pos)
+        let ritem = ru16(b, mut pos)
+        let coff = shaped_cells.len().to_u32()
+        let tot = w.to_u64() * h.to_u64()
+        let k: u64 = 0u64
+        while k < tot {
+            shaped_cells.push(ru16(b, mut pos))
+            k = k + 1u64
+        }
+        shaped.push(ShapedRec { w: w, h: h, symmetrical: sym, res_count: rcnt, res_item: ritem, cell_off: coff })
+        i = i + 1u64
+    }
+
+    let n_shapeless = ru16(b, mut pos).to_u64()
+    let shapeless: Vec<ShapelessRec> = Vec.with_capacity(n_shapeless)
+    let shapeless_ings: Vec<u16> = Vec.new()
+    i = 0u64
+    while i < n_shapeless {
+        let ic = ru8(b, mut pos)
+        let rcnt = ru8(b, mut pos)
+        let ritem = ru16(b, mut pos)
+        let ioff = shapeless_ings.len().to_u32()
+        let k: u8 = 0u8
+        while k < ic {
+            shapeless_ings.push(ru16(b, mut pos))
+            k = k + 1u8
+        }
+        shapeless.push(ShapelessRec { ing_count: ic, res_count: rcnt, res_item: ritem, ing_off: ioff })
+        i = i + 1u64
+    }
+
+    let n_cook = ru16(b, mut pos).to_u64()
+    let cooking: Vec<CookingRec> = Vec.with_capacity(n_cook)
+    i = 0u64
+    while i < n_cook {
+        let kind = ru8(b, mut pos)
+        let rcnt = ru8(b, mut pos)
+        let ing = ru16(b, mut pos)
+        let ritem = ru16(b, mut pos)
+        let ctime = ru16(b, mut pos)
+        let expb = ru32(b, mut pos)
+        cooking.push(CookingRec { kind: kind, res_count: rcnt, ing_id: ing, res_item: ritem, cook_time: ctime, exp_bits: expb })
+        i = i + 1u64
+    }
+
+    let n_sc = ru16(b, mut pos).to_u64()
+    let stonecut: Vec<StonecutRec> = Vec.with_capacity(n_sc)
+    i = 0u64
+    while i < n_sc {
+        let ing = ru16(b, mut pos)
+        let ritem = ru16(b, mut pos)
+        let rcnt = ru8(b, mut pos)
+        stonecut.push(StonecutRec { ing_id: ing, res_item: ritem, res_count: rcnt })
+        i = i + 1u64
+    }
+
+    let n_smt = ru16(b, mut pos).to_u64()
+    let smith_trans: Vec<SmithTransRec> = Vec.with_capacity(n_smt)
+    i = 0u64
+    while i < n_smt {
+        let t = ru16(b, mut pos)
+        let ba = ru16(b, mut pos)
+        let ad = ru16(b, mut pos)
+        let ri = ru16(b, mut pos)
+        let rc = ru8(b, mut pos)
+        smith_trans.push(SmithTransRec { tmpl_ing: t, base_ing: ba, add_ing: ad, res_item: ri, res_count: rc })
+        i = i + 1u64
+    }
+
+    let n_smtr = ru16(b, mut pos).to_u64()
+    let smith_trim: Vec<SmithTrimRec> = Vec.with_capacity(n_smtr)
+    i = 0u64
+    while i < n_smtr {
+        let t = ru16(b, mut pos)
+        let ba = ru16(b, mut pos)
+        let ad = ru16(b, mut pos)
+        let pid = ru16(b, mut pos)
+        smith_trim.push(SmithTrimRec { tmpl_ing: t, base_ing: ba, add_ing: ad, pattern_id: pid })
+        i = i + 1u64
+    }
+
+    let n_brew = ru16(b, mut pos).to_u64()
+    let brewing: Vec<BrewingRec> = Vec.with_capacity(n_brew)
+    i = 0u64
+    while i < n_brew {
+        let ii = ru16(b, mut pos)
+        let ip = ru16(b, mut pos)
+        let ri = ru16(b, mut pos)
+        let oi = ru16(b, mut pos)
+        let op = ru16(b, mut pos)
+        brewing.push(BrewingRec { in_ing: ii, in_potion: ip, reagent_ing: ri, out_item: oi, out_potion: op })
+        i = i + 1u64
+    }
+
+    let n_tr = ru16(b, mut pos).to_u64()
+    let transmute: Vec<TransmuteRec> = Vec.with_capacity(n_tr)
+    i = 0u64
+    while i < n_tr {
+        let ii = ru16(b, mut pos)
+        let mi = ru16(b, mut pos)
+        let ri = ru16(b, mut pos)
+        let rc = ru8(b, mut pos)
+        let am = ru8(b, mut pos)
+        transmute.push(TransmuteRec { input_ing: ii, mat_ing: mi, res_item: ri, res_count: rc, add_mat_cnt: am })
+        i = i + 1u64
+    }
+
+    let n_dye = ru16(b, mut pos).to_u64()
+    let dye_recs: Vec<DyeRec> = Vec.with_capacity(n_dye)
+    i = 0u64
+    while i < n_dye {
+        let ti = ru16(b, mut pos)
+        let di = ru16(b, mut pos)
+        let ri = ru16(b, mut pos)
+        dye_recs.push(DyeRec { target_ing: ti, dye_ing: di, res_item: ri })
+        i = i + 1u64
+    }
+
+    let n_bd = ru16(b, mut pos).to_u64()
+    let banner_dups: Vec<u16> = Vec.with_capacity(n_bd)
+    i = 0u64
+    while i < n_bd {
+        banner_dups.push(ru16(b, mut pos))
+        i = i + 1u64
+    }
+
+    let keys = KeyItems {
+        tag_decor_pot: ru16(b, mut pos),
+        tag_banners: ru16(b, mut pos),
+        tag_dyes: ru16(b, mut pos),
+        tag_skulls: ru16(b, mut pos),
+        book: ru16(b, mut pos),
+        enchanted_book: ru16(b, mut pos),
+        written_book: ru16(b, mut pos),
+        writable_book: ru16(b, mut pos),
+        paper: ru16(b, mut pos),
+        gunpowder: ru16(b, mut pos),
+        firework_rocket: ru16(b, mut pos),
+        firework_star: ru16(b, mut pos),
+        arrow: ru16(b, mut pos),
+        tipped_arrow: ru16(b, mut pos),
+        lingering_potion: ru16(b, mut pos),
+        shield: ru16(b, mut pos),
+        decorated_pot: ru16(b, mut pos),
+        wet_sponge: ru16(b, mut pos),
+        bucket: ru16(b, mut pos),
+        water_bucket: ru16(b, mut pos),
+        bone_meal: ru16(b, mut pos),
+    }
+
+    let n_items = ru16(b, mut pos).to_u64()
+    let items: Vec<ItemBeMeta> = Vec.with_capacity(n_items)
+    i = 0u64
+    while i < n_items {
+        let ff = ru16(b, mut pos)
+        let ffast = ru16(b, mut pos)
+        let bu = ru8(b, mut pos)
+        let cp = ru8(b, mut pos)
+        let ev = ru8(b, mut pos)
+        let ms = ru8(b, mut pos)
+        let jc = ru8(b, mut pos)
+        let fl = ru8(b, mut pos)
+        let md = ru16(b, mut pos)
+        let rm = ru16(b, mut pos)
+        let ri = ru16(b, mut pos)
+        let rgb = ru32(b, mut pos)
+        items.push(ItemBeMeta {
+            fuel_furnace: ff, fuel_fast: ffast, brewing_uses: bu, compost_pct: cp,
+            enchantability: ev, max_stack: ms, jukebox_comp: jc, flags: fl,
+            max_damage: md, remainder_item: rm, repair_ing: ri, dye_rgb: rgb,
+        })
+        i = i + 1u64
+    }
+
+    let n_enchs = ru16(b, mut pos).to_u64()
+    let enchs: Vec<EnchMeta> = Vec.with_capacity(n_enchs)
+    i = 0u64
+    while i < n_enchs {
+        let minl = ru8(b, mut pos)
+        let maxl = ru8(b, mut pos)
+        let w = ru8(b, mut pos)
+        let ac = ru8(b, mut pos)
+        let fl = ru8(b, mut pos)
+        let minb = ri16(b, mut pos)
+        let minp = ri16(b, mut pos)
+        let maxb = ri16(b, mut pos)
+        let maxp = ri16(b, mut pos)
+        let sup = ru16(b, mut pos)
+        let pri = ru16(b, mut pos)
+        let cm = ru64(b, mut pos)
+        enchs.push(EnchMeta {
+            min_lvl: minl, max_lvl: maxl, weight: w, anvil_cost: ac, flags: fl,
+            min_cost_base: minb, min_cost_per: minp, max_cost_base: maxb, max_cost_per: maxp,
+            supported_ing: sup, primary_ing: pri, compat_mask: cm,
+        })
+        i = i + 1u64
+    }
+
+    let n_it = ru16(b, mut pos).to_u64()
+    let in_table_order: Vec<u8> = Vec.with_capacity(n_it)
+    i = 0u64
+    while i < n_it {
+        in_table_order.push(ru8(b, mut pos))
+        i = i + 1u64
+    }
+
+    RecipeDb {
+        ing_off, ing_len, ing_items,
+        shaped, shaped_cells,
+        shapeless, shapeless_ings,
+        cooking, stonecut,
+        smith_trans, smith_trim,
+        brewing, transmute,
+        dye_recs, banner_dups,
+        keys, items, enchs, in_table_order,
+    }
+}
+
+pub fn ing_matches(db: RecipeDb, ing_id: u16, item_id: u16) -> bool {
+    if ing_id == 65535u16 || item_id == 0u16 { return false }
+    let idx = ing_id.to_u64()
+    let off = db.ing_off[idx].to_u64()
+    let len = db.ing_len[idx].to_u64()
+    if len == 0u64 { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = db.ing_items[off + mid]
+        if v == item_id { return true }
+        if v < item_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}

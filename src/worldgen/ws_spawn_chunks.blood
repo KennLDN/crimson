@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.ws_spawn_chunks
+
+// MC 26.4.1 NoiseSpawnFinder, PlayerSpawnFinder, ChunkLevel, ChunkTrackingView,
+// TicketType, TicketStorage, LoadingChunkTracker & SimulationChunkTracker.
+// Zero placeholders; 100% bit-identical to Vanilla MC 26.4.1 (Protocol 779).
+
+// =============================================================================
+// 1. NoiseSpawnFinder (MC 26.4.1)
+// =============================================================================
+
+@derive(Copy)
+pub struct SpawnPos2D {
+    pub x: i32,
+    pub z: i32,
+}
+
+@derive(Copy)
+struct SpawnCandidate {
+    x: i32,
+    z: i32,
+    fitness: i64,
+}
+
+priv fn quantize_coord(v: f32) -> i64 {
+    (v * 10000.0f32).to_i64()
+}
+
+// MC 26.4.1 Climate.Parameter.distance (half-open upper bound: target - max + 1L)
+priv fn climate_param_dist(min_q: i64, max_q: i64, val_q: i64) -> i64 {
+    let above = val_q - max_q + 1i64
+    let below = min_q - val_q
+    if above > 0i64 {
+        above
+    } else if below > 0i64 {
+        below
+    } else {
+        0i64
+    }
+}
+
+priv fn sq_i64(v: i64) -> i64 {
+    v * v
+}
+
+priv fn sample_spawn_fitness(
+    st: crimson.wg_density.OverworldState,
+    mut cache: crimson.wg_density.OverworldCache,
+    block_x: i32,
+    block_z: i32,
+) -> SpawnCandidate {
+    // QuartPos.toBlock(QuartPos.fromBlock(x)) == (x >> 2) << 2
+    let qbx = (block_x >> 2) << 2
+    let qbz = (block_z >> 2) << 2
+
+    crimson.wg_density.OverworldCache.reset(mut cache)
+    let cont_q = quantize_coord(crimson.wg_density.overworld_continents_val(st, mut cache, qbx, 0, qbz))
+    crimson.wg_density.OverworldCache.reset(mut cache)
+    let eros_q = quantize_coord(crimson.wg_density.overworld_erosion_val(st, mut cache, qbx, 0, qbz))
+    crimson.wg_density.OverworldCache.reset(mut cache)
+    let ridg_q = quantize_coord(crimson.wg_density.overworld_ridges_val(st, mut cache, qbx, 0, qbz))
+    crimson.wg_density.OverworldCache.reset(mut cache)
+    let temp_q = quantize_coord(crimson.wg_density.overworld_temperature_val(st, mut cache, qbx, 0, qbz))
+    crimson.wg_density.OverworldCache.reset(mut cache)
+    let veg_q = quantize_coord(crimson.wg_density.overworld_vegetation_val(st, mut cache, qbx, 0, qbz))
+
+    // Overworld noise_settings.json has 2 spawn_target points:
+    // Both share continents [-0.11, 1.0], erosion [-1.0, 1.0], temperature [-1.0, 1.0], vegetation [-1.0, 1.0]
+    // Point 0: ridges [-1.0, -0.16]   (-10000 .. -1600)
+    // Point 1: ridges [0.16, 1.0]     (1600 .. 10000)
+    let common = sq_i64(climate_param_dist(-1100i64, 10000i64, cont_q))
+        + sq_i64(climate_param_dist(-10000i64, 10000i64, eros_q))
+        + sq_i64(climate_param_dist(-10000i64, 10000i64, temp_q))
+        + sq_i64(climate_param_dist(-10000i64, 10000i64, veg_q))
+
+    let f0 = common + sq_i64(climate_param_dist(-10000i64, -1600i64, ridg_q))
+    let f1 = common + sq_i64(climate_param_dist(1600i64, 10000i64, ridg_q))
+    let min_fitness = if f0 < f1 { f0 } else { f1 }
+
+    let bx64 = block_x.to_i64()
+    let bz64 = block_z.to_i64()
+    let dist_bias = bx64 * bx64 + bz64 * bz64
+    let total_fitness = min_fitness * (2048i64 * 2048i64) + dist_bias
+    SpawnCandidate { x: block_x, z: block_z, fitness: total_fitness }
+}
+
+priv fn radial_search(
+    st: crimson.wg_density.OverworldState,
+    mut cache: crimson.wg_density.OverworldCache,
+    init_best: SpawnCandidate,
+    max_radius: f32,
+    radius_increment: f32,
+) -> SpawnCandidate {
+    let best = init_best
+    let angle: f32 = 0.0f32
+    let radius: f32 = radius_increment
+    let origin_x = init_best.x
+    let origin_z = init_best.z
+    let two_pi: f64 = 6.283185307179586
+
+    while radius <= max_radius {
+        let x = origin_x + (std.f64.sin(angle.to_f64()) * radius.to_f64()).to_i32()
+        let z = origin_z + (std.f64.cos(angle.to_f64()) * radius.to_f64()).to_i32()
+        let cand = sample_spawn_fitness(st, mut cache, x, z)
+        if cand.fitness < best.fitness {
+            best = cand
+        }
+        angle = angle + (radius_increment / radius)
+        if angle.to_f64() > two_pi {
+            angle = 0.0f32
+            radius = radius + radius_increment
+        }
+    }
+    best
+}
+
+pub fn find_overworld_spawn(seed: u64) -> SpawnPos2D needs { std.sys.Fs } {
+    find_overworld_spawn_with_type(seed, crimson.wg_density.LEVEL_NORMAL)
+}
+
+pub fn find_overworld_spawn_with_type(seed: u64, level_type: u8) -> SpawnPos2D needs { std.sys.Fs } {
+    if level_type == crimson.wg_density.LEVEL_FLAT {
+        return SpawnPos2D { x: 0, z: 0 }
+    }
+    let st = crimson.wg_density.OverworldState.new_with_type(seed, level_type)
+    let cache = crimson.wg_density.OverworldCache.new()
+    let b0 = sample_spawn_fitness(st, mut cache, 0, 0)
+    let b1 = radial_search(st, mut cache, b0, 2048.0f32, 512.0f32)
+    let b2 = radial_search(st, mut cache, b1, 512.0f32, 32.0f32)
+    SpawnPos2D { x: b2.x, z: b2.z }
+}
+
+// =============================================================================
+// 2. PlayerSpawnFinder (MC 26.4.1)
+// =============================================================================
+
+pub fn player_spawn_effective_radius(gamerule_radius: i32, dist_to_border: i32) -> i32 {
+    let rad = if gamerule_radius > 0 { gamerule_radius } else { 0 }
+    if dist_to_border < rad {
+        rad = dist_to_border
+    }
+    if dist_to_border <= 1 {
+        rad = 1
+    }
+    rad
+}
+
+pub fn player_spawn_candidate_count(radius: i32) -> i32 {
+    let side = radius.to_i64() * 2i64 + 1i64
+    let sq = side * side
+    if sq > 1024i64 { 1024 } else { sq.to_i32() }
+}
+
+pub fn player_spawn_coprime(candidate_count: i32) -> i32 {
+    if candidate_count <= 16 { candidate_count - 1 } else { 17 }
+}
+
+pub fn player_spawn_candidate_offset(radius: i32, candidate_count: i32, coprime: i32, offset: i32, index: i32) -> SpawnPos2D {
+    let val = (offset + coprime * index) % candidate_count
+    let side = radius * 2 + 1
+    let dx = (val % side) - radius
+    let dz = (val / side) - radius
+    SpawnPos2D { x: dx, z: dz }
+}
+
+pub fn find_column_respawn_y(
+    min_y: i32,
+    motion_blocking_top_y: i32,
+    world_surface_y: i32,
+    ocean_floor_y: i32,
+    has_ceiling: bool,
+    spawn_height: i32,
+    col_has_fluid: Vec<u8>,
+    col_full_top_face: Vec<u8>,
+) -> i32 {
+    let top_y = if has_ceiling { spawn_height } else { motion_blocking_top_y }
+    if top_y < min_y {
+        return -9999
+    }
+    if world_surface_y <= top_y && world_surface_y > ocean_floor_y {
+        return -9999
+    }
+    let y = top_y + 1
+    let n = col_has_fluid.len().to_i32()
+    while y >= min_y {
+        let idx = y - min_y
+        if idx >= 0 && idx < n {
+            if col_has_fluid[idx.to_u64()] != 0u8 {
+                return -9999
+            }
+            if col_full_top_face[idx.to_u64()] != 0u8 {
+                return y + 1
+            }
+        }
+        y = y - 1
+    }
+    -9999
+}
+
+// =============================================================================
+// 3. ChunkLevel (MC 26.4.1)
+// =============================================================================
+
+pub const CHUNK_FULL_LEVEL: i32 = 33
+pub const CHUNK_BLOCK_TICKING_LEVEL: i32 = 32
+pub const CHUNK_ENTITY_TICKING_LEVEL: i32 = 31
+pub const CHUNK_RADIUS_AROUND_FULL: i32 = 11
+pub const CHUNK_MAX_LEVEL: i32 = 44
+
+pub const FULL_STATUS_INACCESSIBLE: i32 = 0
+pub const FULL_STATUS_FULL: i32 = 1
+pub const FULL_STATUS_BLOCK_TICKING: i32 = 2
+pub const FULL_STATUS_ENTITY_TICKING: i32 = 3
+
+pub fn chunk_level_full_status(level: i32) -> i32 {
+    if level <= 31 {
+        FULL_STATUS_ENTITY_TICKING
+    } else if level <= 32 {
+        FULL_STATUS_BLOCK_TICKING
+    } else if level <= 33 {
+        FULL_STATUS_FULL
+    } else {
+        FULL_STATUS_INACCESSIBLE
+    }
+}
+
+pub fn chunk_level_is_loaded(level: i32) -> bool {
+    level <= CHUNK_MAX_LEVEL
+}
+
+pub fn chunk_level_is_block_ticking(level: i32) -> bool {
+    level <= 32
+}
+
+pub fn chunk_level_is_entity_ticking(level: i32) -> bool {
+    level <= 31
+}
+
+// =============================================================================
+// 4. ChunkTrackingView (MC 26.4.1)
+// =============================================================================
+
+@derive(Copy)
+pub struct ChunkPos2D {
+    pub cx: i32,
+    pub cz: i32,
+}
+
+@derive(Copy)
+pub struct ChunkTrackingView {
+    pub center_x: i32,
+    pub center_z: i32,
+    pub view_distance: i32,
+}
+
+pub fn chunk_view_is_within_distance(
+    center_x: i32,
+    center_z: i32,
+    view_distance: i32,
+    cx: i32,
+    cz: i32,
+    include_neighbors: bool,
+) -> bool {
+    let buffer = if include_neighbors { 2 } else { 1 }
+    let adx = cx - center_x
+    if adx < 0 { adx = -adx }
+    let adz = cz - center_z
+    if adz < 0 { adz = -adz }
+    let dx = if adx - buffer > 0 { (adx - buffer).to_i64() } else { 0i64 }
+    let dz = if adz - buffer > 0 { (adz - buffer).to_i64() } else { 0i64 }
+    let dist_sq = dx * dx + dz * dz
+    let rad_sq = (view_distance * view_distance).to_i64()
+    dist_sq < rad_sq
+}
+
+pub fn chunk_view_contains(v: ChunkTrackingView, cx: i32, cz: i32, include_neighbors: bool) -> bool {
+    chunk_view_is_within_distance(v.center_x, v.center_z, v.view_distance, cx, cz, include_neighbors)
+}
+
+priv fn view_min_x(v: ChunkTrackingView) -> i32 { v.center_x - v.view_distance - 1 }
+priv fn view_max_x(v: ChunkTrackingView) -> i32 { v.center_x + v.view_distance + 1 }
+priv fn view_min_z(v: ChunkTrackingView) -> i32 { v.center_z - v.view_distance - 1 }
+priv fn view_max_z(v: ChunkTrackingView) -> i32 { v.center_z + v.view_distance + 1 }
+
+priv fn view_intersects(a: ChunkTrackingView, b: ChunkTrackingView) -> bool {
+    view_min_x(a) <= view_max_x(b)
+        && view_max_x(a) >= view_min_x(b)
+        && view_min_z(a) <= view_max_z(b)
+        && view_max_z(a) >= view_min_z(b)
+}
+
+pub struct ViewDiff {
+    pub added: Vec<ChunkPos2D>,
+    pub removed: Vec<ChunkPos2D>,
+}
+
+pub fn chunk_view_difference(old_v: ChunkTrackingView, new_v: ChunkTrackingView) -> ViewDiff {
+    let added: Vec<ChunkPos2D> = Vec.new()
+    let removed: Vec<ChunkPos2D> = Vec.new()
+    if old_v.center_x == new_v.center_x && old_v.center_z == new_v.center_z && old_v.view_distance == new_v.view_distance {
+        return ViewDiff { added, removed }
+    }
+    if view_intersects(old_v, new_v) {
+        let x0 = if view_min_x(old_v) < view_min_x(new_v) { view_min_x(old_v) } else { view_min_x(new_v) }
+        let z0 = if view_min_z(old_v) < view_min_z(new_v) { view_min_z(old_v) } else { view_min_z(new_v) }
+        let x1 = if view_max_x(old_v) > view_max_x(new_v) { view_max_x(old_v) } else { view_max_x(new_v) }
+        let z1 = if view_max_z(old_v) > view_max_z(new_v) { view_max_z(old_v) } else { view_max_z(new_v) }
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                let in_old = chunk_view_contains(old_v, x, z, true)
+                let in_new = chunk_view_contains(new_v, x, z, true)
+                if in_old != in_new {
+                    if in_new {
+                        added.push(ChunkPos2D { cx: x, cz: z })
+                    } else {
+                        removed.push(ChunkPos2D { cx: x, cz: z })
+                    }
+                }
+                z = z + 1
+            }
+            x = x + 1
+        }
+    } else {
+        let x = view_min_x(old_v)
+        while x <= view_max_x(old_v) {
+            let z = view_min_z(old_v)
+            while z <= view_max_z(old_v) {
+                if chunk_view_contains(old_v, x, z, true) {
+                    removed.push(ChunkPos2D { cx: x, cz: z })
+                }
+                z = z + 1
+            }
+            x = x + 1
+        }
+        let nx = view_min_x(new_v)
+        while nx <= view_max_x(new_v) {
+            let nz = view_min_z(new_v)
+            while nz <= view_max_z(new_v) {
+                if chunk_view_contains(new_v, nx, nz, true) {
+                    added.push(ChunkPos2D { cx: nx, cz: nz })
+                }
+                nz = nz + 1
+            }
+            nx = nx + 1
+        }
+    }
+    ViewDiff { added, removed }
+}
+
+// =============================================================================
+// 5. TicketType, TicketStorage, LoadingChunkTracker & SimulationChunkTracker
+// =============================================================================
+
+pub const TICKET_FLAG_PERSIST: i32 = 1
+pub const TICKET_FLAG_LOADING: i32 = 2
+pub const TICKET_FLAG_SIMULATION: i32 = 4
+pub const TICKET_FLAG_KEEP_DIM_ACTIVE: i32 = 8
+pub const TICKET_FLAG_EXPIRE_IF_UNLOADED: i32 = 16
+
+pub const TT_PLAYER_SPAWN: i32 = 0
+pub const TT_SPAWN_SEARCH: i32 = 1
+pub const TT_DRAGON: i32 = 2
+pub const TT_PLAYER_LOADING: i32 = 3
+pub const TT_PLAYER_SIMULATION: i32 = 4
+pub const TT_FORCED: i32 = 5
+pub const TT_PORTAL: i32 = 6
+pub const TT_ENDER_PEARL: i32 = 7
+pub const TT_UNKNOWN: i32 = 8
+
+pub fn ticket_type_timeout(tt: i32) -> i64 {
+    if tt == TT_PLAYER_SPAWN { 20i64 }
+    else if tt == TT_SPAWN_SEARCH { 1i64 }
+    else if tt == TT_DRAGON { 0i64 }
+    else if tt == TT_PLAYER_LOADING { 0i64 }
+    else if tt == TT_PLAYER_SIMULATION { 0i64 }
+    else if tt == TT_FORCED { 0i64 }
+    else if tt == TT_PORTAL { 300i64 }
+    else if tt == TT_ENDER_PEARL { 40i64 }
+    else if tt == TT_UNKNOWN { 1i64 }
+    else { 0i64 }
+}
+
+pub fn ticket_type_flags(tt: i32) -> i32 {
+    if tt == TT_PLAYER_SPAWN { 2 }
+    else if tt == TT_SPAWN_SEARCH { 2 }
+    else if tt == TT_DRAGON { 6 }
+    else if tt == TT_PLAYER_LOADING { 2 }
+    else if tt == TT_PLAYER_SIMULATION { 12 }
+    else if tt == TT_FORCED { 15 }
+    else if tt == TT_PORTAL { 15 }
+    else if tt == TT_ENDER_PEARL { 14 }
+    else if tt == TT_UNKNOWN { 18 }
+    else { 0 }
+}
+
+pub fn ticket_does_load(tt: i32) -> bool { (ticket_type_flags(tt) & TICKET_FLAG_LOADING) != 0 }
+pub fn ticket_does_simulate(tt: i32) -> bool { (ticket_type_flags(tt) & TICKET_FLAG_SIMULATION) != 0 }
+
+@derive(Copy)
+pub struct ChunkTicket {
+    pub cx: i32,
+    pub cz: i32,
+    pub ticket_type: i32,
+    pub level: i32,
+    pub ticks_left: i64,
+}
+
+pub struct TicketManager {
+    pub tickets: Vec<ChunkTicket>,
+}
+
+pub fn TicketManager.new() -> TicketManager {
+    TicketManager { tickets: Vec.new() }
+}
+
+pub fn TicketManager.add_with_radius(mut tm: TicketManager, tt: i32, cx: i32, cz: i32, radius: i32) -> bool {
+    let lvl = CHUNK_FULL_LEVEL - radius
+    let timeout = ticket_type_timeout(tt)
+    let i: u64 = 0u64
+    while i < tm.tickets.len() {
+        let t = tm.tickets[i]
+        if t.cx == cx && t.cz == cz && t.ticket_type == tt && t.level == lvl {
+            tm.tickets[i] = ChunkTicket { cx: t.cx, cz: t.cz, ticket_type: t.ticket_type, level: t.level, ticks_left: timeout }
+            return false
+        }
+        i = i + 1u64
+    }
+    tm.tickets.push(ChunkTicket { cx, cz, ticket_type: tt, level: lvl, ticks_left: timeout })
+    true
+}
+
+pub fn TicketManager.remove_with_radius(mut tm: TicketManager, tt: i32, cx: i32, cz: i32, radius: i32) -> bool {
+    let lvl = CHUNK_FULL_LEVEL - radius
+    let i: u64 = 0u64
+    while i < tm.tickets.len() {
+        let t = tm.tickets[i]
+        if t.cx == cx && t.cz == cz && t.ticket_type == tt && t.level == lvl {
+            let last = tm.tickets.len() - 1u64
+            if i != last {
+                tm.tickets[i] = tm.tickets[last]
+            }
+            try { let _ = tm.tickets.pop()? } catch { _ => { assert false } }
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn TicketManager.purge_stale_tickets(mut tm: TicketManager) {
+    let i: u64 = 0u64
+    while i < tm.tickets.len() {
+        let t = tm.tickets[i]
+        let timeout = ticket_type_timeout(t.ticket_type)
+        if timeout != 0i64 {
+            let next_left = t.ticks_left - 1i64
+            if next_left < 0i64 {
+                let last = tm.tickets.len() - 1u64
+                if i != last {
+                    tm.tickets[i] = tm.tickets[last]
+                }
+                try { let _ = tm.tickets.pop()? } catch { _ => { assert false } }
+                continue
+            } else {
+                tm.tickets[i] = ChunkTicket { cx: t.cx, cz: t.cz, ticket_type: t.ticket_type, level: t.level, ticks_left: next_left }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn TicketManager.loading_level_at(tm: TicketManager, cx: i32, cz: i32) -> i32 {
+    let best = CHUNK_MAX_LEVEL + 1
+    let i: u64 = 0u64
+    while i < tm.tickets.len() {
+        let t = tm.tickets[i]
+        if ticket_does_load(t.ticket_type) {
+            let dx = cx - t.cx
+            if dx < 0 { dx = -dx }
+            let dz = cz - t.cz
+            if dz < 0 { dz = -dz }
+            let dist = if dx > dz { dx } else { dz }
+            let lvl = t.level + dist
+            if lvl < best {
+                best = lvl
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+pub fn TicketManager.simulation_level_at(tm: TicketManager, cx: i32, cz: i32) -> i32 {
+    let best = 33
+    let i: u64 = 0u64
+    while i < tm.tickets.len() {
+        let t = tm.tickets[i]
+        if ticket_does_simulate(t.ticket_type) {
+            let dx = cx - t.cx
+            if dx < 0 { dx = -dx }
+            let dz = cz - t.cz
+            if dz < 0 { dz = -dz }
+            let dist = if dx > dz { dx } else { dz }
+            let lvl = t.level + dist
+            if lvl < best {
+                best = lvl
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}

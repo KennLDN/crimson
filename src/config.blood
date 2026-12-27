@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.config
+
+pub struct ServerConfig {
+    pub port: u16,
+    pub max_players: i32,
+    pub view_distance: i32,
+    pub sim_distance: i32,
+    pub compression_threshold: i32,
+    pub seed: u64,
+    pub default_gamemode: i32,
+    pub difficulty: i32,
+    pub online_mode: bool,
+    pub encrypt_no_auth: bool,
+    pub enable_rcon: bool,
+    pub rcon_port: u16,
+    pub rcon_password: str,
+    pub enable_query: bool,
+    pub query_port: u16,
+    pub session_server_url: str,
+    pub tab_header: str,
+    pub tab_footer: str,
+    pub motd: str,
+    pub world_dir: str,
+    pub velocity_forwarding: bool,
+    pub velocity_secret: str,
+    pub bungeecord: bool,
+    pub resource_pack: str,
+    pub resource_pack_sha1: str,
+    pub resource_pack_prompt: str,
+    pub require_resource_pack: bool,
+    pub enforce_secure_profile: bool,
+    pub metrics_port: u16,
+    pub level_type: u8,
+    pub gate_secret: str,
+}
+
+pub fn ServerConfig.defaults() -> ServerConfig {
+    ServerConfig {
+        port: 25565u16,
+        max_players: 1000,
+        view_distance: 10,
+        sim_distance: 10,
+        compression_threshold: crimson.proto.COMPRESSION_THRESHOLD,
+        seed: 12345u64,
+        default_gamemode: 0,
+        difficulty: 2,
+        online_mode: false,
+        encrypt_no_auth: false,
+        enable_rcon: false,
+        rcon_port: 25575u16,
+        rcon_password: "",
+        enable_query: false,
+        query_port: 25565u16,
+        session_server_url: "https://sessionserver.upstream.com/session/minecraft/hasJoined",
+        tab_header: "",
+        tab_footer: "",
+        motd: "Crimson — Blood MC 26.4.1 Server",
+        world_dir: "world",
+        velocity_forwarding: false,
+        velocity_secret: "",
+        bungeecord: false,
+        resource_pack: "",
+        resource_pack_sha1: "",
+        resource_pack_prompt: "",
+        require_resource_pack: false,
+        enforce_secure_profile: false,
+        metrics_port: 0u16,
+        level_type: crimson.wg_density.LEVEL_NORMAL,
+        gate_secret: "",
+    }
+}
+
+pub fn parse_level_type(v: str) -> u8 {
+    // Handle optional "minecraft:" prefix and case variations
+    if v == "amplified" || v == "AMPLIFIED" || v == "minecraft:amplified" || v == "minecraft\\:amplified" {
+        return crimson.wg_density.LEVEL_AMPLIFIED
+    }
+    if v == "large_biomes" || v == "largebiomes" || v == "largeBiomes" || v == "LARGEBIOMES" || v == "minecraft:large_biomes" || v == "minecraft\\:large_biomes" {
+        return crimson.wg_density.LEVEL_LARGE_BIOMES
+    }
+    if v == "flat" || v == "FLAT" || v == "superflat" || v == "minecraft:flat" || v == "minecraft\\:flat" {
+        return crimson.wg_density.LEVEL_FLAT
+    }
+    crimson.wg_density.LEVEL_NORMAL
+}
+
+pub fn level_type_name(lt: u8) -> str {
+    if lt == crimson.wg_density.LEVEL_AMPLIFIED { "amplified" }
+    else if lt == crimson.wg_density.LEVEL_LARGE_BIOMES { "large_biomes" }
+    else if lt == crimson.wg_density.LEVEL_FLAT { "flat" }
+    else { "normal" }
+}
+
+priv fn parse_bool_val(v: str, fallback: bool) -> bool {
+    if v == "true" || v == "1" { return true }
+    if v == "false" || v == "0" { return false }
+    fallback
+}
+
+priv fn parse_gamemode_val(v: str) -> i32 {
+    if v == "creative" || v == "1" { return 1 }
+    if v == "adventure" || v == "2" { return 2 }
+    if v == "spectator" || v == "3" { return 3 }
+    0
+}
+
+priv fn parse_difficulty_val(v: str) -> i32 {
+    if v == "peaceful" || v == "0" { return 0 }
+    if v == "easy" || v == "1" { return 1 }
+    if v == "hard" || v == "3" { return 3 }
+    2
+}
+
+@overflow(wrap)
+priv fn hash_seed_str(s: str) -> u64 {
+    let h: i32 = 0
+    for i in 0..s.len() {
+        h = h * 31 + s.byte(i).to_i32()
+    }
+    h.to_i64().to_u64()
+}
+
+pub fn ServerConfig.load(path: str) -> ServerConfig needs { std.sys.Fs, std.sys.Env } {
+    let cfg = ServerConfig.defaults()
+    let raw = std.bytes.Bytes.with_capacity(2048)
+    let read_ok = try {
+        let _ = std.sys.Fs.read_into(path, mut raw)?
+        true
+    } catch { _ => false }
+
+    if read_ok {
+        let text = std.text.from_utf8_slice(raw.view_of()) ?? ""
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.len() == 0 || line.starts_with("#") { continue }
+            let parts = line.split("=")
+            if parts.len() < 2 { continue }
+            let key = parts[0].trim()
+            let val = parts[1].trim()
+            if key == "server-port" {
+                let p = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                if p > 0 && p <= 65535 { cfg.port = p.to_u16() }
+            } else if key == "max-players" {
+                let m = try { std.num.parse_i64(val)?.to_i32() } catch { _ => cfg.max_players }
+                if m >= 1 && m <= 100000 { cfg.max_players = m }
+            } else if key == "view-distance" {
+                let vd = try { std.num.parse_i64(val)?.to_i32() } catch { _ => cfg.view_distance }
+                if vd >= 2 && vd <= 32 { cfg.view_distance = vd }
+            } else if key == "simulation-distance" {
+                let sd = try { std.num.parse_i64(val)?.to_i32() } catch { _ => cfg.sim_distance }
+                if sd >= 2 && sd <= 32 { cfg.sim_distance = sd }
+            } else if key == "network-compression-threshold" {
+                let thr = try { std.num.parse_i64(val)?.to_i32() } catch { _ => cfg.compression_threshold }
+                cfg.compression_threshold = thr
+            } else if key == "level-seed" && val.len() > 0 {
+                let parsed = try {
+                    std.num.parse_i64(val)?.to_u64()
+                } catch { _ => hash_seed_str(val) }
+                cfg.seed = parsed
+            } else if key == "gamemode" {
+                cfg.default_gamemode = parse_gamemode_val(val)
+            } else if key == "difficulty" {
+                cfg.difficulty = parse_difficulty_val(val)
+            } else if key == "online-mode" {
+                cfg.online_mode = parse_bool_val(val, false)
+            } else if key == "enable-rcon" {
+                cfg.enable_rcon = parse_bool_val(val, false)
+            } else if key == "rcon.port" {
+                let rp = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                if rp > 0 && rp <= 65535 { cfg.rcon_port = rp.to_u16() }
+            } else if key == "rcon.password" {
+                cfg.rcon_password = val
+            } else if key == "enable-query" {
+                cfg.enable_query = parse_bool_val(val, false)
+            } else if key == "query.port" {
+                let qp = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                if qp > 0 && qp <= 65535 { cfg.query_port = qp.to_u16() }
+            } else if key == "session-server-url" && val.len() > 0 {
+                cfg.session_server_url = val
+            } else if key == "tab-header" {
+                cfg.tab_header = val
+            } else if key == "tab-footer" {
+                cfg.tab_footer = val
+            } else if key == "motd" && val.len() > 0 {
+                cfg.motd = val
+            } else if key == "velocity-forwarding" {
+                cfg.velocity_forwarding = parse_bool_val(val, cfg.velocity_forwarding)
+            } else if key == "velocity-secret" {
+                cfg.velocity_secret = val
+            } else if key == "bungeecord" {
+                cfg.bungeecord = parse_bool_val(val, cfg.bungeecord)
+            } else if key == "resource-pack" {
+                cfg.resource_pack = val
+            } else if key == "resource-pack-sha1" {
+                cfg.resource_pack_sha1 = val
+            } else if key == "resource-pack-prompt" {
+                cfg.resource_pack_prompt = val
+            } else if key == "require-resource-pack" {
+                cfg.require_resource_pack = parse_bool_val(val, cfg.require_resource_pack)
+            } else if key == "enforce-secure-profile" {
+                cfg.enforce_secure_profile = parse_bool_val(val, cfg.enforce_secure_profile)
+            } else if key == "metrics-port" {
+                let mp = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                if mp <= 65535 { cfg.metrics_port = mp.to_u16() }
+            } else if key == "level-name" && val.len() > 0 {
+                cfg.world_dir = val
+            } else if key == "level-type" && val.len() > 0 {
+                cfg.level_type = parse_level_type(val)
+            }
+        }
+    }
+
+    // Env var overrides (convenient for benchmarks & testing)
+    let env_port = std.sys.Env.var("PORT") ?? ""
+    if env_port.len() > 0 {
+        let p = try { std.num.parse_u64(env_port)? } catch { _ => 0u64 }
+        if p > 0 && p <= 65535 { cfg.port = p.to_u16() }
+    }
+    let env_vd = std.sys.Env.var("VIEW_DISTANCE") ?? ""
+    if env_vd.len() > 0 {
+        let vd = try { std.num.parse_i64(env_vd)?.to_i32() } catch { _ => 0 }
+        if vd >= 2 && vd <= 32 { cfg.view_distance = vd }
+    }
+    let env_om = std.sys.Env.var("ONLINE_MODE") ?? ""
+    if env_om.len() > 0 { cfg.online_mode = parse_bool_val(env_om, cfg.online_mode) }
+    let env_ena = std.sys.Env.var("ENCRYPT_NO_AUTH") ?? ""
+    if env_ena.len() > 0 { cfg.encrypt_no_auth = parse_bool_val(env_ena, false) }
+    let env_rp = std.sys.Env.var("RCON_PORT") ?? ""
+    if env_rp.len() > 0 {
+        let rp = try { std.num.parse_u64(env_rp)? } catch { _ => 0u64 }
+        if rp > 0 && rp <= 65535 { cfg.rcon_port = rp.to_u16(); cfg.enable_rcon = true }
+    }
+    let env_rpw = std.sys.Env.var("RCON_PASSWORD") ?? ""
+    if env_rpw.len() > 0 { cfg.rcon_password = env_rpw; cfg.enable_rcon = true }
+    let env_qp = std.sys.Env.var("QUERY_PORT") ?? ""
+    if env_qp.len() > 0 {
+        let qp = try { std.num.parse_u64(env_qp)? } catch { _ => 0u64 }
+        if qp > 0 && qp <= 65535 { cfg.query_port = qp.to_u16(); cfg.enable_query = true }
+    }
+    let env_ssu = std.sys.Env.var("SESSION_SERVER_URL") ?? ""
+    if env_ssu.len() > 0 { cfg.session_server_url = env_ssu }
+    let env_th = std.sys.Env.var("TAB_HEADER") ?? ""
+    if env_th.len() > 0 { cfg.tab_header = env_th }
+    let env_tf = std.sys.Env.var("TAB_FOOTER") ?? ""
+    if env_tf.len() > 0 { cfg.tab_footer = env_tf }
+    let env_wd = std.sys.Env.var("CRIMSON_WORLD_DIR") ?? ""
+    if env_wd.len() > 0 { cfg.world_dir = env_wd }
+    let env_cp = std.sys.Env.var("CRIMSON_PORT") ?? ""
+    if env_cp.len() > 0 {
+        let pv = try { std.num.parse_u64(env_cp)? } catch { _ => 0u64 }
+        if pv > 0 && pv <= 65535 { cfg.port = pv.to_u16() }
+    }
+    let env_mp = std.sys.Env.var("CRIMSON_METRICS_PORT") ?? ""
+    if env_mp.len() > 0 {
+        let mpv = try { std.num.parse_u64(env_mp)? } catch { _ => 0u64 }
+        if mpv <= 65535 { cfg.metrics_port = mpv.to_u16() }
+    }
+    let env_lt = std.sys.Env.var("LEVEL_TYPE") ?? ""
+    if env_lt.len() > 0 { cfg.level_type = parse_level_type(env_lt) }
+    let env_clt = std.sys.Env.var("CRIMSON_LEVEL_TYPE") ?? ""
+    if env_clt.len() > 0 { cfg.level_type = parse_level_type(env_clt) }
+    let env_gs = std.sys.Env.var("CRIMSON_GATE_SECRET") ?? ""
+    if env_gs.len() > 0 { cfg.gate_secret = env_gs }
+    cfg
+}
+
+test "server config defaults and seed hash" {
+    let d = ServerConfig.defaults()
+    assert d.port == 25565u16
+    assert d.view_distance == 10
+    assert d.compression_threshold == 256
+    assert hash_seed_str("crimson") != 0u64
+}

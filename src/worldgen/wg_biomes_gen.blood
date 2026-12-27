@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.wg_biomes
+
+// Exact sorted MC 26.4.1 biome IDs (0..67)
+pub const BIOME_BADLANDS: u16 = 0u16
+pub const BIOME_BAMBOO_JUNGLE: u16 = 1u16
+pub const BIOME_BASALT_DELTAS: u16 = 2u16
+pub const BIOME_BEACH: u16 = 3u16
+pub const BIOME_BIRCH_FOREST: u16 = 4u16
+pub const BIOME_CHERRY_GROVE: u16 = 5u16
+pub const BIOME_COLD_OCEAN: u16 = 6u16
+pub const BIOME_CRIMSON_FOREST: u16 = 7u16
+pub const BIOME_DAPPLED_FOREST: u16 = 8u16
+pub const BIOME_DARK_FOREST: u16 = 9u16
+pub const BIOME_DEEP_COLD_OCEAN: u16 = 10u16
+pub const BIOME_DEEP_DARK: u16 = 11u16
+pub const BIOME_DEEP_FROZEN_OCEAN: u16 = 12u16
+pub const BIOME_DEEP_LUKEWARM_OCEAN: u16 = 13u16
+pub const BIOME_DEEP_OCEAN: u16 = 14u16
+pub const BIOME_DESERT: u16 = 15u16
+pub const BIOME_DRIPSTONE_CAVES: u16 = 16u16
+pub const BIOME_END_BARRENS: u16 = 17u16
+pub const BIOME_END_HIGHLANDS: u16 = 18u16
+pub const BIOME_END_MIDLANDS: u16 = 19u16
+pub const BIOME_ERODED_BADLANDS: u16 = 20u16
+pub const BIOME_FLOWER_FOREST: u16 = 21u16
+pub const BIOME_FOREST: u16 = 22u16
+pub const BIOME_FROZEN_OCEAN: u16 = 23u16
+pub const BIOME_FROZEN_PEAKS: u16 = 24u16
+pub const BIOME_FROZEN_RIVER: u16 = 25u16
+pub const BIOME_GROVE: u16 = 26u16
+pub const BIOME_ICE_CAVES: u16 = 27u16
+pub const BIOME_ICE_SPIKES: u16 = 28u16
+pub const BIOME_JAGGED_PEAKS: u16 = 29u16
+pub const BIOME_JUNGLE: u16 = 30u16
+pub const BIOME_LUKEWARM_OCEAN: u16 = 31u16
+pub const BIOME_LUSH_CAVES: u16 = 32u16
+pub const BIOME_MANGROVE_SWAMP: u16 = 33u16
+pub const BIOME_MEADOW: u16 = 34u16
+pub const BIOME_MUSHROOM_FIELDS: u16 = 35u16
+pub const BIOME_NETHER_WASTES: u16 = 36u16
+pub const BIOME_OCEAN: u16 = 37u16
+pub const BIOME_OLD_GROWTH_BIRCH_FOREST: u16 = 38u16
+pub const BIOME_OLD_GROWTH_PINE_TAIGA: u16 = 39u16
+pub const BIOME_OLD_GROWTH_SPRUCE_TAIGA: u16 = 40u16
+pub const BIOME_PALE_GARDEN: u16 = 41u16
+pub const BIOME_PLAINS: u16 = 42u16
+pub const BIOME_RIVER: u16 = 43u16
+pub const BIOME_SAVANNA: u16 = 44u16
+pub const BIOME_SAVANNA_PLATEAU: u16 = 45u16
+pub const BIOME_SMALL_END_ISLANDS: u16 = 46u16
+pub const BIOME_SNOWY_BEACH: u16 = 47u16
+pub const BIOME_SNOWY_PLAINS: u16 = 48u16
+pub const BIOME_SNOWY_SLOPES: u16 = 49u16
+pub const BIOME_SNOWY_TAIGA: u16 = 50u16
+pub const BIOME_SOUL_SAND_VALLEY: u16 = 51u16
+pub const BIOME_SPARSE_JUNGLE: u16 = 52u16
+pub const BIOME_STONY_PEAKS: u16 = 53u16
+pub const BIOME_STONY_SHORE: u16 = 54u16
+pub const BIOME_SULFUR_CAVES: u16 = 55u16
+pub const BIOME_SUNFLOWER_PLAINS: u16 = 56u16
+pub const BIOME_SWAMP: u16 = 57u16
+pub const BIOME_TAIGA: u16 = 58u16
+pub const BIOME_THE_END: u16 = 59u16
+pub const BIOME_THE_VOID: u16 = 60u16
+pub const BIOME_WARM_OCEAN: u16 = 61u16
+pub const BIOME_WARPED_FOREST: u16 = 62u16
+pub const BIOME_WINDSWEPT_FOREST: u16 = 63u16
+pub const BIOME_WINDSWEPT_GRAVELLY_HILLS: u16 = 64u16
+pub const BIOME_WINDSWEPT_HILLS: u16 = 65u16
+pub const BIOME_WINDSWEPT_SAVANNA: u16 = 66u16
+pub const BIOME_WOODED_BADLANDS: u16 = 67u16
+
+pub const BIOME_BASE_TEMP: [f32; 68] = [
+    2.0f32, 0.949999988079071f32, 2.0f32, 0.800000011920929f32, 0.6000000238418579f32, 0.5f32, 0.5f32, 2.0f32, 0.6000000238418579f32, 0.699999988079071f32, 0.5f32, 0.800000011920929f32, 0.5f32, 0.5f32, 0.5f32, 2.0f32, 0.800000011920929f32, 0.5f32, 0.5f32, 0.5f32, 2.0f32, 0.699999988079071f32, 0.699999988079071f32, 0.0f32, -0.699999988079071f32, 0.0f32, -0.20000000298023224f32, 0.0f32, 0.0f32, -0.699999988079071f32, 0.949999988079071f32, 0.5f32, 0.5f32, 0.800000011920929f32, 0.5f32, 0.8999999761581421f32, 2.0f32, 0.5f32, 0.6000000238418579f32, 0.30000001192092896f32, 0.25f32, 0.699999988079071f32, 0.800000011920929f32, 0.5f32, 2.0f32, 2.0f32, 0.5f32, 0.05000000074505806f32, 0.0f32, -0.30000001192092896f32, -0.5f32, 2.0f32, 0.949999988079071f32, 1.0f32, 0.20000000298023224f32, 0.800000011920929f32, 0.800000011920929f32, 0.800000011920929f32, 0.25f32, 0.5f32, 0.5f32, 0.5f32, 2.0f32, 0.20000000298023224f32, 0.20000000298023224f32, 0.20000000298023224f32, 2.0f32, 2.0f32,
+]
+pub const BIOME_IS_FROZEN: [bool; 68] = [
+    false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+]
+pub const BIOME_CARVER_COUNT: [u8; 68] = [
+    3u8, 3u8, 1u8, 3u8, 3u8, 3u8, 3u8, 1u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 0u8, 0u8, 0u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 1u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 0u8, 3u8, 3u8, 3u8, 3u8, 1u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 0u8, 0u8, 3u8, 1u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+]
+pub const BIOME_CARVERS: [u8; 204] = [
+    0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 3u8, 255u8, 255u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 3u8, 255u8, 255u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 3u8, 255u8, 255u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 255u8, 255u8, 255u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 3u8, 255u8, 255u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 1u8, 2u8, 3u8, 255u8, 255u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8,
+]
+
+
+pub struct RTree {
+    pub mins: Vec<i32>,  // n * 7
+    pub maxs: Vec<i32>,  // n * 7
+    pub a: Vec<i32>,     // child_start or -1 if leaf
+    pub b: Vec<i32>,     // child_end or biome_id if leaf
+}
+
+pub struct BiomeTables {
+    pub ow: RTree,
+    pub ne: RTree,
+    pub temp_noise: SimplexTemp,
+    pub frozen_s0: SimplexTemp,
+    pub frozen_s1: SimplexTemp,
+    pub frozen_s2: SimplexTemp,
+    pub info_noise: SimplexTemp,
+}
+
+priv fn read_i32_le(sl: [u8], off: u64) -> i32 {
+    let b0 = sl[off].to_u32()
+    let b1 = sl[off + 1].to_u32()
+    let b2 = sl[off + 2].to_u32()
+    let b3 = sl[off + 3].to_u32()
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_i32()
+}
+
+priv fn load_one_rtree(sl: [u8], mut off: u64) -> RTree {
+    let n = read_i32_le(sl, off).to_u64()
+    off += 4
+    let mins: Vec<i32> = Vec.new()
+    let maxs: Vec<i32> = Vec.new()
+    let a: Vec<i32> = Vec.new()
+    let b: Vec<i32> = Vec.new()
+    for _ in 0..n {
+        for _ in 0..7u64 { mins.push(read_i32_le(sl, off)); off += 4 }
+        for _ in 0..7u64 { maxs.push(read_i32_le(sl, off)); off += 4 }
+        a.push(read_i32_le(sl, off)); off += 4
+        b.push(read_i32_le(sl, off)); off += 4
+    }
+    RTree { mins: mins, maxs: maxs, a: a, b: b }
+}
+
+pub fn BiomeTables.load(path: str) -> BiomeTables needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    try { let _ = std.sys.Fs.read_into(path, mut raw)? } catch { _ => { assert false } }
+    let sl = raw.view_of()
+    let off = 0u64
+    let ow = load_one_rtree(sl, mut off)
+    let ne = load_one_rtree(sl, mut off)
+
+    let r_temp = crimson.random.Lcg48Rng.new(1234u64)
+    let temp_noise = SimplexTemp.new(mut r_temp)
+    let r_frz = crimson.random.Lcg48Rng.new(3456u64)
+    let frozen_s0 = SimplexTemp.new(mut r_frz)
+    let frozen_s1 = SimplexTemp.new(mut r_frz)
+    let frozen_s2 = SimplexTemp.new(mut r_frz)
+    let r_info = crimson.random.Lcg48Rng.new(2345u64)
+    let info_noise = SimplexTemp.new(mut r_info)
+
+    BiomeTables {
+        ow: ow, ne: ne,
+        temp_noise: temp_noise,
+        frozen_s0: frozen_s0, frozen_s1: frozen_s1, frozen_s2: frozen_s2,
+        info_noise: info_noise,
+    }
+}
+
+priv fn node_dist(t: RTree, nid: u64, target: [i64; 7]) -> i64 {
+    let base = nid * 7
+    let total = 0i64
+    for d in 0..7u64 {
+        let lo = t.mins[base + d].to_i64()
+        let hi = t.maxs[base + d].to_i64()
+        let tv = target[d]
+        let above = tv - hi + 1i64
+        let below = lo - tv
+        let dist = if above > 0 { above } else if below > 0 { below } else { 0i64 }
+        total += dist * dist
+    }
+    total
+}
+
+priv fn rtree_search_rec(t: RTree, nid: u64, target: [i64; 7], best_leaf_in: i32, best_dist_in: i64) -> i32 {
+    let start = t.a[nid]
+    if start < 0 {
+        return nid.to_i32()
+    }
+    let best_leaf = best_leaf_in
+    let best_dist = best_dist_in
+    let end = t.b[nid]
+    let ci = start
+    while ci < end {
+        let cu = ci.to_u64()
+        let cd = node_dist(t, cu, target)
+        if best_dist > cd {
+            let leaf = rtree_search_rec(t, cu, target, best_leaf, best_dist)
+            let ld = if leaf == ci { cd } else { node_dist(t, leaf.to_u64(), target) }
+            if best_dist > ld {
+                best_dist = ld
+                best_leaf = leaf
+            }
+        }
+        ci += 1
+    }
+    best_leaf
+}
+
+pub fn RTree.search(t: RTree, temp: f32, hum: f32, cont: f32, eros: f32, depth: f32, weird: f32, mut last_leaf: i32) -> u16 {
+    let target: [i64; 7] = [
+        (temp * 10000.0f32).to_i64(),
+        (hum * 10000.0f32).to_i64(),
+        (cont * 10000.0f32).to_i64(),
+        (eros * 10000.0f32).to_i64(),
+        (depth * 10000.0f32).to_i64(),
+        (weird * 10000.0f32).to_i64(),
+        0i64,
+    ]
+    let best_dist = if last_leaf >= 0 { node_dist(t, last_leaf.to_u64(), target) } else { 9223372036854775807i64 }
+    let leaf = rtree_search_rec(t, 0u64, target, last_leaf, best_dist)
+    last_leaf = leaf
+    t.b[leaf.to_u64()].to_u16()
+}
+
+// Exact TheEndBiomeSource.getNoiseBiome
+pub fn end_noise_biome(
+    st: crimson.wg_density.EndState,
+    mut cache: crimson.wg_density.EndCache,
+    qx: i32, qy: i32, qz: i32,
+) -> u16 {
+    let bx = qx << 2
+    let by = qy << 2
+    let bz = qz << 2
+    let cx = (bx >> 4).to_i64()
+    let cz = (bz >> 4).to_i64()
+    if cx * cx + cz * cz <= 4096i64 {
+        return BIOME_THE_END
+    }
+    let wbx = ((bx >> 4) * 2 + 1) * 8
+    let wbz = ((bz >> 4) * 2 + 1) * 8
+    let hv = crimson.wg_density.end_erosion_val(st, mut cache, wbx, by, wbz).to_f64()
+    if hv > 0.25 { BIOME_END_HIGHLANDS }
+    else if hv >= -0.0625 { BIOME_END_MIDLANDS }
+    else if hv < -0.21875 { BIOME_SMALL_END_ISLANDS }
+    else { BIOME_END_BARRENS }
+}
+
+// Exact BiomeManager.obfuscateSeed(seed) = Guava Hashing.sha256().hashLong(seed).asLong()
+@overflow(wrap)
+pub fn obfuscate_seed(seed: u64) -> u64 {
+    let buf: [u8; 8] = [
+        (seed & 0xFFu64).to_u8(),
+        ((seed >> 8u64) & 0xFFu64).to_u8(),
+        ((seed >> 16u64) & 0xFFu64).to_u8(),
+        ((seed >> 24u64) & 0xFFu64).to_u8(),
+        ((seed >> 32u64) & 0xFFu64).to_u8(),
+        ((seed >> 40u64) & 0xFFu64).to_u8(),
+        ((seed >> 48u64) & 0xFFu64).to_u8(),
+        ((seed >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    let digest = std.crypto.sha256(buf)
+    let out = 0u64
+    for i in 0..8u64 {
+        out = out | (digest[i].to_u64() << (i * 8u64))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn lcg_next(seed: u64, salt: u64) -> u64 {
+    seed * (seed * 6364136223846793005u64 + 1442695040888963407u64) + salt
+}
+
+@overflow(wrap)
+priv fn get_fiddle(rval: u64) -> f64 {
+    // Java: Math.floorMod(rval >> 24, 1024) / 1024.0
+    // Arithmetic right shift by 24 then & 1023 (since 1024 is a power of 2, floorMod(x, 1024) == x & 1023!)
+    let m = ((rval.to_i64() >> 24i64) & 1023i64).to_f64() / 1024.0
+    (m - 0.5) * 0.9
+}
+
+@overflow(wrap)
+priv fn fiddled_dist(seed: u64, xr: i32, yr: i32, zr: i32, dx: f64, dy: f64, dz: f64) -> f64 {
+    let xru = xr.to_i64().to_u64()
+    let yru = yr.to_i64().to_u64()
+    let zru = zr.to_i64().to_u64()
+    let fs = lcg_next(seed, xru)
+    fs = lcg_next(fs, yru)
+    fs = lcg_next(fs, zru)
+    fs = lcg_next(fs, xru)
+    fs = lcg_next(fs, yru)
+    fs = lcg_next(fs, zru)
+    let fx = get_fiddle(fs)
+    fs = lcg_next(fs, seed)
+    let fy = get_fiddle(fs)
+    fs = lcg_next(fs, seed)
+    let fz = get_fiddle(fs)
+    let a = dz + fz
+    let b = dy + fy
+    let c = dx + fx
+    a * a + b * b + c * c
+}
+
+// Given a 6 x (qh+2) x 6 quart biome grid starting at (qx0 - 1, qy0 - 1, qz0 - 1),
+// computes the exact Vanilla 26.4.1 Voronoi-zoomed biome at (bx, by, bz).
+pub fn voronoi_biome(
+    zoom_seed: u64,
+    qbiomes: Vec<u16>,
+    min_qx: i32, min_qy: i32, min_qz: i32,
+    sqy: i32, sqz: i32,
+    bx: i32, by: i32, bz: i32,
+) -> u16 {
+    let ax = bx - 2
+    let ay = by - 2
+    let az = bz - 2
+    let px = ax >> 2
+    let py = ay >> 2
+    let pz = az >> 2
+    let fx = (ax & 3).to_f64() / 4.0
+    let fy = (ay & 3).to_f64() / 4.0
+    let fz = (az & 3).to_f64() / 4.0
+    let best_i = 0
+    let best_d = 1.0e300
+    for i in 0..8i32 {
+        let xe = (i & 4) == 0
+        let ye = (i & 2) == 0
+        let ze = (i & 1) == 0
+        let cx = if xe { px } else { px + 1 }
+        let cy = if ye { py } else { py + 1 }
+        let cz = if ze { pz } else { pz + 1 }
+        let dx = if xe { fx } else { fx - 1.0 }
+        let dy = if ye { fy } else { fy - 1.0 }
+        let dz = if ze { fz } else { fz - 1.0 }
+        let d = fiddled_dist(zoom_seed, cx, cy, cz, dx, dy, dz)
+        if best_d > d {
+            best_d = d
+            best_i = i
+        }
+    }
+    let rx = (if (best_i & 4) == 0 { px } else { px + 1 }) - min_qx
+    let ry = (if (best_i & 2) == 0 { py } else { py + 1 }) - min_qy
+    let rz = (if (best_i & 1) == 0 { pz } else { pz + 1 }) - min_qz
+    qbiomes[((rx * sqz + rz) * sqy + ry).to_u64()]
+}
+
+// Exact Biome SimplexNoise (discardNoiseOffset = true) for Biome temperature
+pub struct SimplexTemp {
+    pub perms: [u8; 256],
+}
+
+pub fn SimplexTemp.new(mut rng: crimson.random.Lcg48Rng) -> SimplexTemp {
+    let _ = rng.next_double()
+    let _ = rng.next_double()
+    let _ = rng.next_double()
+    let perms: [u8; 256] = [0; 256]
+    for i in 0..256u64 { perms[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = i + rng.bounded(256 - i)
+        let tmp = perms[i]
+        perms[i] = perms[j]
+        perms[j] = tmp
+    }
+    SimplexTemp { perms: perms }
+}
+
+priv const SGRAD_X: [f64; 12] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0]
+priv const SGRAD_Y: [f64; 12] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0]
+
+@overflow(wrap)
+priv fn st_perm(s: SimplexTemp, x: i32) -> i32 {
+    s.perms[(x & 255).to_u64()].to_i32()
+}
+
+priv fn st_corner(gi: i32, x: f64, y: f64) -> f64 {
+    let t = 0.5 - x * x - y * y
+    if t < 0.0 { return 0.0 }
+    t = t * t
+    let g = gi.to_u64()
+    t * t * (SGRAD_X[g] * x + SGRAD_Y[g] * y)
+}
+
+@overflow(wrap)
+pub fn SimplexTemp.get2d(s: SimplexTemp, xin: f64, yin: f64) -> f32 {
+    let f2 = 0.3660254037844386
+    let g2 = 0.21132486540518713
+    let sv = (xin + yin) * f2
+    let i = crimson.wg_noise.floor_f64(xin + sv)
+    let j = crimson.wg_noise.floor_f64(yin + sv)
+    let t = (i + j).to_f64() * g2
+    let x0 = xin - (i.to_f64() - t)
+    let y0 = yin - (j.to_f64() - t)
+    let i1 = if x0 > y0 { 1 } else { 0 }
+    let j1 = if x0 > y0 { 0 } else { 1 }
+    let x1 = x0 - i1.to_f64() + g2
+    let y1 = y0 - j1.to_f64() + g2
+    let x2 = x0 - 1.0 + 2.0 * g2
+    let y2 = y0 - 1.0 + 2.0 * g2
+    let ii = i & 255
+    let jj = j & 255
+    let gi0 = st_perm(s, ii + st_perm(s, jj)) % 12
+    let gi1 = st_perm(s, ii + i1 + st_perm(s, jj + j1)) % 12
+    let gi2 = st_perm(s, ii + 1 + st_perm(s, jj + 1)) % 12
+    (70.0 * (st_corner(gi0, x0, y0) + st_corner(gi1, x1, y1) + st_corner(gi2, x2, y2))).to_f32()
+}
+
+pub fn biome_temperature(bt: BiomeTables, biome_id: u16, bx: i32, by: i32, bz: i32, sea_level: i32) -> f32 {
+    let bu = biome_id.to_u64()
+    let base = BIOME_BASE_TEMP[bu]
+    let adj = if BIOME_IS_FROZEN[bu] {
+        let fx = bx.to_f64() * 0.05
+        let fz = bz.to_f64() * 0.05
+        let fn_val = 0.14285715f32 * bt.frozen_s0.get2d(fx, fz) +
+                     0.2857143f32 * bt.frozen_s1.get2d(fx * 0.5, fz * 0.5) +
+                     0.5714286f32 * bt.frozen_s2.get2d(fx * 0.25, fz * 0.25)
+        let large = (fn_val * 7.0f32).to_f64()
+        let edge = bt.info_noise.get2d(bx.to_f64() * 0.2, bz.to_f64() * 0.2).to_f64()
+        if large + edge < 0.3 {
+            let small = bt.info_noise.get2d(bx.to_f64() * 0.09, bz.to_f64() * 0.09).to_f64()
+            if small < 0.8 { 0.2f32 } else { base }
+        } else {
+            base
+        }
+    } else {
+        base
+    }
+    let snow_level = sea_level + 17
+    if by > snow_level {
+        let v = bt.temp_noise.get2d((bx.to_f32() / 8.0f32).to_f64(), (bz.to_f32() / 8.0f32).to_f64()) * 8.0f32
+        adj - (v + (by - snow_level).to_f32()) * 0.05f32 / 40.0f32
+    } else {
+        adj
+    }
+}
+
+pub fn cold_enough_to_snow(bt: BiomeTables, biome_id: u16, bx: i32, by: i32, bz: i32, sea_level: i32) -> bool {
+    biome_temperature(bt, biome_id, bx, by, bz, sea_level) < 0.15f32
+}
+
+pub fn should_melt_iceberg_slightly(bt: BiomeTables, biome_id: u16, bx: i32, sea_level: i32, bz: i32) -> bool {
+    biome_temperature(bt, biome_id, bx, sea_level, bz, sea_level) > 0.1f32
+}
+
+pub fn fill_overworld_biomes_with_quarts(
+    ov_st: crimson.wg_density.OverworldState,
+    mut ov_cache: crimson.wg_density.OverworldCache,
+    bt: BiomeTables,
+    seed: u64,
+    cx: i32, cz: i32,
+    mut b_out: Vec<u16>,
+    mut q_out: Vec<u16>,
+) {
+    let zoom_seed = obfuscate_seed(seed)
+    let min_qx = cx * 4 - 1
+    let min_qy = -17i32
+    let min_qz = cz * 4 - 1
+    let sqx = 6i32
+    let sqy = 98i32
+    let sqz = 6i32
+    let qbiomes: Vec<u16> = Vec.with_capacity((sqx * sqz * sqy).to_u64())
+    let last_leaf = -1i32
+    for qx in 0..sqx {
+        let bx = (min_qx + qx) << 2
+        for qz in 0..sqz {
+            let bz = (min_qz + qz) << 2
+            // All 5 climate params + depth 2D offset are 100% independent of by (exact IEEE-754 identity!)
+            let t = crimson.wg_density.overworld_temperature_val(ov_st, mut ov_cache, bx, 0, bz)
+            let h = crimson.wg_density.overworld_vegetation_val(ov_st, mut ov_cache, bx, 0, bz)
+            let c = crimson.wg_density.overworld_continents_val(ov_st, mut ov_cache, bx, 0, bz)
+            let e = crimson.wg_density.overworld_erosion_val(ov_st, mut ov_cache, bx, 0, bz)
+            let d_off = crimson.wg_density.overworld_depth_val(ov_st, mut ov_cache, bx, -64, bz) - 1.5f32
+            let w = crimson.wg_density.overworld_ridges_val(ov_st, mut ov_cache, bx, 0, bz)
+            for qy in 0..sqy {
+                let by = (min_qy + qy) << 2
+                let rel = crimson.wg_noise.clamp_i32(by, -64, 320) + 64
+                let d = (1.5f32 + rel.to_f32() * -0.0078125f32) + d_off
+                qbiomes.push(bt.ow.search(t, h, c, e, d, w, mut last_leaf))
+            }
+        }
+    }
+    // Export exact raw unzoomed 4x4x96 chunk quart biomes (qx in 1..5, qz in 1..5, qy in 1..97)!
+    let qtotal = 1536u64
+    while q_out.len() < qtotal { q_out.push(0u16) }
+    for qx in 0..4i32 {
+        for qz in 0..4i32 {
+            for qy in 0..96i32 {
+                let src_i = (((qx + 1) * sqz + (qz + 1)) * sqy + (qy + 1)).to_u64()
+                q_out[((qx * 4 + qz) * 96 + qy).to_u64()] = qbiomes[src_i]
+            }
+        }
+    }
+    let total = 98304u64
+    while b_out.len() < total { b_out.push(0u16) }
+    // Exact 3D Voronoi zoom with 8-corner uniform-cell short-circuit (100.0000% bit-identical!)
+    let idx = 0u64
+    for x in 0..16i32 {
+        let bx = cx * 16 + x
+        let px = (bx - 2) >> 2
+        let rx0 = px - min_qx
+        let rx1 = rx0 + 1
+        for z in 0..16i32 {
+            let bz = cz * 16 + z
+            let pz = (bz - 2) >> 2
+            let rz0 = pz - min_qz
+            let rz1 = rz0 + 1
+            let base00 = (rx0 * sqz + rz0) * sqy
+            let base01 = (rx0 * sqz + rz1) * sqy
+            let base10 = (rx1 * sqz + rz0) * sqy
+            let base11 = (rx1 * sqz + rz1) * sqy
+            for yi in 0..384i32 {
+                let by = -64 + yi
+                let py = (by - 2) >> 2
+                let ry0 = py - min_qy
+                let ry1 = ry0 + 1
+                let b000 = qbiomes[(base00 + ry0).to_u64()]
+                if qbiomes[(base00 + ry1).to_u64()] == b000
+                    && qbiomes[(base01 + ry0).to_u64()] == b000
+                    && qbiomes[(base01 + ry1).to_u64()] == b000
+                    && qbiomes[(base10 + ry0).to_u64()] == b000
+                    && qbiomes[(base10 + ry1).to_u64()] == b000
+                    && qbiomes[(base11 + ry0).to_u64()] == b000
+                    && qbiomes[(base11 + ry1).to_u64()] == b000 {
+                    b_out[idx] = b000
+                } else {
+                    b_out[idx] = voronoi_biome(zoom_seed, qbiomes, min_qx, min_qy, min_qz, sqy, sqz, bx, by, bz)
+                }
+                idx += 1
+            }
+        }
+    }
+}
+
+pub fn fill_overworld_biomes(
+    ov_st: crimson.wg_density.OverworldState,
+    mut ov_cache: crimson.wg_density.OverworldCache,
+    bt: BiomeTables,
+    seed: u64,
+    cx: i32, cz: i32,
+    mut b_out: Vec<u16>,
+) {
+    let q_tmp: Vec<u16> = Vec.with_capacity(1536u64)
+    fill_overworld_biomes_with_quarts(ov_st, mut ov_cache, bt, seed, cx, cz, mut b_out, mut q_tmp)
+}
+
+pub fn fill_nether_biomes_with_quarts(
+    ne_st: crimson.wg_density.NetherState,
+    mut ne_cache: crimson.wg_density.NetherCache,
+    bt: BiomeTables,
+    seed: u64,
+    cx: i32, cz: i32,
+    mut b_out: Vec<u16>,
+    mut q_out: Vec<u16>,
+) {
+    let zoom_seed = obfuscate_seed(seed)
+    let min_qx = cx * 4 - 1
+    let min_qy = -1i32
+    let min_qz = cz * 4 - 1
+    let sqx = 6i32
+    let sqy = 34i32
+    let sqz = 6i32
+    let qbiomes: Vec<u16> = Vec.new()
+    let last_leaf = -1i32
+    for qx in 0..sqx {
+        let bx = (min_qx + qx) << 2
+        for qz in 0..sqz {
+            let bz = (min_qz + qz) << 2
+            for qy in 0..sqy {
+                let by = (min_qy + qy) << 2
+                let t = crimson.wg_density.nether_temperature_val(ne_st, mut ne_cache, bx, by, bz)
+                let h = crimson.wg_density.nether_vegetation_val(ne_st, mut ne_cache, bx, by, bz)
+                let c = crimson.wg_density.nether_continents_val(ne_st, mut ne_cache, bx, by, bz)
+                let e = crimson.wg_density.nether_erosion_val(ne_st, mut ne_cache, bx, by, bz)
+                let d = crimson.wg_density.nether_depth_val(ne_st, mut ne_cache, bx, by, bz)
+                let w = crimson.wg_density.nether_ridges_val(ne_st, mut ne_cache, bx, by, bz)
+                qbiomes.push(bt.ne.search(t, h, c, e, d, w, mut last_leaf))
+            }
+        }
+    }
+    let qtotal = 512u64
+    while q_out.len() < qtotal { q_out.push(0u16) }
+    for qx in 0..4i32 {
+        for qz in 0..4i32 {
+            for qy in 0..32i32 {
+                let src_i = (((qx + 1) * sqz + (qz + 1)) * sqy + (qy + 1)).to_u64()
+                q_out[((qx * 4 + qz) * 32 + qy).to_u64()] = qbiomes[src_i]
+            }
+        }
+    }
+    let total = 32768u64
+    while b_out.len() < total { b_out.push(0u16) }
+    let idx = 0u64
+    for x in 0..16i32 {
+        let bx = cx * 16 + x
+        for z in 0..16i32 {
+            let bz = cz * 16 + z
+            for yi in 0..128i32 {
+                b_out[idx] = voronoi_biome(zoom_seed, qbiomes, min_qx, min_qy, min_qz, sqy, sqz, bx, yi, bz)
+                idx += 1
+            }
+        }
+    }
+}
+
+pub fn fill_nether_biomes(
+    ne_st: crimson.wg_density.NetherState,
+    mut ne_cache: crimson.wg_density.NetherCache,
+    bt: BiomeTables,
+    seed: u64,
+    cx: i32, cz: i32,
+    mut b_out: Vec<u16>,
+) {
+    let q_tmp: Vec<u16> = Vec.with_capacity(512u64)
+    fill_nether_biomes_with_quarts(ne_st, mut ne_cache, bt, seed, cx, cz, mut b_out, mut q_tmp)
+}
+
+
+pub fn fill_nether_biomes_256_with_quarts(
+    ne_st: crimson.wg_density.NetherState,
+    mut ne_cache: crimson.wg_density.NetherCache,
+    bt: BiomeTables,
+    seed: u64,
+    cx: i32, cz: i32,
+    mut b_lo: Vec<u16>,
+    mut b_hi: Vec<u16>,
+    mut q_out: Vec<u16>,
+) {
+    let zoom_seed = obfuscate_seed(seed)
+    let min_qx = cx * 4 - 1
+    let min_qy = -1i32
+    let min_qz = cz * 4 - 1
+    let sqx = 6i32
+    let sqy = 66i32
+    let sqz = 6i32
+    let qbiomes: Vec<u16> = Vec.with_capacity((sqx * sqz * sqy).to_u64())
+    let last_leaf = -1i32
+    for qx in 0..sqx {
+        let bx = (min_qx + qx) << 2
+        for qz in 0..sqz {
+            let bz = (min_qz + qz) << 2
+            for qy in 0..sqy {
+                let by = (min_qy + qy) << 2
+                let t = crimson.wg_density.nether_temperature_val(ne_st, mut ne_cache, bx, by, bz)
+                let h = crimson.wg_density.nether_vegetation_val(ne_st, mut ne_cache, bx, by, bz)
+                let c = crimson.wg_density.nether_continents_val(ne_st, mut ne_cache, bx, by, bz)
+                let e = crimson.wg_density.nether_erosion_val(ne_st, mut ne_cache, bx, by, bz)
+                let d = crimson.wg_density.nether_depth_val(ne_st, mut ne_cache, bx, by, bz)
+                let w = crimson.wg_density.nether_ridges_val(ne_st, mut ne_cache, bx, by, bz)
+                qbiomes.push(bt.ne.search(t, h, c, e, d, w, mut last_leaf))
+            }
+        }
+    }
+    let qtotal = 1024u64
+    while q_out.len() < qtotal { q_out.push(0u16) }
+    for qx in 0..4i32 {
+        for qz in 0..4i32 {
+            for qy in 0..64i32 {
+                let src_i = (((qx + 1) * sqz + (qz + 1)) * sqy + (qy + 1)).to_u64()
+                q_out[((qx * 4 + qz) * 64 + qy).to_u64()] = qbiomes[src_i]
+            }
+        }
+    }
+    let half = 32768u64
+    while b_lo.len() < half { b_lo.push(0u16) }
+    while b_hi.len() < half { b_hi.push(0u16) }
+    let idx_lo = 0u64
+    let idx_hi = 0u64
+    for x in 0..16i32 {
+        let bx = cx * 16 + x
+        for z in 0..16i32 {
+            let bz = cz * 16 + z
+            for yi in 0..128i32 {
+                b_lo[idx_lo] = voronoi_biome(zoom_seed, qbiomes, min_qx, min_qy, min_qz, sqy, sqz, bx, yi, bz)
+                idx_lo += 1
+            }
+            for yi in 128..256i32 {
+                b_hi[idx_hi] = voronoi_biome(zoom_seed, qbiomes, min_qx, min_qy, min_qz, sqy, sqz, bx, yi, bz)
+                idx_hi += 1
+            }
+        }
+    }
+}
+
+pub fn fill_end_biomes_256_with_quarts(
+    en_st: crimson.wg_density.EndState,
+    mut en_cache: crimson.wg_density.EndCache,
+    seed: u64,
+    cx: i32, cz: i32,
+    mut b_out: Vec<u16>,
+    mut q_out: Vec<u16>,
+) {
+    let zoom_seed = obfuscate_seed(seed)
+    let min_qx = cx * 4 - 1
+    let min_qy = -1i32
+    let min_qz = cz * 4 - 1
+    let sqx = 6i32
+    let sqy = 66i32
+    let sqz = 6i32
+    let qbiomes: Vec<u16> = Vec.with_capacity((sqx * sqz * sqy).to_u64())
+    for qx in 0..sqx {
+        for qz in 0..sqz {
+            let bid = end_noise_biome(en_st, mut en_cache, min_qx + qx, 0, min_qz + qz)
+            for _qy in 0..sqy {
+                qbiomes.push(bid)
+            }
+        }
+    }
+    let qtotal = 1024u64
+    while q_out.len() < qtotal { q_out.push(0u16) }
+    for qx in 0..4i32 {
+        for qz in 0..4i32 {
+            let bid = qbiomes[(((qx + 1) * sqz + (qz + 1)) * sqy + 1).to_u64()]
+            for qy in 0..64i32 {
+                q_out[((qx * 4 + qz) * 64 + qy).to_u64()] = bid
+            }
+        }
+    }
+    let total = 65536u64
+    while b_out.len() < total { b_out.push(0u16) }
+    let idx = 0u64
+    for x in 0..16i32 {
+        let bx = cx * 16 + x
+        for z in 0..16i32 {
+            let bz = cz * 16 + z
+            for yi in 0..256i32 {
+                b_out[idx] = voronoi_biome(zoom_seed, qbiomes, min_qx, min_qy, min_qz, sqy, sqz, bx, yi, bz)
+                idx += 1
+            }
+        }
+    }
+}

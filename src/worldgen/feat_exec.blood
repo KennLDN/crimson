@@ -1,0 +1,1211 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.feat_exec
+
+// MC 26.4.1 Feature Execution + DFS FeaturePlacer + Step Decorator.
+// Batch 1: OreFeature, ScatteredOreFeature, DiskFeature, UnderwaterMagmaFeature,
+//          SpringFeature, SnowAndFreezeFeature, SimpleBlockFeature,
+//          Sequence, RandomSelector, WeightedRandomSelector, SimpleRandomSelector, RandomBooleanSelector.
+
+
+// ---- AbstractOreFeature.checkAirExposure ----
+priv fn check_air_exposure(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, disc: f32, mut rng: crimson.feat_core.WorldgenRng, x: i32, y: i32, z: i32) -> bool {
+    if disc <= 0.0f32 { return true }
+    if disc < 1.0f32 && rng.next_float() >= disc { return true }
+    // Direction.values(): DOWN, UP, NORTH, SOUTH, WEST, EAST
+    if ft.is_air(reg.get_block(x, y - 1, z)) { return false }
+    if ft.is_air(reg.get_block(x, y + 1, z)) { return false }
+    if ft.is_air(reg.get_block(x, y, z - 1)) { return false }
+    if ft.is_air(reg.get_block(x, y, z + 1)) { return false }
+    if ft.is_air(reg.get_block(x - 1, y, z)) { return false }
+    if ft.is_air(reg.get_block(x + 1, y, z)) { return false }
+    true
+}
+
+// ---- Kind 1: OreFeature (100% MC 26.4.1 line-for-line exact) ----
+priv fn place_ore(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, pool_off: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let size = ft.pool[pool_off.to_u64()]
+    let disc = crimson.feat_core.bits_to_f32(ft.pool[(pool_off + 1).to_u64()])
+    let n_targs = ft.pool[(pool_off + 2).to_u64()]
+
+    let pi_f: f32 = 3.14159265358979323846f32
+    let dir = (rng.next_float() * pi_f).to_f64()
+    let spread_xy = size.to_f32() / 8.0f32
+    let max_rad = std.f64.ceil(((size.to_f32() / 16.0f32 * 2.0f32 + 1.0f32) / 2.0f32).to_f64()).to_i32()
+    let sin_d = std.f64.sin(dir) * spread_xy.to_f64()
+    let cos_d = std.f64.cos(dir) * spread_xy.to_f64()
+    let x0 = ox.to_f64() + sin_d
+    let x1 = ox.to_f64() - sin_d
+    let z0 = oz.to_f64() + cos_d
+    let z1 = oz.to_f64() - cos_d
+    let y0 = (oy + rng.bounded(3) - 2).to_f64()
+    let y1 = (oy + rng.bounded(3) - 2).to_f64()
+    let ceil_sxy = std.f64.ceil(spread_xy.to_f64()).to_i32()
+    let x_start = ox - ceil_sxy - max_rad
+    let y_start = oy - 2 - max_rad
+    let z_start = oz - ceil_sxy - max_rad
+    let size_xz = 2 * (ceil_sxy + max_rad)
+
+    if !reg.any_height_matches(crimson.feat_tables.HM_OCEAN_FLOOR_WG, x_start, z_start, x_start + size_xz - 1, z_start + size_xz - 1, y_start, 2147483647) {
+        return false
+    }
+
+    // doPlace
+    let data: Vec<f64> = Vec.new()
+    let max_r = 0.0
+    let i = 0
+    while i < size {
+        let step = i.to_f32() / size.to_f32()
+        let sf = step.to_f64()
+        let xx = x0 + sf * (x1 - x0)
+        let yy = y0 + sf * (y1 - y0)
+        let zz = z0 + sf * (z1 - z0)
+        let ss = rng.next_double() * size.to_f64() / 16.0
+        let ms = ctx.mth.sin((pi_f * step).to_f64())
+        let r = ((ms + 1.0f32).to_f64() * ss + 1.0) / 2.0
+        data.push(xx); data.push(yy); data.push(zz); data.push(r)
+        if r > max_r { max_r = r }
+        i += 1
+    }
+
+    let ddx = x1 - x0; let ddy = y1 - y0; let ddz = z1 - z0
+    let step_dist = std.f64.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) / size.to_f64()
+
+    let a = 0
+    while a < size - 1 {
+        let ra = data[(a * 4 + 3).to_u64()]
+        if ra > 0.0 {
+            let b = a + 1
+            while b < size {
+                let rb = data[(b * 4 + 3).to_u64()]
+                if rb > 0.0 {
+                    let dist = (b - a).to_f64() * step_dist
+                    let dr = ra - rb
+                    if dr * dr > dist * dist {
+                        if dr <= 0.0 {
+                            data[(a * 4 + 3).to_u64()] = -1.0
+                            break
+                        }
+                        data[(b * 4 + 3).to_u64()] = -1.0
+                    }
+                    if dist > max_r { break }
+                }
+                b += 1
+            }
+        }
+        a += 1
+    }
+
+    let low_y = reg.min_y
+    let high_y = reg.min_y + reg.height - 1
+    let grid_max_x = x_start + size_xz - 1
+    let grid_max_z = z_start + size_xz - 1
+    let grid_n = size_xz * size_xz
+    let col_min_y: Vec<i32> = Vec.new()
+    let col_max_y: Vec<i32> = Vec.new()
+    for _ in 0..grid_n { col_min_y.push(2147483647); col_max_y.push(-2147483648) }
+
+    let t_min_x = size_xz; let t_max_x = -1
+    let t_min_z = size_xz; let t_max_z = -1
+
+    let ix = 0
+    while ix < size {
+        let r = data[(ix * 4 + 3).to_u64()]
+        if r >= 0.0 {
+            let r_sq = r * r
+            let xx = data[(ix * 4).to_u64()]
+            let yy = data[(ix * 4 + 1).to_u64()]
+            let zz = data[(ix * 4 + 2).to_u64()]
+            let x_min = std.f64.floor(xx - r).to_i32()
+            if x_min < x_start { x_min = x_start }
+            let z_min = std.f64.floor(zz - r).to_i32()
+            if z_min < z_start { z_min = z_start }
+            let x_max = std.f64.floor(xx + r).to_i32()
+            if x_max < x_min { x_max = x_min }
+            if x_max > grid_max_x { x_max = grid_max_x }
+            let z_max = std.f64.floor(zz + r).to_i32()
+            if z_max < z_min { z_max = z_min }
+            if z_max > grid_max_z { z_max = grid_max_z }
+
+            if x_min - x_start < t_min_x { t_min_x = x_min - x_start }
+            if x_max - x_start > t_max_x { t_max_x = x_max - x_start }
+            if z_min - z_start < t_min_z { t_min_z = z_min - z_start }
+            if z_max - z_start > t_max_z { t_max_z = z_max - z_start }
+
+            let x = x_min
+            while x <= x_max {
+                let dx = x.to_f64() + 0.5 - xx
+                let rem_x = r_sq - dx * dx
+                if rem_x > 0.0 {
+                    let row_off = (x - x_start) * size_xz - z_start
+                    let z = z_min
+                    while z <= z_max {
+                        let dz = z.to_f64() + 0.5 - zz
+                        let rem = rem_x - dz * dz
+                        if rem > 0.0 {
+                            let half_span = std.f64.sqrt(rem)
+                            let yl = std.f64.floor(yy - 0.5 - half_span).to_i32() + 1
+                            if yl < low_y { yl = low_y }
+                            let yh = std.f64.ceil(yy - 0.5 + half_span).to_i32() - 1
+                            if yh > high_y { yh = high_y }
+                            if yl <= yh {
+                                let idx = (row_off + z).to_u64()
+                                if yl < col_min_y[idx] { col_min_y[idx] = yl }
+                                if yh > col_max_y[idx] { col_max_y[idx] = yh }
+                            }
+                        }
+                        z += 1
+                    }
+                }
+                x += 1
+            }
+        }
+        ix += 1
+    }
+
+    let placed: i32 = 0
+    let gx = t_min_x
+    while gx <= t_max_x {
+        let wx = x_start + gx
+        let row_off = gx * size_xz
+        let gz = t_min_z
+        while gz <= t_max_z {
+            let idx = (row_off + gz).to_u64()
+            let ym = col_min_y[idx]
+            if ym != 2147483647 {
+                let yx = col_max_y[idx]
+                let wz = z_start + gz
+                if reg.ensure_can_write(wx, wz) {
+                    let y = ym
+                    while y <= yx {
+                        let st = reg.get_block(wx, y, wz)
+                        let ti = 0
+                        while ti < n_targs {
+                            let rt_id = ft.pool[(pool_off + 3 + ti * 2).to_u64()]
+                            if crimson.feat_core.test_rule(ft, rt_id, st, y, mut rng) {
+                                if check_air_exposure(ft, reg, disc, mut rng, wx, y, wz) {
+                                    let repl = ft.pool[(pool_off + 3 + ti * 2 + 1).to_u64()].to_u16()
+                                    reg.set_block_raw(wx, y, wz, repl)
+                                    placed += 1
+                                }
+                                break
+                            }
+                            ti += 1
+                        }
+                        y += 1
+                    }
+                }
+            }
+            gz += 1
+        }
+        gx += 1
+    }
+    placed > 0
+}
+
+// ---- Kind 2: ScatteredOreFeature ----
+priv fn round_f32(v: f32) -> i32 {
+    // Java Math.round(float) == floor(v + 0.5f)
+    std.f64.floor((v + 0.5f32).to_f64()).to_i32()
+}
+
+priv fn place_scattered_ore(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, pool_off: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let size = ft.pool[pool_off.to_u64()]
+    let disc = crimson.feat_core.bits_to_f32(ft.pool[(pool_off + 1).to_u64()])
+    let n_targs = ft.pool[(pool_off + 2).to_u64()]
+    let tries = rng.bounded(size + 1)
+    let i = 0
+    while i < tries {
+        let md = if i < 7 { i } else { 7 }
+        let xd = round_f32((rng.next_float() - rng.next_float()) * md.to_f32())
+        let yd = round_f32((rng.next_float() - rng.next_float()) * md.to_f32())
+        let zd = round_f32((rng.next_float() - rng.next_float()) * md.to_f32())
+        let tx = ox + xd; let ty = oy + yd; let tz = oz + zd
+        let st = reg.get_block(tx, ty, tz)
+        let ti = 0
+        while ti < n_targs {
+            let rt_id = ft.pool[(pool_off + 3 + ti * 2).to_u64()]
+            if crimson.feat_core.test_rule(ft, rt_id, st, ty, mut rng) {
+                if check_air_exposure(ft, reg, disc, mut rng, tx, ty, tz) {
+                    let repl = ft.pool[(pool_off + 3 + ti * 2 + 1).to_u64()].to_u16()
+                    reg.set_block(ft, tx, ty, tz, repl)
+                }
+                break
+            }
+            ti += 1
+        }
+        i += 1
+    }
+    true
+}
+
+// ---- Kind 3: DiskFeature (exact BlockPos.betweenClosed order: z outer, x inner!) ----
+priv fn place_disk(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, pool_off: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let sp = ft.pool[pool_off.to_u64()]
+    let tp = ft.pool[(pool_off + 1).to_u64()]
+    let rad_ip = ft.pool[(pool_off + 2).to_u64()]
+    let hh = ft.pool[(pool_off + 3).to_u64()]
+
+    let placed_any = false
+    let top = oy + hh
+    let bot = oy - hh - 1
+    let r = crimson.feat_core.sample_int(ft, rad_ip, mut rng)
+
+    // BlockPos.betweenClosed(ox-r..ox+r, oy..oy, oz-r..oz+r): z outer, x inner
+    let cz = oz - r
+    while cz <= oz + r {
+        let zd = cz - oz
+        let cx = ox - r
+        while cx <= ox + r {
+            let xd = cx - ox
+            if xd * xd + zd * zd <= r * r {
+                let y = top
+                while y > bot {
+                    if crimson.feat_core.test_pred(ft, reg, tp, cx, y, cz) {
+                        let st = crimson.feat_core.sample_state_opt(ft, reg, sp, cx, y, cz, mut rng)
+                        if st >= 0 {
+                            reg.set_block(ft, cx, y, cz, st.to_u16())
+                            placed_any = true
+                        }
+                    }
+                    y -= 1
+                }
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+    placed_any
+}
+
+// ---- Kind 4: UnderwaterMagmaFeature ----
+priv fn is_water_block(ft: crimson.feat_tables.FeatTables, st: u16) -> bool {
+    ft.state_block_id[st.to_u64()] == crimson.feat_tables.BLOCK_WATER
+}
+
+priv fn is_visible_from_outside(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32, dir: i32) -> bool {
+    let st = reg.get_block(x, y, z)
+    !ft.is_face_occlusion_full(st, dir)
+}
+
+priv fn place_underwater_magma(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, pool_off: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let search_range = ft.pool[pool_off.to_u64()]
+    let rad = ft.pool[(pool_off + 1).to_u64()]
+    let prob = crimson.feat_core.bits_to_f32(ft.pool[(pool_off + 2).to_u64()])
+
+    // Column.scan(water, !water)
+    if !is_water_block(ft, reg.get_block(ox, oy, oz)) { return false }
+    let fy = oy
+    let step = 1
+    while step < search_range && is_water_block(ft, reg.get_block(ox, fy, oz)) {
+        fy -= 1
+        step += 1
+    }
+    if is_water_block(ft, reg.get_block(ox, fy, oz)) { return false }
+
+    // BlockPos.betweenClosedStream(floorPos - rad .. floorPos + rad): z outer, y mid, x inner
+    let placed: i32 = 0
+    let z = oz - rad
+    while z <= oz + rad {
+        let y = fy - rad
+        while y <= fy + rad {
+            let x = ox - rad
+            while x <= ox + rad {
+                if rng.next_float() < prob {
+                    let st = reg.get_block(x, y, z)
+                    if !is_water_block(ft, st) && !ft.is_air(st) {
+                        // below coveredDirection = UP(1); N(2)->S(3), S(3)->N(2), W(4)->E(5), E(5)->W(4)
+                        if !is_visible_from_outside(ft, reg, x, y - 1, z, 1)
+                            && !is_visible_from_outside(ft, reg, x, y, z - 1, 3)
+                            && !is_visible_from_outside(ft, reg, x, y, z + 1, 2)
+                            && !is_visible_from_outside(ft, reg, x - 1, y, z, 5)
+                            && !is_visible_from_outside(ft, reg, x + 1, y, z, 4)
+                        {
+                            reg.set_block(ft, x, y, z, crimson.feat_tables.STATE_MAGMA_BLOCK)
+                            placed += 1
+                        }
+                    }
+                }
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    placed > 0
+}
+
+// ---- Kind 5: SpringFeature ----
+priv fn is_in_pool_blocks(ft: crimson.feat_tables.FeatTables, st: u16, off: i32, cnt: i32) -> bool {
+    let bid = ft.state_block_id[st.to_u64()].to_i32()
+    let i = 0
+    while i < cnt {
+        if ft.pool[(off + i).to_u64()] == bid { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn place_spring(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, pool_off: i32, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let fluid_st = ft.pool[pool_off.to_u64()].to_u16()
+    let req_below = ft.pool[(pool_off + 1).to_u64()] != 0
+    let target_rock = ft.pool[(pool_off + 2).to_u64()]
+    let target_hole = ft.pool[(pool_off + 3).to_u64()]
+    let vb_cnt = ft.pool[(pool_off + 4).to_u64()]
+    let vb_off = pool_off + 5
+
+    if !is_in_pool_blocks(ft, reg.get_block(ox, oy + 1, oz), vb_off, vb_cnt) { return false }
+    if req_below && !is_in_pool_blocks(ft, reg.get_block(ox, oy - 1, oz), vb_off, vb_cnt) { return false }
+    let cur = reg.get_block(ox, oy, oz)
+    if !ft.is_air(cur) && !is_in_pool_blocks(ft, cur, vb_off, vb_cnt) { return false }
+
+    let w = reg.get_block(ox - 1, oy, oz)
+    let e = reg.get_block(ox + 1, oy, oz)
+    let n = reg.get_block(ox, oy, oz - 1)
+    let s = reg.get_block(ox, oy, oz + 1)
+    let d = reg.get_block(ox, oy - 1, oz)
+
+    let rc: i32 = 0
+    if is_in_pool_blocks(ft, w, vb_off, vb_cnt) { rc += 1 }
+    if is_in_pool_blocks(ft, e, vb_off, vb_cnt) { rc += 1 }
+    if is_in_pool_blocks(ft, n, vb_off, vb_cnt) { rc += 1 }
+    if is_in_pool_blocks(ft, s, vb_off, vb_cnt) { rc += 1 }
+    if is_in_pool_blocks(ft, d, vb_off, vb_cnt) { rc += 1 }
+
+    let hc: i32 = 0
+    if ft.is_air(w) { hc += 1 }
+    if ft.is_air(e) { hc += 1 }
+    if ft.is_air(n) { hc += 1 }
+    if ft.is_air(s) { hc += 1 }
+    if ft.is_air(d) { hc += 1 }
+
+    if rc == target_rock && hc == target_hole {
+        reg.set_block(ft, ox, oy, oz, fluid_st)
+        return true
+    }
+    false
+}
+
+// ---- Kind 6: SnowAndFreezeFeature (freeze_top_layer) ----
+priv fn place_freeze_top_layer(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, ox: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let bt = ctx.bt
+    let dx: i32 = 0
+    while dx < 16 {
+        let dz: i32 = 0
+        while dz < 16 {
+            let x = ox + dx
+            let z = oz + dz
+            let y = reg.get_height(crimson.feat_tables.HM_MOTION_BLOCKING, x, z)
+            let by = y - 1
+            let bid = reg.get_biome(x, y, z)
+            // Biome.shouldFreeze(level, belowPos, false): !warmEnoughToRain => coldEnoughToSnow
+            if !reg.is_outside_build_height(by) && crimson.wg_biomes.cold_enough_to_snow(bt, bid, x, by, z, reg.sea_level) {
+                let bst = reg.get_block(x, by, z)
+                if ft.is_water_source_block(bst) {
+                    reg.set_block(ft, x, by, z, crimson.feat_tables.STATE_ICE)
+                }
+            }
+            // Biome.shouldSnow(level, topPos): hasPrecipitation && coldEnoughToSnow
+            let has_precip = ft.biome_has_precip[bid.to_u64()] != 0u8
+            if has_precip && !reg.is_outside_build_height(y) && crimson.wg_biomes.cold_enough_to_snow(bt, bid, x, y, z, reg.sea_level) {
+                let tst = reg.get_block(x, y, z)
+                if (ft.is_air(tst) || ft.state_block_id[tst.to_u64()] == crimson.feat_tables.BLOCK_SNOW)
+                    && ft.can_survive_snow(reg.get_block(x, by, z))
+                {
+                    reg.set_block(ft, x, y, z, crimson.feat_tables.STATE_SNOW)
+                    let bst2 = reg.get_block(x, by, z)
+                    let snowy = ft.state_snowy_true[bst2.to_u64()]
+                    if snowy != 0xFFFFu16 {
+                        reg.set_block(ft, x, by, z, snowy)
+                    }
+                }
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+    true
+}
+
+// ---- Kind 7: SimpleBlockFeature (exact MC 26.4.1) ----
+priv fn same_fluid_kind(ft: crimson.feat_tables.FeatTables, s1: u16, s2: u16) -> bool {
+    let f1 = ft.state_flags[s1.to_u64()]
+    let f2 = ft.state_flags[s2.to_u64()]
+    let m: u32 = crimson.feat_tables.FLAG_FLUID_NONEMPTY | crimson.feat_tables.FLAG_FLUID_WATER | crimson.feat_tables.FLAG_FLUID_LAVA | crimson.feat_tables.FLAG_FLUID_SOURCE
+    (f1 & m) == (f2 & m)
+}
+
+priv fn copy_wl(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32, st: u16) -> u16 {
+    if !ft.has_waterlogged(st) { return st }
+    let cur = reg.get_block(x, y, z)
+    if ft.is_water_source_fluid(cur) {
+        let wt = ft.state_wl_true[st.to_u64()]
+        if wt != 0xFFFFu16 { return wt }
+    } else {
+        let wf = ft.state_wl_false[st.to_u64()]
+        if wf != 0xFFFFu16 { return wf }
+    }
+    st
+}
+
+priv fn mc_get_side(code: i32, h: i32) -> i32 {
+    let rem = code % 81
+    if h == 0 { return rem / 27 }
+    if h == 1 { return (rem / 9) % 3 }
+    if h == 2 { return (rem / 3) % 3 }
+    rem % 3
+}
+
+priv fn mc_make_code(is_base: bool, n: i32, e: i32, s: i32, w: i32) -> i32 {
+    (if is_base { 81 } else { 0 }) + n * 27 + e * 9 + s * 3 + w
+}
+
+priv fn mc_get_updated_code(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, code: i32, x: i32, y: i32, z: i32, create_sides_in: bool) -> i32 {
+    let is_base = code >= 81
+    let create_sides = create_sides_in || is_base
+    let above_loaded = false
+    let above_code: i32 = 255
+    let below_loaded = false
+    let below_code: i32 = 255
+
+    let sides: Vec<i32> = Vec.new()
+    let h: i32 = 0
+    while h < 4 {
+        let dir = crimson.feat_trees.horiz_to_dir(h)
+        let nx = x + crimson.feat_trees.dir_dx(dir)
+        let nz = z + crimson.feat_trees.dir_dz(dir)
+        let can_sup = ft.can_attach_multiface(reg.get_block(nx, y, nz), dir)
+        let side: i32 = if can_sup {
+            if create_sides { 1 } else { mc_get_side(code, h) }
+        } else {
+            0
+        }
+        if side == 1 {
+            if !above_loaded {
+                above_loaded = true
+                above_code = ft.state_mc_code[reg.get_block(x, y + 1, z).to_u64()].to_i32()
+            }
+            if above_code != 255 && above_code < 81 && mc_get_side(above_code, h) != 0 {
+                side = 2
+            }
+            if !is_base {
+                if !below_loaded {
+                    below_loaded = true
+                    below_code = ft.state_mc_code[reg.get_block(x, y - 1, z).to_u64()].to_i32()
+                }
+                if below_code != 255 && mc_get_side(below_code, h) == 0 {
+                    side = 0
+                }
+            }
+        }
+        sides.push(side)
+        h += 1
+    }
+    mc_make_code(is_base, sides[0u64], sides[1u64], sides[2u64], sides[3u64])
+}
+
+priv fn place_mossy_carpet_at(ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) {
+    // MossyCarpetBlock.placeAt(level, pos, level.getRandom(), 2)
+    let adj_code = mc_get_updated_code(ft, reg, 81, x, y, z, true)
+    let _ = reg.set_block(ft, x, y, z, ft.mossy_carpet_table[adj_code.to_u64()])
+    // createTopperWithSideChance(level, pos, level.getRandom()::nextBoolean)
+    let above_st = reg.get_block(x, y + 1, z)
+    let above_prev_code = ft.state_mc_code[above_st.to_u64()].to_i32()
+    let is_mc_above = above_prev_code != 255
+    if (!is_mc_above || above_prev_code < 81) && (is_mc_above || ft.is_replaceable(above_st)) {
+        let up_code = mc_get_updated_code(ft, reg, 0, x, y + 1, z, true)
+        let ns = mc_get_side(up_code, 0)
+        if ns != 0 && !reg.region_rng.next_boolean() { ns = 0 }
+        let es = mc_get_side(up_code, 1)
+        if es != 0 && !reg.region_rng.next_boolean() { es = 0 }
+        let ss = mc_get_side(up_code, 2)
+        if ss != 0 && !reg.region_rng.next_boolean() { ss = 0 }
+        let ws = mc_get_side(up_code, 3)
+        if ws != 0 && !reg.region_rng.next_boolean() { ws = 0 }
+        let final_up = mc_make_code(false, ns, es, ss, ws)
+        if final_up != 0 && final_up != above_prev_code {
+            let _ = reg.set_block(ft, x, y + 1, z, ft.mossy_carpet_table[final_up.to_u64()])
+            let bot_upd = mc_get_updated_code(ft, reg, adj_code, x, y, z, true)
+            let _ = reg.set_block(ft, x, y, z, ft.mossy_carpet_table[bot_upd.to_u64()])
+        }
+    }
+}
+
+priv fn place_simple_block(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, poff: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let sp = ft.pool[poff.to_u64()]
+    let st_i = crimson.feat_core.sample_state_opt(ft, reg, sp, ox, oy, oz, mut rng)
+    if st_i < 0 { return false }
+    let st = st_i.to_u16()
+    if !crimson.feat_core.can_survive(ft, reg, st, ox, oy, oz) { return false }
+
+    if ft.is_double_plant(st) {
+        let above = reg.get_block(ox, oy + 1, oz)
+        if !ft.is_air(above) && (!same_fluid_kind(ft, st, above) || !ft.is_replaceable(above)) {
+            return false
+        }
+        let upper = ft.state_upper_half[st.to_u64()]
+        if upper == 0xFFFFu16 { return false }
+        let lo_st = copy_wl(ft, reg, ox, oy, oz, st)
+        let hi_st = copy_wl(ft, reg, ox, oy + 1, oz, upper)
+        reg.set_block(ft, ox, oy, oz, lo_st)
+        reg.set_block(ft, ox, oy + 1, oz, hi_st)
+        return true
+    }
+    if ft.is_mossy_carpet(st) {
+        place_mossy_carpet_at(ft, mut reg, ox, oy, oz)
+        return true
+    }
+    reg.set_block(ft, ox, oy, oz, st)
+    true
+}
+
+// ---- Kind 14: BlockColumnFeature (exact MC 26.4.1) ----
+priv fn place_block_column(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, poff: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let dir = ft.pool[poff.to_u64()]
+    let allowed_pred = ft.pool[(poff + 1).to_u64()]
+    let prioritize_tip = ft.pool[(poff + 2).to_u64()] != 0
+    let n_layers = ft.pool[(poff + 3).to_u64()]
+
+    let heights: Vec<i32> = Vec.new()
+    let total: i32 = 0
+    let i: i32 = 0
+    while i < n_layers {
+        let hip = ft.pool[(poff + 4 + i * 2).to_u64()]
+        let h = crimson.feat_core.sample_int(ft, hip, mut rng)
+        heights.push(h)
+        total += h
+        i += 1
+    }
+    if total == 0 { return false }
+
+    let ddx = crimson.feat_trees.dir_dx(dir)
+    let ddy = crimson.feat_trees.dir_dy(dir)
+    let ddz = crimson.feat_trees.dir_dz(dir)
+    let nx = ox + ddx; let ny = oy + ddy; let nz = oz + ddz
+    let y: i32 = 0
+    while y < total {
+        if !crimson.feat_core.test_pred(ft, reg, allowed_pred, nx, ny, nz) {
+            let rem = total - y
+            if prioritize_tip {
+                let li: i32 = 0
+                while li < n_layers && rem > 0 {
+                    let cur = heights[li.to_u64()]
+                    let sub = if cur < rem { cur } else { rem }
+                    heights[li.to_u64()] = cur - sub
+                    rem -= sub
+                    li += 1
+                }
+            } else {
+                let li: i32 = n_layers - 1
+                while li >= 0 && rem > 0 {
+                    let cur = heights[li.to_u64()]
+                    let sub = if cur < rem { cur } else { rem }
+                    heights[li.to_u64()] = cur - sub
+                    rem -= sub
+                    li -= 1
+                }
+            }
+            break
+        }
+        nx += ddx; ny += ddy; nz += ddz
+        y += 1
+    }
+
+    let px = ox; let py = oy; let pz = oz
+    let li: i32 = 0
+    while li < n_layers {
+        let cnt = heights[li.to_u64()]
+        if cnt != 0 {
+            let sp = ft.pool[(poff + 4 + li * 2 + 1).to_u64()]
+            let k: i32 = 0
+            while k < cnt {
+                let st_i = crimson.feat_core.sample_state_opt(ft, reg, sp, px, py, pz, mut rng)
+                if st_i >= 0 { let _ = reg.set_block(ft, px, py, pz, st_i.to_u16()) }
+                px += ddx; py += ddy; pz += ddz
+                k += 1
+            }
+        }
+        li += 1
+    }
+    true
+}
+
+// ---- Kind 15: VegetationPatchFeature & WaterloggedVegetationPatchFeature ----
+priv fn veg_is_exposed(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) -> bool {
+    if !ft.is_sturdy(reg.get_block(x, y, z - 1), 3) { return true } // NORTH -> opp SOUTH(3)
+    if !ft.is_sturdy(reg.get_block(x + 1, y, z), 4) { return true } // EAST -> opp WEST(4)
+    if !ft.is_sturdy(reg.get_block(x, y, z + 1), 2) { return true } // SOUTH -> opp NORTH(2)
+    if !ft.is_sturdy(reg.get_block(x - 1, y, z), 5) { return true } // WEST -> opp EAST(5)
+    if !ft.is_sturdy(reg.get_block(x, y - 1, z), 1) { return true } // DOWN -> opp UP(1)
+    false
+}
+
+priv fn place_veg_patch(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, poff: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let is_wl = ft.pool[poff.to_u64()] != 0
+    let inwards = ft.pool[(poff + 1).to_u64()] // 0=DOWN (floor), 1=UP (ceiling)
+    let outwards = crimson.feat_trees.dir_opp(inwards)
+    let in_dy = crimson.feat_trees.dir_dy(inwards)
+    let out_dy = crimson.feat_trees.dir_dy(outwards)
+    let ground_sp = ft.pool[(poff + 2).to_u64()]
+    let veg_pid = ft.pool[(poff + 3).to_u64()]
+    let depth_ip = ft.pool[(poff + 4).to_u64()]
+    let extra_bot = crimson.feat_core.bits_to_f32(ft.pool[(poff + 5).to_u64()])
+    let vert_range = ft.pool[(poff + 6).to_u64()]
+    let veg_chance = crimson.feat_core.bits_to_f32(ft.pool[(poff + 7).to_u64()])
+    let xzr_ip = ft.pool[(poff + 8).to_u64()]
+    let extra_edge = crimson.feat_core.bits_to_f32(ft.pool[(poff + 9).to_u64()])
+    let repl_cnt = ft.pool[(poff + 10).to_u64()]
+    let repl_off = poff + 11
+
+    let x_rad = crimson.feat_core.sample_int(ft, xzr_ip, mut rng) + 1
+    let z_rad = crimson.feat_core.sample_int(ft, xzr_ip, mut rng) + 1
+
+    let surface = crimson.feat_trees.JavaBlockPosSet.new()
+    let dx = -x_rad
+    while dx <= x_rad {
+        let is_xe = dx == -x_rad || dx == x_rad
+        let dz = -z_rad
+        while dz <= z_rad {
+            let is_ze = dz == -z_rad || dz == z_rad
+            let is_edge = is_xe || is_ze
+            let is_corner = is_xe && is_ze
+            let is_edge_nc = is_edge && !is_corner
+            if !is_corner && (!is_edge_nc || (extra_edge != 0.0f32 && !(rng.next_float() > extra_edge))) {
+                let px = ox + dx; let py = oy; let pz = oz + dz
+                let off: i32 = 0
+                while ft.is_air(reg.get_block(px, py, pz)) && off < vert_range {
+                    py += in_dy
+                    off += 1
+                }
+                let off2: i32 = 0
+                while !ft.is_air(reg.get_block(px, py, pz)) && off2 < vert_range {
+                    py += out_dy
+                    off2 += 1
+                }
+                let by = py + in_dy
+                let bst = reg.get_block(px, by, pz)
+                if ft.is_air(reg.get_block(px, py, pz)) && ft.is_sturdy(bst, outwards) {
+                    let d = crimson.feat_core.sample_int(ft, depth_ip, mut rng)
+                    if extra_bot > 0.0f32 && rng.next_float() < extra_bot { d += 1 }
+                    let g_y = by
+                    let g_ok = true
+                    let di: i32 = 0
+                    while di < d {
+                        let st_i = crimson.feat_core.sample_state_opt(ft, reg, ground_sp, px, g_y, pz, mut rng)
+                        let cur_b = reg.get_block(px, g_y, pz)
+                        if st_i >= 0 && ft.state_block_id[st_i.to_u64()] != ft.state_block_id[cur_b.to_u64()] {
+                            if !is_in_pool_blocks(ft, cur_b, repl_off, repl_cnt) {
+                                g_ok = di != 0
+                                break
+                            }
+                            reg.set_block(ft, px, g_y, pz, st_i.to_u16())
+                            g_y += in_dy
+                        }
+                        di += 1
+                    }
+                    if g_ok {
+                        let _ = surface.add(px, by, pz)
+                    }
+                }
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+
+    let final_x: Vec<i32> = Vec.new()
+    let final_y: Vec<i32> = Vec.new()
+    let final_z: Vec<i32> = Vec.new()
+    if is_wl {
+        let sx: Vec<i32> = Vec.new(); let sy: Vec<i32> = Vec.new(); let sz: Vec<i32> = Vec.new()
+        surface.to_vecs(mut sx, mut sy, mut sz)
+        let ws = crimson.feat_trees.JavaBlockPosSet.new()
+        let i: u64 = 0u64
+        while i < sx.len() {
+            if !veg_is_exposed(ft, reg, sx[i], sy[i], sz[i]) {
+                let _ = ws.add(sx[i], sy[i], sz[i])
+            }
+            i += 1u64
+        }
+        ws.to_vecs(mut final_x, mut final_y, mut final_z)
+        let j: u64 = 0u64
+        while j < final_x.len() {
+            reg.set_block(ft, final_x[j], final_y[j], final_z[j], crimson.feat_tables.STATE_WATER)
+            j += 1u64
+        }
+    } else {
+        surface.to_vecs(mut final_x, mut final_y, mut final_z)
+    }
+
+    let k: u64 = 0u64
+    while k < final_x.len() {
+        if veg_chance > 0.0f32 && rng.next_float() < veg_chance {
+            let vx = final_x[k]; let vy = final_y[k]; let vz = final_z[k]
+            if is_wl {
+                if place_placed(ctx, mut reg, veg_pid, false, mut rng, vx, vy - 1 + out_dy, vz) {
+                    let placed = reg.get_block(vx, vy, vz)
+                    if ft.has_waterlogged(placed) && (ft.state_flags[placed.to_u64()] & crimson.feat_tables.FLAG_WATERLOGGED) == 0u32 {
+                        let wt = ft.state_wl_true[placed.to_u64()]
+                        if wt != 0xFFFFu16 { let _ = reg.set_block(ft, vx, vy, vz, wt) }
+                    }
+                }
+            } else {
+                let _ = place_placed(ctx, mut reg, veg_pid, false, mut rng, vx, vy + out_dy, vz)
+            }
+        }
+        k += 1u64
+    }
+
+    final_x.len() > 0u64
+}
+
+// ---- Kind 16: MultifaceGrowthFeature + MultifaceSpreader (exact MC 26.4.1) ----
+priv fn util_shuffle_dirs(mut dirs: Vec<i32>, mut rng: crimson.feat_core.WorldgenRng) {
+    let i = dirs.len().to_i32()
+    while i > 1 {
+        let sw = rng.bounded(i).to_u64()
+        let im1 = (i - 1).to_u64()
+        let tmp = dirs[sw]
+        dirs[sw] = dirs[im1]
+        dirs[im1] = tmp
+        i -= 1
+    }
+}
+
+priv fn mf_block_id(ft: crimson.feat_tables.FeatTables, mf_k: i32) -> i32 {
+    if mf_k == 0 { return ft.pool[crimson.feat_tables.C_BLK_GLOW_LICHEN] }
+    if mf_k == 1 { return ft.pool[crimson.feat_tables.C_BLK_SCULK_VEIN] }
+    ft.pool[crimson.feat_tables.C_BLK_RESIN_CLUMP]
+}
+
+priv fn mf_is_air_or_water(ft: crimson.feat_tables.FeatTables, st: u16) -> bool {
+    ft.is_air(st) || ft.state_block_id[st.to_u64()] == crimson.feat_tables.BLOCK_WATER
+}
+
+priv fn mf_get_state_for_placement(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, mf_k: i32, mf_bid: i32, old_st: u16, x: i32, y: i32, z: i32, pdir: i32) -> i32 {
+    let same_blk = ft.state_block_id[old_st.to_u64()].to_i32() == mf_bid
+    let cur_mask: i32 = if same_blk { ft.state_mf_mask[old_st.to_u64()].to_i32() } else { 0 }
+    if same_blk && (cur_mask & (1 << pdir)) != 0 { return -1 }
+    let nx = x + crimson.feat_trees.dir_dx(pdir)
+    let ny = y + crimson.feat_trees.dir_dy(pdir)
+    let nz = z + crimson.feat_trees.dir_dz(pdir)
+    if !ft.can_attach_multiface(reg.get_block(nx, ny, nz), pdir) { return -1 }
+
+    let wl: i32 = if same_blk {
+        if (ft.state_flags[old_st.to_u64()] & crimson.feat_tables.FLAG_WATERLOGGED) != 0u32 { 1 } else { 0 }
+    } else if ft.is_water_source_fluid(old_st) {
+        1
+    } else {
+        0
+    }
+    let new_mask = cur_mask | (1 << pdir)
+    let res = ft.mf_table[(mf_k * 128 + wl * 64 + new_mask).to_u64()]
+    if res == 0xFFFFu16 { return -1 }
+    res.to_i32()
+}
+
+priv fn mf_can_spread_into(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, mf_k: i32, mf_bid: i32, px: i32, py: i32, pz: i32, face: i32) -> i32 {
+    let ex = reg.get_block(px, py, pz)
+    let repl = ft.is_air(ex)
+        || ft.state_block_id[ex.to_u64()].to_i32() == mf_bid
+        || (ft.state_block_id[ex.to_u64()] == crimson.feat_tables.BLOCK_WATER && ft.is_water_source_fluid(ex))
+    if !repl { return -1 }
+    mf_get_state_for_placement(ft, reg, mf_k, mf_bid, ex, px, py, pz, face)
+}
+
+priv fn mf_spread_random(ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3, mf_k: i32, mf_bid: i32, st: u16, x: i32, y: i32, z: i32, start_face: i32, mut rng: crimson.feat_core.WorldgenRng) {
+    // Direction.allShuffled(random): Direction.values() = [DOWN(0), UP(1), NORTH(2), SOUTH(3), WEST(4), EAST(5)]
+    let sdirs: Vec<i32> = Vec.new()
+    sdirs.push(0); sdirs.push(1); sdirs.push(2); sdirs.push(3); sdirs.push(4); sdirs.push(5)
+    util_shuffle_dirs(mut sdirs, mut rng)
+
+    let cur_mask = ft.state_mf_mask[st.to_u64()].to_i32()
+    let sf_ax = start_face >> 1
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let sd = sdirs[i]
+        if (sd >> 1) != sf_ax && (cur_mask & (1 << start_face)) != 0 && (cur_mask & (1 << sd)) == 0 {
+            // 0: SAME_POSITION (pos, sd)
+            let ns0 = mf_can_spread_into(ft, reg, mf_k, mf_bid, x, y, z, sd)
+            if ns0 >= 0 { reg.set_block(ft, x, y, z, ns0.to_u16()); return }
+            // 1: SAME_PLANE (pos.rel(sd), start_face)
+            let px1 = x + crimson.feat_trees.dir_dx(sd)
+            let py1 = y + crimson.feat_trees.dir_dy(sd)
+            let pz1 = z + crimson.feat_trees.dir_dz(sd)
+            let ns1 = mf_can_spread_into(ft, reg, mf_k, mf_bid, px1, py1, pz1, start_face)
+            if ns1 >= 0 { reg.set_block(ft, px1, py1, pz1, ns1.to_u16()); return }
+            // 2: WRAP_AROUND (pos.rel(sd).rel(start_face), sd.opp)
+            let px2 = px1 + crimson.feat_trees.dir_dx(start_face)
+            let py2 = py1 + crimson.feat_trees.dir_dy(start_face)
+            let pz2 = pz1 + crimson.feat_trees.dir_dz(start_face)
+            let ns2 = mf_can_spread_into(ft, reg, mf_k, mf_bid, px2, py2, pz2, crimson.feat_trees.dir_opp(sd))
+            if ns2 >= 0 { reg.set_block(ft, px2, py2, pz2, ns2.to_u16()); return }
+        }
+        i += 1u64
+    }
+}
+
+priv fn mf_valid_dirs(ceil: bool, floor: bool, wall: bool, excl: i32) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    if ceil && excl != 1 { out.push(1) } // UP
+    if floor && excl != 0 { out.push(0) } // DOWN
+    if wall {
+        // Direction.Plane.HORIZONTAL = NORTH(2), EAST(5), SOUTH(3), WEST(4)
+        if excl != 2 { out.push(2) }
+        if excl != 5 { out.push(5) }
+        if excl != 3 { out.push(3) }
+        if excl != 4 { out.push(4) }
+    }
+    out
+}
+
+priv fn mf_try_place(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mf_k: i32, mf_bid: i32, spread_ch: f32, on_off: i32, on_cnt: i32,
+    x: i32, y: i32, z: i32, old_st: u16, mut rng: crimson.feat_core.WorldgenRng, pdirs: Vec<i32>
+) -> bool {
+    let i: u64 = 0u64
+    while i < pdirs.len() {
+        let pd = pdirs[i]
+        let nx = x + crimson.feat_trees.dir_dx(pd)
+        let ny = y + crimson.feat_trees.dir_dy(pd)
+        let nz = z + crimson.feat_trees.dir_dz(pd)
+        if is_in_pool_blocks(ft, reg.get_block(nx, ny, nz), on_off, on_cnt) {
+            let nst = mf_get_state_for_placement(ft, reg, mf_k, mf_bid, old_st, x, y, z, pd)
+            if nst < 0 { return false }
+            reg.set_block(ft, x, y, z, nst.to_u16())
+            if rng.next_float() < spread_ch {
+                mf_spread_random(ft, mut reg, mf_k, mf_bid, nst.to_u16(), x, y, z, pd, mut rng)
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn place_multiface(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, poff: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let mf_k = ft.pool[poff.to_u64()]
+    let search_range = ft.pool[(poff + 1).to_u64()]
+    let can_floor = ft.pool[(poff + 2).to_u64()] != 0
+    let can_ceil = ft.pool[(poff + 3).to_u64()] != 0
+    let can_wall = ft.pool[(poff + 4).to_u64()] != 0
+    let spread_ch = crimson.feat_core.bits_to_f32(ft.pool[(poff + 5).to_u64()])
+    let on_cnt = ft.pool[(poff + 6).to_u64()]
+    let on_off = poff + 7
+    let mf_bid = mf_block_id(ft, mf_k)
+
+    let ost = reg.get_block(ox, oy, oz)
+    if !mf_is_air_or_water(ft, ost) { return false }
+
+    let sdirs = mf_valid_dirs(can_ceil, can_floor, can_wall, -1)
+    util_shuffle_dirs(mut sdirs, mut rng)
+    if mf_try_place(ft, mut reg, mf_k, mf_bid, spread_ch, on_off, on_cnt, ox, oy, oz, ost, mut rng, sdirs) {
+        return true
+    }
+
+    let si: u64 = 0u64
+    while si < sdirs.len() {
+        let sd = sdirs[si]
+        let pdirs = mf_valid_dirs(can_ceil, can_floor, can_wall, crimson.feat_trees.dir_opp(sd))
+        util_shuffle_dirs(mut pdirs, mut rng)
+        let k: i32 = 0
+        while k < search_range {
+            // Exact Vanilla MC-249435: pos.setWithOffset(origin, searchDirection)
+            let px = ox + crimson.feat_trees.dir_dx(sd)
+            let py = oy + crimson.feat_trees.dir_dy(sd)
+            let pz = oz + crimson.feat_trees.dir_dz(sd)
+            let st = reg.get_block(px, py, pz)
+            if !mf_is_air_or_water(ft, st) && ft.state_block_id[st.to_u64()].to_i32() != mf_bid {
+                break
+            }
+            if mf_try_place(ft, mut reg, mf_k, mf_bid, spread_ch, on_off, on_cnt, px, py, pz, st, mut rng, pdirs) {
+                return true
+            }
+            k += 1
+        }
+        si += 1u64
+    }
+    false
+}
+
+// ---- Kind 17: VinesFeature (exact MC 26.4.1) ----
+priv fn place_vines(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    if !ft.is_air(reg.get_block(ox, oy, oz)) { return false }
+    // Direction.values(): DOWN(0) skipped, UP(1), NORTH(2), SOUTH(3), WEST(4), EAST(5)
+    let d: i32 = 1
+    while d < 6 {
+        let nx = ox + crimson.feat_trees.dir_dx(d)
+        let ny = oy + crimson.feat_trees.dir_dy(d)
+        let nz = oz + crimson.feat_trees.dir_dz(d)
+        if ft.can_attach_multiface(reg.get_block(nx, ny, nz), d) {
+            let vst = ft.vine_face_states[d.to_u64()]
+            if vst != 0xFFFFu16 {
+                reg.set_block(ft, ox, oy, oz, vst)
+                return true
+            }
+        }
+        d += 1
+    }
+    false
+}
+
+// ---- Dispatch a Feature by feature_id ----
+pub fn exec_feature(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, feat_id: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let fbase = (feat_id * 3).to_u64()
+    let kind = ft.features[fbase]
+    let poff = ft.features[fbase + 1u64]
+    if kind == 1 { return place_ore(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 2 { return place_scattered_ore(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 3 { return place_disk(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 4 { return place_underwater_magma(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 5 { return place_spring(ctx, mut reg, poff, ox, oy, oz) }
+    if kind == 6 { return place_freeze_top_layer(ctx, mut reg, ox, oz) }
+    if kind == 7 { return place_simple_block(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 8 {
+        // SequenceFeature: short-circuits on first child returning false!
+        let cnt = ft.pool[poff.to_u64()]
+        let i = 0
+        while i < cnt {
+            let pid = ft.pool[(poff + 1 + i).to_u64()]
+            if !place_placed(ctx, mut reg, pid, false, mut rng, ox, oy, oz) { return false }
+            i += 1
+        }
+        return true
+    }
+    if kind == 13 {
+        // OverlayFeature: runs all children, returns true if any placed
+        let cnt = ft.pool[poff.to_u64()]
+        let any = false
+        let i = 0
+        while i < cnt {
+            let pid = ft.pool[(poff + 1 + i).to_u64()]
+            if place_placed(ctx, mut reg, pid, false, mut rng, ox, oy, oz) { any = true }
+            i += 1
+        }
+        return any
+    }
+    if kind == 9 {
+        // RandomSelectorFeature
+        let def_p = ft.pool[poff.to_u64()]
+        let cnt = ft.pool[(poff + 1).to_u64()]
+        let i = 0
+        while i < cnt {
+            let pid = ft.pool[(poff + 2 + i * 2).to_u64()]
+            let ch = crimson.feat_core.bits_to_f32(ft.pool[(poff + 2 + i * 2 + 1).to_u64()])
+            if rng.next_float() < ch {
+                return place_placed(ctx, mut reg, pid, false, mut rng, ox, oy, oz)
+            }
+            i += 1
+        }
+        return place_placed(ctx, mut reg, def_p, false, mut rng, ox, oy, oz)
+    }
+    if kind == 10 {
+        // WeightedRandomSelectorFeature
+        let total = ft.pool[poff.to_u64()]
+        let cnt = ft.pool[(poff + 1).to_u64()]
+        let sel = rng.bounded(total)
+        let i = 0
+        while i < cnt {
+            let w = ft.pool[(poff + 2 + i * 2).to_u64()]
+            sel -= w
+            if sel < 0 {
+                let pid = ft.pool[(poff + 2 + i * 2 + 1).to_u64()]
+                return place_placed(ctx, mut reg, pid, false, mut rng, ox, oy, oz)
+            }
+            i += 1
+        }
+        return false
+    }
+    if kind == 11 {
+        // SimpleRandomSelectorFeature
+        let cnt = ft.pool[poff.to_u64()]
+        let idx = rng.bounded(cnt)
+        let pid = ft.pool[(poff + 1 + idx).to_u64()]
+        return place_placed(ctx, mut reg, pid, false, mut rng, ox, oy, oz)
+    }
+    if kind == 12 {
+        // RandomBooleanSelectorFeature
+        let pick = rng.next_boolean()
+        let pid = if pick { ft.pool[poff.to_u64()] } else { ft.pool[(poff + 1).to_u64()] }
+        return place_placed(ctx, mut reg, pid, false, mut rng, ox, oy, oz)
+    }
+    if kind == 14 { return place_block_column(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 15 { return place_veg_patch(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 16 { return place_multiface(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 17 { return place_vines(ctx, mut reg, ox, oy, oz) }
+    if kind == 18 { return crimson.feat_trees.place_huge_mushroom(ctx, mut reg, poff, true, mut rng, ox, oy, oz) }
+    if kind == 19 { return crimson.feat_trees.place_huge_mushroom(ctx, mut reg, poff, false, mut rng, ox, oy, oz) }
+    if kind == 20 { return crimson.feat_trees.place_huge_fungus(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 21 { return crimson.feat_trees.place_tree(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 22 { return crimson.feat_trees.place_fallen_tree(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 23 { return crimson.feat_world.place_block_blob(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 24 { return crimson.feat_world.place_block_pile(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 25 { return crimson.feat_world.place_bamboo(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 26 { return crimson.feat_world.place_blue_ice(ctx, mut reg, mut rng, ox, oy, oz) }
+    if kind == 27 { return crimson.feat_world.place_delta(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 28 { return crimson.feat_world.place_replace_blobs(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 29 { return crimson.feat_world.place_random_neighbor_spread(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 30 { return crimson.feat_world.place_root_system(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 31 { return crimson.feat_world.place_spike(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 32 { return crimson.feat_world.place_crevasse(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 33 { return crimson.feat_world.place_lake(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 34 { return crimson.feat_world.place_iceberg(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 35 { return crimson.feat_world.place_geode(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 36 { return crimson.feat_world.place_speleothem_cluster(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 37 { return crimson.feat_world.place_large_speleothem(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 38 { return crimson.feat_world.place_monster_room(ctx, mut reg, mut rng, ox, oy, oz) }
+    if kind == 39 { return crimson.feat_world.place_fossil(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 40 { return crimson.feat_world.place_chorus_plant(ctx, mut reg, mut rng, ox, oy, oz) }
+    if kind == 41 { return crimson.feat_world.place_end_spike(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 42 { return crimson.feat_world.place_end_island(ctx, mut reg, mut rng, ox, oy, oz) }
+    if kind == 43 { return crimson.feat_world.place_end_gateway(ctx, mut reg, ox, oy, oz) }
+    if kind == 44 { return crimson.feat_world.place_end_podium(ctx, mut reg, poff, ox, oy, oz) }
+    if kind == 45 { return crimson.feat_world.place_end_platform(ctx, mut reg, ox, oy, oz) }
+    if kind == 46 { return crimson.feat_world.place_void_start_platform(ctx, mut reg, ox, oy, oz) }
+    if kind == 47 { return crimson.feat_world.place_bonus_chest(ctx, mut reg, mut rng, ox, oy, oz) }
+    if kind == 48 { return true }
+    if kind == 49 { return crimson.feat_world.place_coral_claw(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 50 { return crimson.feat_world.place_coral_tree(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 51 { return crimson.feat_world.place_projected_patchy_square(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 52 { return crimson.feat_world.place_single_block_pillar(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 53 { return crimson.feat_world.place_stepped_column_cluster(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 54 { return crimson.feat_world.place_speleothem(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 55 { return crimson.feat_world.place_sculk_patch(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    if kind == 56 { return crimson.feat_world.place_template(ctx, mut reg, poff, mut rng, ox, oy, oz) }
+    false
+}
+
+// ---- Exact MC 26.4.1 FeaturePlacer DFS Stack ----
+pub fn place_placed(
+    ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, placed_id: i32, biome_check: bool,
+    mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32
+) -> bool {
+    let ft = ctx.ft
+    let pbase = (placed_id * 3).to_u64()
+    let feat_id = ft.placed[pbase]
+    let moff = ft.placed[pbase + 1u64]
+    let mcnt = ft.placed[pbase + 2u64]
+
+    if mcnt == 0 {
+        return exec_feature(ctx, mut reg, feat_id, mut rng, ox, oy, oz)
+    }
+
+    let top_p = if biome_check { placed_id } else { -1 }
+    let sx: Vec<i32> = Vec.new()
+    let sy: Vec<i32> = Vec.new()
+    let sz: Vec<i32> = Vec.new()
+    let sm: Vec<i32> = Vec.new()
+    let mx: Vec<i32> = Vec.new()
+    let my: Vec<i32> = Vec.new()
+    let mz: Vec<i32> = Vec.new()
+
+    sx.push(ox); sy.push(oy); sz.push(oz); sm.push(0)
+    let placed_any = false
+
+    while sx.len() > 0u64 {
+        let px = sx.pop() ?? 0; let py = sy.pop() ?? 0; let pz = sz.pop() ?? 0; let mi = sm.pop() ?? 0
+
+        mx.clear(); my.clear(); mz.clear()
+        let mod_id = ft.pool[(moff + mi).to_u64()]
+        crimson.feat_core.apply_modifier(ctx, mut reg, top_p, mod_id, px, py, pz, mut rng, mut mx, mut my, mut mz)
+
+        let next_mi = mi + 1
+        let n_out = mx.len().to_i32()
+        if next_mi < mcnt {
+            let i = n_out - 1
+            while i >= 0 {
+                let iu = i.to_u64()
+                sx.push(mx[iu]); sy.push(my[iu]); sz.push(mz[iu]); sm.push(next_mi)
+                i -= 1
+            }
+        } else {
+            let i = 0
+            while i < n_out {
+                let iu = i.to_u64()
+                if exec_feature(ctx, mut reg, feat_id, mut rng, mx[iu], my[iu], mz[iu]) {
+                    placed_any = true
+                }
+                i += 1
+            }
+        }
+    }
+    placed_any
+}
+
+// ---- Run a single Decoration Step with shared WorldgenRng (exact ChunkGenerator.applyBiomeDecoration) ----
+pub fn run_decor_step_rng(
+    ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, dim_idx: i32, step_idx: i32,
+    dseed: i64, possible_biomes: Vec<u16>, mut rng: crimson.feat_core.WorldgenRng
+) -> i32 {
+    let ft = ctx.ft
+    let dslot = (dim_idx * 11 + step_idx).to_u64()
+    let step_off = ft.dim_step_off[dslot]
+    let step_cnt = ft.dim_step_cnt[dslot]
+    if step_cnt == 0 { return 0 }
+
+    // Build sorted set of global feature indices present in possible_biomes at step_idx
+    let active: Vec<u8> = Vec.new()
+    for _ in 0..step_cnt { active.push(0u8) }
+
+    let bi: u64 = 0u64
+    let bn = possible_biomes.len()
+    while bi < bn {
+        let bid = possible_biomes[bi].to_i32()
+        let bslot = (bid * 11 + step_idx).to_u64()
+        let boff = ft.biome_step_off[bslot]
+        let bcnt = ft.biome_step_cnt[bslot]
+        let j = 0
+        while j < bcnt {
+            let pid = ft.pool[(boff + j).to_u64()]
+            // Find global index in step_off..step_off+step_cnt
+            let g = 0
+            while g < step_cnt {
+                if ft.pool[(step_off + g).to_u64()] == pid {
+                    active[g.to_u64()] = 1u8
+                    break
+                }
+                g += 1
+            }
+            j += 1
+        }
+        bi += 1u64
+    }
+
+    let ox = reg.ccx << 4
+    let oy = reg.min_y
+    let oz = reg.ccz << 4
+    let placed_cnt: i32 = 0
+    let g = 0
+    while g < step_cnt {
+        if active[g.to_u64()] != 0u8 {
+            let pid = ft.pool[(step_off + g).to_u64()]
+            rng.set_feature_seed(dseed, g, step_idx)
+            if place_placed(ctx, mut reg, pid, true, mut rng, ox, oy, oz) {
+                placed_cnt += 1
+            }
+        }
+        g += 1
+    }
+    placed_cnt
+}
+
+pub fn run_decor_step(
+    ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, dim_idx: i32, step_idx: i32,
+    dseed: i64, possible_biomes: Vec<u16>
+) -> i32 {
+    let rng = crimson.feat_core.WorldgenRng.new(0u64)
+    run_decor_step_rng(ctx, mut reg, dim_idx, step_idx, dseed, possible_biomes, mut rng)
+}

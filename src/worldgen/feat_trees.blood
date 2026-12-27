@@ -1,0 +1,2389 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.feat_trees
+
+// Exact MC 26.4.1 TreeFeature, FallenTreeFeature, HugeRedMushroomFeature, HugeBrownMushroomFeature, HugeFungusFeature!
+// Includes exact JavaBlockPosSet (matching Java HashSet<BlockPos> iteration order!),
+// exact TreeDecorator.Context Y-sort, and exact BFS updateLeaves (DISTANCE 1..7).
+
+// Direction step helpers: 0=DOWN, 1=UP, 2=NORTH, 3=SOUTH, 4=WEST, 5=EAST
+pub fn dir_dx(d: i32) -> i32 { if d == 4 { -1 } else if d == 5 { 1 } else { 0 } }
+pub fn dir_dy(d: i32) -> i32 { if d == 0 { -1 } else if d == 1 { 1 } else { 0 } }
+pub fn dir_dz(d: i32) -> i32 { if d == 2 { -1 } else if d == 3 { 1 } else { 0 } }
+pub fn dir_opp(d: i32) -> i32 {
+    if d == 0 { 1 } else if d == 1 { 0 } else if d == 2 { 3 } else if d == 3 { 2 } else if d == 4 { 5 } else { 4 }
+}
+// Direction.Plane.HORIZONTAL = [NORTH(2), EAST(5), SOUTH(3), WEST(4)]
+pub fn horiz_to_dir(h: i32) -> i32 {
+    if h == 0 { 2 } else if h == 1 { 5 } else if h == 2 { 3 } else { 4 }
+}
+pub fn horiz_cw(h: i32) -> i32 { (h + 1) & 3 }
+
+// ---- Exact Java HashSet<BlockPos> (capacity 16, loadFactor 0.75, Vec3i.hashCode + h^(h>>>16)) ----
+pub struct JavaBlockPosSet {
+    pub cap: i32,
+    pub size: i32,
+    pub threshold: i32,
+    pub heads: Vec<i32>, // per-bucket head node index (-1 = empty)
+    pub xs: Vec<i32>,
+    pub ys: Vec<i32>,
+    pub zs: Vec<i32>,
+    pub hashes: Vec<i32>,
+    pub nexts: Vec<i32>,
+}
+
+@overflow(wrap)
+priv fn blockpos_spread_hash(x: i32, y: i32, z: i32) -> i32 {
+    let h = (y + z * 31) * 31 + x
+    let hu = h.to_u32()
+    (hu ^ (hu >> 16)).to_i32()
+}
+
+pub fn JavaBlockPosSet.new() -> JavaBlockPosSet {
+    let heads: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < 16 { heads.push(-1); i += 1 }
+    JavaBlockPosSet {
+        cap: 16, size: 0, threshold: 12,
+        heads: heads, xs: Vec.new(), ys: Vec.new(), zs: Vec.new(), hashes: Vec.new(), nexts: Vec.new(),
+    }
+}
+
+priv fn JavaBlockPosSet.resize(mut s: JavaBlockPosSet) {
+    let new_cap = s.cap * 2
+    let new_heads: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < new_cap { new_heads.push(-1); i += 1 }
+    let old_cap = s.cap
+    let bi: i32 = 0
+    while bi < old_cap {
+        let lo_head: i32 = -1; let lo_tail: i32 = -1
+        let hi_head: i32 = -1; let hi_tail: i32 = -1
+        let cur = s.heads[bi.to_u64()]
+        while cur != -1 {
+            let nxt = s.nexts[cur.to_u64()]
+            s.nexts[cur.to_u64()] = -1
+            if (s.hashes[cur.to_u64()] & old_cap) == 0 {
+                if lo_tail == -1 { lo_head = cur } else { s.nexts[lo_tail.to_u64()] = cur }
+                lo_tail = cur
+            } else {
+                if hi_tail == -1 { hi_head = cur } else { s.nexts[hi_tail.to_u64()] = cur }
+                hi_tail = cur
+            }
+            cur = nxt
+        }
+        if lo_head != -1 { new_heads[bi.to_u64()] = lo_head }
+        if hi_head != -1 { new_heads[(bi + old_cap).to_u64()] = hi_head }
+        bi += 1
+    }
+    s.heads = new_heads
+    s.cap = new_cap
+    s.threshold = (new_cap * 3) / 4
+}
+
+pub fn JavaBlockPosSet.add(mut s: JavaBlockPosSet, x: i32, y: i32, z: i32) -> bool {
+    let h = blockpos_spread_hash(x, y, z)
+    let bi = (h & (s.cap - 1)).to_u64()
+    let cur = s.heads[bi]
+    let tail: i32 = -1
+    while cur != -1 {
+        let cu = cur.to_u64()
+        if s.hashes[cu] == h && s.xs[cu] == x && s.ys[cu] == y && s.zs[cu] == z {
+            return false
+        }
+        tail = cur
+        cur = s.nexts[cu]
+    }
+    let idx = s.xs.len().to_i32()
+    s.xs.push(x); s.ys.push(y); s.zs.push(z); s.hashes.push(h); s.nexts.push(-1)
+    if tail == -1 { s.heads[bi] = idx } else { s.nexts[tail.to_u64()] = idx }
+    s.size += 1
+    if s.size > s.threshold { s.resize() }
+    true
+}
+
+pub fn JavaBlockPosSet.contains(s: JavaBlockPosSet, x: i32, y: i32, z: i32) -> bool {
+    let h = blockpos_spread_hash(x, y, z)
+    let bi = (h & (s.cap - 1)).to_u64()
+    let cur = s.heads[bi]
+    while cur != -1 {
+        let cu = cur.to_u64()
+        if s.hashes[cu] == h && s.xs[cu] == x && s.ys[cu] == y && s.zs[cu] == z { return true }
+        cur = s.nexts[cu]
+    }
+    false
+}
+
+// Iterate in exact Java HashSet bucket order into out_x/y/z
+pub fn JavaBlockPosSet.to_vecs(s: JavaBlockPosSet, mut ox: Vec<i32>, mut oy: Vec<i32>, mut oz: Vec<i32>) {
+    let bi: i32 = 0
+    while bi < s.cap {
+        let cur = s.heads[bi.to_u64()]
+        while cur != -1 {
+            let cu = cur.to_u64()
+            ox.push(s.xs[cu]); oy.push(s.ys[cu]); oz.push(s.zs[cu])
+            cur = s.nexts[cu]
+        }
+        bi += 1
+    }
+}
+
+// Stable insertion sort by Y (exact match to Java TimSort on Comparator.comparingInt(Vec3i::getY) for small/moderate tree lists!)
+priv fn sort_by_y_stable(mut xs: Vec<i32>, mut ys: Vec<i32>, mut zs: Vec<i32>) {
+    let n = ys.len().to_i32()
+    let i: i32 = 1
+    while i < n {
+        let kx = xs[i.to_u64()]; let ky = ys[i.to_u64()]; let kz = zs[i.to_u64()]
+        let j = i - 1
+        while j >= 0 && ys[j.to_u64()] > ky {
+            xs[(j + 1).to_u64()] = xs[j.to_u64()]
+            ys[(j + 1).to_u64()] = ys[j.to_u64()]
+            zs[(j + 1).to_u64()] = zs[j.to_u64()]
+            j -= 1
+        }
+        xs[(j + 1).to_u64()] = kx; ys[(j + 1).to_u64()] = ky; zs[(j + 1).to_u64()] = kz
+        i += 1
+    }
+}
+
+// Exact Util.shuffle on parallel (x, y, z) vecs
+priv fn shuffle_pos_vecs(mut xs: Vec<i32>, mut ys: Vec<i32>, mut zs: Vec<i32>, mut rng: crimson.feat_core.WorldgenRng) {
+    let i = xs.len().to_i32()
+    while i > 1 {
+        let swap_to = rng.bounded(i).to_u64()
+        let last = (i - 1).to_u64()
+        let tx = xs[last]; xs[last] = xs[swap_to]; xs[swap_to] = tx
+        let ty = ys[last]; ys[last] = ys[swap_to]; ys[swap_to] = ty
+        let tz = zs[last]; zs[last] = zs[swap_to]; zs[swap_to] = tz
+        i -= 1
+    }
+}
+
+// ---- Tree helpers ----
+pub fn valid_tree_pos(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) -> bool {
+    let st = reg.get_block(x, y, z)
+    ft.is_air(st) || ft.has_tag(st, ft.pool[crimson.feat_tables.C_TAG_REPL_BY_TREES])
+}
+
+priv fn is_vine_pos(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) -> bool {
+    ft.state_block_id[reg.get_block(x, y, z).to_u64()].to_i32() == ft.pool[crimson.feat_tables.C_BLK_VINE]
+}
+
+priv fn is_air_or_leaves(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) -> bool {
+    let st = reg.get_block(x, y, z)
+    ft.is_air(st) || ft.has_tag(st, ft.pool[crimson.feat_tables.C_TAG_LEAVES])
+}
+
+priv fn trunk_is_free(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) -> bool {
+    valid_tree_pos(ft, reg, x, y, z) || ft.has_tag(reg.get_block(x, y, z), ft.pool[crimson.feat_tables.C_TAG_LOGS])
+}
+
+priv fn feat_size_at_height(ft: crimson.feat_tables.FeatTables, ms_off: i32, tree_h: i32, yo: i32) -> i32 {
+    let kind = ft.pool[ms_off.to_u64()]
+    if kind == 1 {
+        let lim = ft.pool[(ms_off + 2).to_u64()]
+        if yo < lim { ft.pool[(ms_off + 3).to_u64()] } else { ft.pool[(ms_off + 4).to_u64()] }
+    } else {
+        let lim = ft.pool[(ms_off + 2).to_u64()]
+        let ulim = ft.pool[(ms_off + 3).to_u64()]
+        if yo < lim { ft.pool[(ms_off + 4).to_u64()] }
+        else if yo >= tree_h - ulim { ft.pool[(ms_off + 6).to_u64()] }
+        else { ft.pool[(ms_off + 5).to_u64()] }
+    }
+}
+
+priv fn get_max_free_tree_height(
+    ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3,
+    ms_off: i32, tp_kind: i32, tp_off: i32, ignore_vines: bool, max_h: i32, ox: i32, oy: i32, oz: i32
+) -> i32 {
+    let has_cgt = tp_kind == 9
+    let cgt_cnt = if has_cgt { ft.pool[(tp_off + 7).to_u64()] } else { 0 }
+    let cgt_off = tp_off + 8
+    let y = 0
+    while y <= max_h + 1 {
+        let r = feat_size_at_height(ft, ms_off, max_h, y)
+        let x = -r
+        while x <= r {
+            let z = -r
+            while z <= r {
+                let free = trunk_is_free(ft, reg, ox + x, oy + y, oz + z)
+                    || (has_cgt && is_in_pool_bids(ft, reg.get_block(ox + x, oy + y, oz + z), cgt_off, cgt_cnt))
+                if !free || (!ignore_vines && is_vine_pos(ft, reg, ox + x, oy + y, oz + z)) {
+                    return y - 2
+                }
+                z += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    max_h
+}
+
+priv fn place_below_trunk(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut trunks: JavaBlockPosSet, bt_sp: i32, mut rng: crimson.feat_core.WorldgenRng, x: i32, y: i32, z: i32
+) {
+    let st = crimson.feat_core.sample_state_opt(ft, reg, bt_sp, x, y, z, mut rng)
+    if st >= 0 {
+        let _ = trunks.add(x, y, z)
+        let _ = reg.set_block(ft, x, y, z, st.to_u16())
+    }
+}
+
+priv fn is_in_pool_bids(ft: crimson.feat_tables.FeatTables, st: u16, off: i32, cnt: i32) -> bool {
+    let bid = ft.state_block_id[st.to_u64()].to_i32()
+    let i: i32 = 0
+    while i < cnt {
+        if ft.pool[(off + i).to_u64()] == bid { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn place_trunk_log_cgt(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut trunks: JavaBlockPosSet, tp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    x: i32, y: i32, z: i32, axis_override: i32, cgt_off: i32, cgt_cnt: i32
+) -> bool {
+    let ok = valid_tree_pos(ft, reg, x, y, z) || (cgt_cnt > 0 && is_in_pool_bids(ft, reg.get_block(x, y, z), cgt_off, cgt_cnt))
+    if ok {
+        let s = crimson.feat_core.sample_state_opt(ft, reg, tp_sp, x, y, z, mut rng)
+        let st = if s >= 0 { s.to_u16() } else { reg.get_block(x, y, z) }
+        if axis_override == 0 {
+            let sx = ft.state_axis_x[st.to_u64()]
+            if sx != 0xFFFFu16 { st = sx }
+        } else if axis_override == 2 {
+            let sz = ft.state_axis_z[st.to_u64()]
+            if sz != 0xFFFFu16 { st = sz }
+        }
+        let _ = trunks.add(x, y, z)
+        let _ = reg.set_block(ft, x, y, z, st)
+        return true
+    }
+    false
+}
+
+priv fn place_trunk_log(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut trunks: JavaBlockPosSet, tp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    x: i32, y: i32, z: i32, axis_override: i32 // -1=none, 0=X, 1=Y, 2=Z
+) -> bool {
+    place_trunk_log_cgt(ft, mut reg, mut trunks, tp_sp, mut rng, x, y, z, axis_override, 0, 0)
+}
+
+// ---- MangroveRootPlacer helpers ----
+priv fn can_place_mangrove_root(
+    ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3,
+    cgt_off: i32, cgt_cnt: i32, x: i32, y: i32, z: i32
+) -> bool {
+    valid_tree_pos(ft, reg, x, y, z) || is_in_pool_bids(ft, reg.get_block(x, y, z), cgt_off, cgt_cnt)
+}
+
+priv fn root_pot_wl(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32, st: u16) -> u16 {
+    if !ft.has_waterlogged(st) { return st }
+    if ft.is_water_fluid(reg.get_block(x, y, z)) {
+        let wt = ft.state_wl_true[st.to_u64()]
+        if wt != 0xFFFFu16 { return wt }
+    } else {
+        let wf = ft.state_wl_false[st.to_u64()]
+        if wf != 0xFFFFu16 { return wf }
+    }
+    st
+}
+
+priv fn simulate_mangrove_roots(
+    ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3,
+    mut rng: crimson.feat_core.WorldgenRng,
+    rx: i32, ry: i32, rz: i32, dir: i32,
+    ox: i32, oy: i32, oz: i32,
+    max_w: i32, max_l: i32, skew_ch: f32, cgt_off: i32, cgt_cnt: i32,
+    mut out_x: Vec<i32>, mut out_y: Vec<i32>, mut out_z: Vec<i32>, layer: i32
+) -> bool {
+    if layer == max_l || out_x.len().to_i32() > max_l { return false }
+    let ddx = rx - ox; if ddx < 0 { ddx = -ddx }
+    let ddy = ry - oy; if ddy < 0 { ddy = -ddy }
+    let ddz = rz - oz; if ddz < 0 { ddz = -ddz }
+    let width = ddx + ddy + ddz
+
+    let bx = rx; let by = ry - 1; let bz = rz
+    let nx = rx + dir_dx(dir); let ny = ry; let nz = rz + dir_dz(dir)
+
+    let cand_x: Vec<i32> = Vec.new(); let cand_y: Vec<i32> = Vec.new(); let cand_z: Vec<i32> = Vec.new()
+    if width > max_w - 3 && width <= max_w {
+        cand_x.push(bx); cand_y.push(by); cand_z.push(bz)
+        if rng.next_float() < skew_ch {
+            cand_x.push(nx); cand_y.push(ny - 1); cand_z.push(nz)
+        }
+    } else if width > max_w {
+        cand_x.push(bx); cand_y.push(by); cand_z.push(bz)
+    } else if rng.next_float() < skew_ch {
+        cand_x.push(bx); cand_y.push(by); cand_z.push(bz)
+    } else if rng.next_boolean() {
+        cand_x.push(nx); cand_y.push(ny); cand_z.push(nz)
+    } else {
+        cand_x.push(bx); cand_y.push(by); cand_z.push(bz)
+    }
+
+    let i: u64 = 0u64
+    while i < cand_x.len() {
+        let px = cand_x[i]; let py = cand_y[i]; let pz = cand_z[i]
+        if can_place_mangrove_root(ft, reg, cgt_off, cgt_cnt, px, py, pz) {
+            out_x.push(px); out_y.push(py); out_z.push(pz)
+            if !simulate_mangrove_roots(ft, reg, mut rng, px, py, pz, dir, ox, oy, oz, max_w, max_l, skew_ch, cgt_off, cgt_cnt, mut out_x, mut out_y, mut out_z, layer + 1) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn place_mangrove_roots(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut roots: JavaBlockPosSet, rp_off: i32, mut rng: crimson.feat_core.WorldgenRng,
+    ox: i32, oy: i32, oz: i32, tx: i32, ty: i32, tz: i32
+) -> bool {
+    let root_sp = ft.pool[(rp_off + 2).to_u64()]
+    let has_above = ft.pool[(rp_off + 3).to_u64()] != 0
+    let above_sp = ft.pool[(rp_off + 4).to_u64()]
+    let above_ch = crimson.feat_core.bits_to_f32(ft.pool[(rp_off + 5).to_u64()])
+    let muddy_sp = ft.pool[(rp_off + 6).to_u64()]
+    let max_w = ft.pool[(rp_off + 7).to_u64()]
+    let max_l = ft.pool[(rp_off + 8).to_u64()]
+    let skew_ch = crimson.feat_core.bits_to_f32(ft.pool[(rp_off + 9).to_u64()])
+    let cgt_cnt = ft.pool[(rp_off + 10).to_u64()]
+    let cgt_off = rp_off + 11
+    let mri_cnt = ft.pool[(cgt_off + cgt_cnt).to_u64()]
+    let mri_off = cgt_off + cgt_cnt + 1
+
+    let cy = oy
+    while cy < ty {
+        if !can_place_mangrove_root(ft, reg, cgt_off, cgt_cnt, ox, cy, oz) { return false }
+        cy += 1
+    }
+
+    let rpx: Vec<i32> = Vec.new(); let rpy: Vec<i32> = Vec.new(); let rpz: Vec<i32> = Vec.new()
+    rpx.push(tx); rpy.push(ty - 1); rpz.push(tz)
+
+    let h: i32 = 0
+    while h < 4 {
+        let dir = horiz_to_dir(h)
+        let sx = tx + dir_dx(dir); let sy = ty; let sz = tz + dir_dz(dir)
+        let dxv: Vec<i32> = Vec.new(); let dyv: Vec<i32> = Vec.new(); let dzv: Vec<i32> = Vec.new()
+        if !simulate_mangrove_roots(ft, reg, mut rng, sx, sy, sz, dir, tx, ty, tz, max_w, max_l, skew_ch, cgt_off, cgt_cnt, mut dxv, mut dyv, mut dzv, 0) {
+            return false
+        }
+        let k: u64 = 0u64
+        while k < dxv.len() { rpx.push(dxv[k]); rpy.push(dyv[k]); rpz.push(dzv[k]); k += 1u64 }
+        rpx.push(sx); rpy.push(sy); rpz.push(sz)
+        h += 1
+    }
+
+    let i: u64 = 0u64
+    while i < rpx.len() {
+        let px = rpx[i]; let py = rpy[i]; let pz = rpz[i]
+        if is_in_pool_bids(ft, reg.get_block(px, py, pz), mri_off, mri_cnt) {
+            let ms = crimson.feat_core.sample_state_opt(ft, reg, muddy_sp, px, py, pz, mut rng)
+            if ms >= 0 {
+                let st = root_pot_wl(ft, reg, px, py, pz, ms.to_u16())
+                let _ = roots.add(px, py, pz)
+                let _ = reg.set_block(ft, px, py, pz, st)
+            }
+        } else if can_place_mangrove_root(ft, reg, cgt_off, cgt_cnt, px, py, pz) {
+            let rs = crimson.feat_core.sample_state_opt(ft, reg, root_sp, px, py, pz, mut rng)
+            if rs >= 0 {
+                let st = root_pot_wl(ft, reg, px, py, pz, rs.to_u16())
+                let _ = roots.add(px, py, pz)
+                let _ = reg.set_block(ft, px, py, pz, st)
+            }
+            if has_above && rng.next_float() < above_ch && ft.is_air(reg.get_block(px, py + 1, pz)) {
+                let as_i = crimson.feat_core.sample_state_opt(ft, reg, above_sp, px, py + 1, pz, mut rng)
+                if as_i >= 0 {
+                    let st2 = root_pot_wl(ft, reg, px, py + 1, pz, as_i.to_u16())
+                    let _ = roots.add(px, py + 1, pz)
+                    let _ = reg.set_block(ft, px, py + 1, pz, st2)
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---- CherryTrunkPlacer branch helper ----
+priv fn cherry_generate_branch(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut trunks: JavaBlockPosSet, tp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    tree_h: i32, ox: i32, oy: i32, oz: i32,
+    sideways_axis: i32, branch_dir: i32, off_from_orig: i32, mid_cont_up: bool,
+    bhl_ip: i32, be_ip: i32,
+    mut att_x: Vec<i32>, mut att_y: Vec<i32>, mut att_z: Vec<i32>, mut att_ro: Vec<i32>, mut att_dbl: Vec<u8>
+) {
+    let lx = ox; let ly = oy + off_from_orig; let lz = oz
+    let end_off = tree_h - 1 + crimson.feat_core.sample_int(ft, be_ip, mut rng)
+    let extend_away = mid_cont_up || end_off < off_from_orig
+    let dist_to_trunk = crimson.feat_core.sample_int(ft, bhl_ip, mut rng) + (if extend_away { 1 } else { 0 })
+    let ex = ox + dir_dx(branch_dir) * dist_to_trunk
+    let ey = oy + end_off
+    let ez = oz + dir_dz(branch_dir) * dist_to_trunk
+    let steps_h = if extend_away { 2 } else { 1 }
+    let i: i32 = 0
+    while i < steps_h {
+        lx += dir_dx(branch_dir); lz += dir_dz(branch_dir)
+        let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, lx, ly, lz, sideways_axis)
+        i += 1
+    }
+    let vdy: i32 = if ey > ly { 1 } else { -1 }
+    while true {
+        let ax = ex - lx; if ax < 0 { ax = -ax }
+        let ay = ey - ly; if ay < 0 { ay = -ay }
+        let az = ez - lz; if az < 0 { az = -az }
+        let dist = ax + ay + az
+        if dist == 0 {
+            att_x.push(ex); att_y.push(ey + 1); att_z.push(ez); att_ro.push(0); att_dbl.push(0u8)
+            return
+        }
+        let ch_vert = ay.to_f32() / dist.to_f32()
+        let grow_vert = rng.next_float() < ch_vert
+        if grow_vert {
+            ly += vdy
+            let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, lx, ly, lz, -1)
+        } else {
+            lx += dir_dx(branch_dir); lz += dir_dz(branch_dir)
+            let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, lx, ly, lz, sideways_axis)
+        }
+    }
+}
+
+// ---- PoplarTrunkPlacer shuffled horizontal directions (exact Direction.allShuffled filter!) ----
+priv fn poplar_shuffled_horiz(mut rng: crimson.feat_core.WorldgenRng) -> Vec<i32> {
+    let all: Vec<i32> = Vec.new()
+    all.push(0); all.push(1); all.push(2); all.push(3); all.push(4); all.push(5)
+    let i: i32 = 6
+    while i > 1 {
+        let sw = rng.bounded(i).to_u64()
+        let last = (i - 1).to_u64()
+        let tmp = all[last]; all[last] = all[sw]; all[sw] = tmp
+        i -= 1
+    }
+    let res: Vec<i32> = Vec.new()
+    let k: u64 = 0u64
+    while k < 6u64 {
+        if all[k] >= 2 { res.push(all[k]) }
+        k += 1u64
+    }
+    res
+}
+
+// ---- FancyTrunkPlacer helpers ----
+priv fn fancy_tree_shape(h: i32, y: i32) -> f32 {
+    if y.to_f32() < h.to_f32() * 0.3f32 { return -1.0f32 }
+    let rad = h.to_f32() / 2.0f32
+    let adj = rad - y.to_f32()
+    let dist = std.f64.sqrt((rad * rad - adj * adj).to_f64()).to_f32()
+    if adj == 0.0f32 { dist = rad }
+    else if (if adj < 0.0f32 { -adj } else { adj }) >= rad { return 0.0f32 }
+    dist * 0.5f32
+}
+
+priv fn fancy_make_limb(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut trunks: JavaBlockPosSet, tp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    sx: i32, sy: i32, sz: i32, ex: i32, ey: i32, ez: i32, do_place: bool
+) -> bool {
+    if !do_place && sx == ex && sy == ey && sz == ez { return true }
+    let ddx = ex - sx; let ddy = ey - sy; let ddz = ez - sz
+    let ax = if ddx < 0 { -ddx } else { ddx }
+    let ay = if ddy < 0 { -ddy } else { ddy }
+    let az = if ddz < 0 { -ddz } else { ddz }
+    let steps = ax
+    if ay > steps { steps = ay }
+    if az > steps { steps = az }
+    if steps == 0 {
+        if do_place { place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, sx, sy, sz, -1) }
+        else if !trunk_is_free(ft, reg, sx, sy, sz) { return false }
+        return true
+    }
+    let dx = ddx.to_f32() / steps.to_f32()
+    let dy = ddy.to_f32() / steps.to_f32()
+    let dz = ddz.to_f32() / steps.to_f32()
+    let i = 0
+    while i <= steps {
+        let bx = sx + std.f64.floor((0.5f32 + i.to_f32() * dx).to_f64()).to_i32()
+        let by = sy + std.f64.floor((0.5f32 + i.to_f32() * dy).to_f64()).to_i32()
+        let bz = sz + std.f64.floor((0.5f32 + i.to_f32() * dz).to_f64()).to_i32()
+        if do_place {
+            let xd = bx - sx; if xd < 0 { xd = -xd }
+            let zd = bz - sz; if zd < 0 { zd = -zd }
+            let md = if xd > zd { xd } else { zd }
+            let axis = if md > 0 { if xd == md { 0 } else { 2 } } else { 1 }
+            place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, bx, by, bz, axis)
+        } else if !trunk_is_free(ft, reg, bx, by, bz) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// ---- FoliagePlacer helpers ----
+priv fn try_place_leaf(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut foliage: JavaBlockPosSet, fp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    x: i32, y: i32, z: i32
+) -> bool {
+    let cur = reg.get_block(x, y, z)
+    if !ft.is_persistent(cur) && valid_tree_pos(ft, reg, x, y, z) {
+        let s = crimson.feat_core.sample_state_opt(ft, reg, fp_sp, x, y, z, mut rng)
+        let st = if s >= 0 { s.to_u16() } else { cur }
+        if ft.has_waterlogged(st) {
+            if ft.is_water_source_fluid(cur) {
+                let wlt = ft.state_wl_true[st.to_u64()]
+                if wlt != 0xFFFFu16 { st = wlt }
+            } else {
+                let wlf = ft.state_wl_false[st.to_u64()]
+                if wlf != 0xFFFFu16 { st = wlf }
+            }
+        }
+        foliage.add(x, y, z)
+        reg.set_block(ft, x, y, z, st)
+        return true
+    }
+    false
+}
+
+priv fn should_skip_foliage(
+    ft: crimson.feat_tables.FeatTables, fp_kind: i32, fp_off: i32, mut rng: crimson.feat_core.WorldgenRng,
+    dx_s: i32, y: i32, dz_s: i32, cur_r: i32, dbl: bool
+) -> bool {
+    if fp_kind == 2 {
+        // DarkOakFoliagePlacer.shouldSkipLocationSigned override
+        if y == 0 && dbl && (dx_s == -cur_r || dx_s >= cur_r) && (dz_s == -cur_r || dz_s >= cur_r) {
+            return true
+        }
+    }
+    let dx = if dbl {
+        let a = if dx_s < 0 { -dx_s } else { dx_s }
+        let b = dx_s - 1; if b < 0 { b = -b }
+        if a < b { a } else { b }
+    } else { if dx_s < 0 { -dx_s } else { dx_s } }
+    let dz = if dbl {
+        let a = if dz_s < 0 { -dz_s } else { dz_s }
+        let b = dz_s - 1; if b < 0 { b = -b }
+        if a < b { a } else { b }
+    } else { if dz_s < 0 { -dz_s } else { dz_s } }
+
+    if fp_kind == 1 {
+        return dx == cur_r && dz == cur_r && (rng.bounded(2) == 0 || y == 0)
+    }
+    if fp_kind == 2 {
+        if y == -1 && !dbl { return dx == cur_r && dz == cur_r }
+        if y == 1 { return dx + dz > cur_r * 2 - 2 }
+        return false
+    }
+    if fp_kind == 3 {
+        let fx = dx.to_f32() + 0.5f32
+        let fz = dz.to_f32() + 0.5f32
+        return fx * fx + fz * fz > (cur_r * cur_r).to_f32()
+    }
+    if fp_kind == 4 {
+        // BushFoliagePlacer
+        return dx == cur_r && dz == cur_r && rng.bounded(2) == 0
+    }
+    if fp_kind == 5 || fp_kind == 6 {
+        // SpruceFoliagePlacer & PineFoliagePlacer
+        return dx == cur_r && dz == cur_r && cur_r > 0
+    }
+    if fp_kind == 7 {
+        // AcaciaFoliagePlacer
+        if y == 0 {
+            return (dx > 1 || dz > 1) && dx != 0 && dz != 0
+        }
+        return dx == cur_r && dz == cur_r && cur_r > 0
+    }
+    if fp_kind == 8 || fp_kind == 9 {
+        // MegaJungleFoliagePlacer & MegaPineFoliagePlacer
+        if dx + dz >= 7 { return true }
+        return dx * dx + dz * dz > cur_r * cur_r
+    }
+    if fp_kind == 10 {
+        // CherryFoliagePlacer
+        let wide_hole = crimson.feat_core.bits_to_f32(ft.pool[(fp_off + 4).to_u64()])
+        let corner_hole = crimson.feat_core.bits_to_f32(ft.pool[(fp_off + 5).to_u64()])
+        if y == -1 && (dx == cur_r || dz == cur_r) && rng.next_float() < wide_hole {
+            return true
+        }
+        let corner = dx == cur_r && dz == cur_r
+        if cur_r > 2 {
+            return corner || (dx + dz > cur_r * 2 - 2 && rng.next_float() < corner_hole)
+        }
+        return corner && rng.next_float() < corner_hole
+    }
+    false
+}
+
+priv fn place_leaves_row(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut foliage: JavaBlockPosSet, fp_kind: i32, fp_off: i32, fp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    ox: i32, oy: i32, oz: i32, cur_r: i32, y: i32, dbl: bool
+) {
+    let off = if dbl { 1 } else { 0 }
+    let dx = -cur_r
+    while dx <= cur_r + off {
+        let dz = -cur_r
+        while dz <= cur_r + off {
+            if !should_skip_foliage(ft, fp_kind, fp_off, mut rng, dx, y, dz, cur_r, dbl) {
+                let _ = try_place_leaf(ft, mut reg, mut foliage, fp_sp, mut rng, ox + dx, oy + y, oz + dz)
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+}
+
+priv fn try_place_leaf_ext(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut foliage: JavaBlockPosSet, fp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    chance: f32, lx: i32, ly: i32, lz: i32, px: i32, py: i32, pz: i32
+) -> bool {
+    let ax = px - lx; if ax < 0 { ax = -ax }
+    let ay = py - ly; if ay < 0 { ay = -ay }
+    let az = pz - lz; if az < 0 { az = -az }
+    if ax + ay + az >= 7 { return false }
+    if rng.next_float() > chance { return false }
+    try_place_leaf(ft, mut reg, mut foliage, fp_sp, mut rng, px, py, pz)
+}
+
+priv fn place_leaves_row_hanging(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut foliage: JavaBlockPosSet, fp_kind: i32, fp_off: i32, fp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    ox: i32, oy: i32, oz: i32, cur_r: i32, y: i32, dbl: bool, hang_ch: f32, hang_ext_ch: f32
+) {
+    place_leaves_row(ft, mut reg, mut foliage, fp_kind, fp_off, fp_sp, mut rng, ox, oy, oz, cur_r, y, dbl)
+    let off = if dbl { 1 } else { 0 }
+    let lx = ox; let ly = oy - 1; let lz = oz
+    let h: i32 = 0
+    while h < 4 {
+        let along = horiz_to_dir(h)
+        let to_edge = horiz_to_dir(horiz_cw(h))
+        // AxisDirection.POSITIVE is SOUTH(3) or EAST(5)
+        let is_pos = to_edge == 3 || to_edge == 5
+        let off_to_edge = if is_pos { cur_r + off } else { cur_r }
+        let px = ox + dir_dx(to_edge) * off_to_edge + dir_dx(along) * (-cur_r)
+        let py = oy + y - 1
+        let pz = oz + dir_dz(to_edge) * off_to_edge + dir_dz(along) * (-cur_r)
+        let off_along = -cur_r
+        while off_along < cur_r + off {
+            if foliage.contains(px, py + 1, pz) {
+                if try_place_leaf_ext(ft, mut reg, mut foliage, fp_sp, mut rng, hang_ch, lx, ly, lz, px, py, pz) {
+                    let _ = try_place_leaf_ext(ft, mut reg, mut foliage, fp_sp, mut rng, hang_ext_ch, lx, ly, lz, px, py - 1, pz)
+                }
+            }
+            off_along += 1
+            px += dir_dx(along)
+            pz += dir_dz(along)
+        }
+        h += 1
+    }
+}
+
+// ---- PoplarFoliagePlacer helpers ----
+priv fn poplar_corner_cut(dx: i32, dz: i32, cur_r: i32, partial: bool, flip: bool) -> i32 {
+    let is_small = if flip {
+        (dx > 0 && dz > 0) || (dz < 0 && dx < 0)
+    } else {
+        (dx > 0 && dz < 0) || (dz > 0 && dx < 0)
+    }
+    if is_small { return cur_r - 1 }
+    if partial { return cur_r + 1 }
+    cur_r
+}
+
+priv fn poplar_place_row(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut foliage: JavaBlockPosSet, fp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    ox: i32, oy: i32, oz: i32, cur_r: i32, y: i32, dbl: bool, fol_h: i32, flip: bool, side_hole: f32
+) {
+    let off = if dbl { 1 } else { 0 }
+    let partial = fol_h - 1 == y || fol_h - 2 == y
+    let dx = -cur_r
+    while dx <= cur_r + off {
+        let dz = -cur_r
+        while dz <= cur_r + off {
+            let adx = if dx < 0 { -dx } else { dx }
+            let adz = if dz < 0 { -dz } else { dz }
+            let edge = adx == cur_r || adz == cur_r
+            let skip = if partial && edge {
+                true
+            } else {
+                let cut = poplar_corner_cut(dx, dz, cur_r, partial, flip)
+                let add_rem = if rng.next_float() <= side_hole { 1 } else { 0 }
+                !(adx + adz <= cur_r * 2 - (cut + add_rem))
+            }
+            if !skip {
+                let _ = try_place_leaf(ft, mut reg, mut foliage, fp_sp, mut rng, ox + dx, oy + y, oz + dz)
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+}
+
+priv fn poplar_replace_leaves_with_log(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut foliage: JavaBlockPosSet, tp_sp: i32, fp_sp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    ox: i32, oy: i32, oz: i32, cur_r: i32, y: i32, dbl: bool, fol_h: i32, flip: bool
+) {
+    let off = if dbl { 1 } else { 0 }
+    let partial = fol_h - 1 == y || fol_h - 2 == y
+    let dx = -cur_r
+    while dx <= cur_r + off {
+        let dz = -cur_r
+        while dz <= cur_r + off {
+            let adx = if dx < 0 { -dx } else { dx }
+            let adz = if dz < 0 { -dz } else { dz }
+            let cut = poplar_corner_cut(dx, dz, cur_r, partial, flip)
+            if (adx + adz <= cur_r * 2 - (cut + 2))
+                && ((adz == 0 && cur_r - adx >= 4) || (adx == 0 && cur_r - adz >= 4))
+            {
+                let px = ox + dx; let py = oy + y; let pz = oz + dz
+                let f_st = crimson.feat_core.sample_state_opt(ft, reg, fp_sp, px, py, pz, mut rng)
+                if f_st >= 0 && reg.get_block(px, py, pz) == f_st.to_u16() {
+                    let t_st_i = crimson.feat_core.sample_state_opt(ft, reg, tp_sp, px, py, pz, mut rng)
+                    if t_st_i >= 0 {
+                        let st = t_st_i.to_u16()
+                        if adz == 0 {
+                            let sx = ft.state_axis_x[st.to_u64()]
+                            if sx != 0xFFFFu16 { st = sx }
+                        } else {
+                            let sz = ft.state_axis_z[st.to_u64()]
+                            if sz != 0xFFFFu16 { st = sz }
+                        }
+                        let _ = foliage.add(px, py, pz)
+                        let _ = reg.set_block(ft, px, py, pz, st)
+                    }
+                }
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+}
+
+// ---- TreeDecorators ----
+priv fn is_water_or_water_nearby(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) -> bool {
+    let wb = crimson.feat_tables.BLOCK_WATER
+    ft.state_block_id[reg.get_block(x, y, z).to_u64()] == wb
+        || ft.state_block_id[reg.get_block(x + 1, y, z).to_u64()] == wb
+        || ft.state_block_id[reg.get_block(x - 1, y, z).to_u64()] == wb
+        || ft.state_block_id[reg.get_block(x, y, z - 1).to_u64()] == wb
+        || ft.state_block_id[reg.get_block(x, y, z + 1).to_u64()] == wb
+}
+
+priv fn has_shelf_mush(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) -> bool {
+    ft.state_block_id[reg.get_block(x, y, z).to_u64()].to_i32() == ft.pool[crimson.feat_tables.C_BLK_SHELF_MUSHROOM]
+}
+
+priv fn add_hanging_vine(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut decs_set: JavaBlockPosSet, x: i32, y: i32, z: i32, vine_dir: i32
+) {
+    let vst = ft.vine_face_states[vine_dir.to_u64()]
+    let _ = decs_set.add(x, y, z)
+    let _ = reg.set_block(ft, x, y, z, vst)
+    let max_dir: i32 = 4
+    let py = y - 1
+    while ft.is_air(reg.get_block(x, py, z)) && max_dir > 0 {
+        let _ = decs_set.add(x, py, z)
+        let _ = reg.set_block(ft, x, py, z, vst)
+        py -= 1
+        max_dir -= 1
+    }
+}
+
+priv fn alter_ground_circle(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut decs_set: JavaBlockPosSet, bsp: i32, mut rng: crimson.feat_core.WorldgenRng,
+    px: i32, py: i32, pz: i32
+) {
+    let xx: i32 = -2
+    while xx <= 2 {
+        let zz: i32 = -2
+        while zz <= 2 {
+            let ax = if xx < 0 { -xx } else { xx }
+            let az = if zz < 0 { -zz } else { zz }
+            if ax != 2 || az != 2 {
+                let dy: i32 = 2
+                while dy >= -3 {
+                    let cx = px + xx; let cy = py + dy; let cz = pz + zz
+                    let rw = crimson.feat_core.sample_state_opt(ft, reg, bsp, cx, cy, cz, mut rng)
+                    if rw >= 0 {
+                        let _ = decs_set.add(cx, cy, cz)
+                        let _ = reg.set_block(ft, cx, cy, cz, rw.to_u16())
+                        break
+                    }
+                    if !ft.is_air(reg.get_block(cx, cy, cz)) && dy < 0 { break }
+                    dy -= 1
+                }
+            }
+            zz += 1
+        }
+        xx += 1
+    }
+}
+
+priv fn add_pale_moss_hanger(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut decs_set: JavaBlockPosSet, mut rng: crimson.feat_core.WorldgenRng,
+    x: i32, y_in: i32, z: i32
+) {
+    let py = y_in
+    let body_st = ft.pool[crimson.feat_tables.C_ST_PALE_HANGING_MOSS_BODY].to_u16()
+    let tip_st = ft.pool[crimson.feat_tables.C_ST_PALE_HANGING_MOSS_TIP].to_u16()
+    while ft.is_air(reg.get_block(x, py - 1, z)) && !(rng.next_float() < 0.5f32) {
+        let _ = decs_set.add(x, py, z)
+        let _ = reg.set_block(ft, x, py, z, body_st)
+        py -= 1
+    }
+    let _ = decs_set.add(x, py, z)
+    let _ = reg.set_block(ft, x, py, z, tip_st)
+}
+
+priv fn run_tree_decorators(
+    ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3,
+    trunks: JavaBlockPosSet, foliage: JavaBlockPosSet, roots: JavaBlockPosSet,
+    mut decs_set: JavaBlockPosSet, dec_list_off: i32, dec_cnt: i32,
+    mut rng: crimson.feat_core.WorldgenRng
+) {
+    let ft = ctx.ft
+    if dec_cnt == 0 { return }
+    let lx: Vec<i32> = Vec.new(); let ly: Vec<i32> = Vec.new(); let lz: Vec<i32> = Vec.new()
+    trunks.to_vecs(mut lx, mut ly, mut lz); sort_by_y_stable(mut lx, mut ly, mut lz)
+    let fx: Vec<i32> = Vec.new(); let fy: Vec<i32> = Vec.new(); let fz: Vec<i32> = Vec.new()
+    foliage.to_vecs(mut fx, mut fy, mut fz); sort_by_y_stable(mut fx, mut fy, mut fz)
+    let rx: Vec<i32> = Vec.new(); let ry: Vec<i32> = Vec.new(); let rz: Vec<i32> = Vec.new()
+    roots.to_vecs(mut rx, mut ry, mut rz); sort_by_y_stable(mut rx, mut ry, mut rz)
+
+    let di = 0
+    while di < dec_cnt {
+        let doff = ft.pool[(dec_list_off + di).to_u64()]
+        let dkind = ft.pool[doff.to_u64()]
+        if dkind == 1 {
+            // PlaceOnGroundDecorator
+            let tries = ft.pool[(doff + 1).to_u64()]
+            let rad = ft.pool[(doff + 2).to_u64()]
+            let ht = ft.pool[(doff + 3).to_u64()]
+            let bsp = ft.pool[(doff + 4).to_u64()]
+            let bx: Vec<i32> = Vec.new(); let by: Vec<i32> = Vec.new(); let bz: Vec<i32> = Vec.new()
+            if rx.len() == 0u64 {
+                let k: u64 = 0u64; while k < lx.len() { bx.push(lx[k]); by.push(ly[k]); bz.push(lz[k]); k += 1u64 }
+            } else if lx.len() > 0u64 && ry[0u64] == ly[0u64] {
+                let k: u64 = 0u64; while k < lx.len() { bx.push(lx[k]); by.push(ly[k]); bz.push(lz[k]); k += 1u64 }
+                let k2: u64 = 0u64; while k2 < rx.len() { bx.push(rx[k2]); by.push(ry[k2]); bz.push(rz[k2]); k2 += 1u64 }
+            } else {
+                let k: u64 = 0u64; while k < rx.len() { bx.push(rx[k]); by.push(ry[k]); bz.push(rz[k]); k += 1u64 }
+            }
+            if bx.len() > 0u64 {
+                let min_y = by[0u64]
+                let min_x = bx[0u64]; let max_x = bx[0u64]
+                let min_z = bz[0u64]; let max_z = bz[0u64]
+                let k: u64 = 0u64
+                while k < bx.len() {
+                    if by[k] == min_y {
+                        if bx[k] < min_x { min_x = bx[k] }
+                        if bx[k] > max_x { max_x = bx[k] }
+                        if bz[k] < min_z { min_z = bz[k] }
+                        if bz[k] > max_z { max_z = bz[k] }
+                    }
+                    k += 1u64
+                }
+                let x0 = min_x - rad; let x1 = max_x + rad
+                let y0 = min_y - ht; let y1 = min_y + ht
+                let z0 = min_z - rad; let z1 = max_z + rad
+                let ti = 0
+                while ti < tries {
+                    let px = rng.mth_between_inc(x0, x1)
+                    let py = rng.mth_between_inc(y0, y1)
+                    let pz = rng.mth_between_inc(z0, z1)
+                    let above = reg.get_block(px, py + 1, pz)
+                    if (ft.is_air(above) || ft.state_block_id[above.to_u64()].to_i32() == ft.pool[crimson.feat_tables.C_BLK_VINE])
+                        && ft.is_solid_render(reg.get_block(px, py, pz))
+                        && reg.get_height(crimson.feat_tables.HM_MOTION_BLOCKING_NO_LEAVES, px, pz) <= py + 1
+                    {
+                        let st = crimson.feat_core.sample_state_opt(ft, reg, bsp, px, py + 1, pz, mut rng)
+                        if st >= 0 {
+                            let _ = decs_set.add(px, py + 1, pz)
+                            let _ = reg.set_block(ft, px, py + 1, pz, st.to_u16())
+                        }
+                    }
+                    ti += 1
+                }
+            }
+        } else if dkind == 2 {
+            // BeehiveDecorator
+            let prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 1).to_u64()])
+            if lx.len() > 0u64 && rng.next_float() < prob {
+                let l_first_y = ly[0u64]
+                let l_last_y = ly[ly.len() - 1u64]
+                let hive_y = if fy.len() > 0u64 {
+                    let a = fy[0u64] - 1; let b = l_first_y + 1
+                    if a > b { a } else { b }
+                } else {
+                    let a = l_first_y + 1 + rng.bounded(3)
+                    if a < l_last_y { a } else { l_last_y }
+                }
+                // SPAWN_DIRECTIONS = Plane.HORIZONTAL without NORTH = [EAST(5), SOUTH(3), WEST(4)]
+                let hx: Vec<i32> = Vec.new(); let hy: Vec<i32> = Vec.new(); let hz: Vec<i32> = Vec.new()
+                let k: u64 = 0u64
+                while k < lx.len() {
+                    if ly[k] == hive_y {
+                        hx.push(lx[k] + 1); hy.push(hive_y); hz.push(lz[k])
+                        hx.push(lx[k]); hy.push(hive_y); hz.push(lz[k] + 1)
+                        hx.push(lx[k] - 1); hy.push(hive_y); hz.push(lz[k])
+                    }
+                    k += 1u64
+                }
+                if hx.len() > 0u64 {
+                    shuffle_pos_vecs(mut hx, mut hy, mut hz, mut rng)
+                    let k2: u64 = 0u64
+                    while k2 < hx.len() {
+                        let px = hx[k2]; let py = hy[k2]; let pz = hz[k2]
+                        if ft.is_air(reg.get_block(px, py, pz)) && ft.is_air(reg.get_block(px, py, pz + 1)) {
+                            decs_set.add(px, py, pz)
+                            reg.set_block(ft, px, py, pz, ft.pool[crimson.feat_tables.C_ST_BEE_NEST_SOUTH].to_u16())
+                            break
+                        }
+                        k2 += 1u64
+                    }
+                }
+            }
+        } else if dkind == 3 {
+            // AttachedToLogsDecorator
+            let prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 1).to_u64()])
+            let bsp = ft.pool[(doff + 2).to_u64()]
+            let ndirs = ft.pool[(doff + 3).to_u64()]
+            let sx: Vec<i32> = Vec.new(); let sy: Vec<i32> = Vec.new(); let sz: Vec<i32> = Vec.new()
+            let k: u64 = 0u64
+            while k < lx.len() { sx.push(lx[k]); sy.push(ly[k]); sz.push(lz[k]); k += 1u64 }
+            shuffle_pos_vecs(mut sx, mut sy, mut sz, mut rng)
+            let k2: u64 = 0u64
+            while k2 < sx.len() {
+                let d = ft.pool[(doff + 4 + rng.bounded(ndirs)).to_u64()]
+                let px = sx[k2] + dir_dx(d); let py = sy[k2] + dir_dy(d); let pz = sz[k2] + dir_dz(d)
+                if rng.next_float() <= prob && ft.is_air(reg.get_block(px, py, pz)) {
+                    let st = crimson.feat_core.sample_state_opt(ft, reg, bsp, px, py, pz, mut rng)
+                    if st >= 0 {
+                        let _ = decs_set.add(px, py, pz)
+                        let _ = reg.set_block(ft, px, py, pz, st.to_u16())
+                    }
+                }
+                k2 += 1u64
+            }
+        } else if dkind == 4 {
+            // ShelfMushroomDecorator
+            let prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 1).to_u64()])
+            if rng.next_float() < prob && lx.len() > 0u64 {
+                let fallen = ly[0u64] == ly[ly.len() - 1u64]
+                if fallen {
+                    let f0: i32 = if lx[0u64] != lx[lx.len() - 1u64] { 0 } else { 1 } // N/S (0,2) vs E/W (1,3)
+                    let f1 = f0 + 2
+                    let k: u64 = 0u64
+                    while k < lx.len() {
+                        let sfi: i32 = 0
+                        while sfi < 2 {
+                            let h = if sfi == 0 { f0 } else { f1 }
+                            if rng.next_float() <= 0.25f32 {
+                                let d = horiz_to_dir(h)
+                                let mx = lx[k] + dir_dx(d); let my = ly[k]; let mz = lz[k] + dir_dz(d)
+                                if ft.is_replaceable(reg.get_block(mx, my, mz)) && !is_water_or_water_nearby(ft, reg, mx, my, mz) {
+                                    let adj = has_shelf_mush(ft, reg, mx, my, mz - 1) || has_shelf_mush(ft, reg, mx + 1, my, mz)
+                                        || has_shelf_mush(ft, reg, mx, my, mz + 1) || has_shelf_mush(ft, reg, mx - 1, my, mz)
+                                        || has_shelf_mush(ft, reg, lx[k], my, lz[k] - 1) || has_shelf_mush(ft, reg, lx[k] + 1, my, lz[k])
+                                        || has_shelf_mush(ft, reg, lx[k], my, lz[k] + 1) || has_shelf_mush(ft, reg, lx[k] - 1, my, lz[k])
+                                    if !adj {
+                                        let age = rng.bounded(2)
+                                        let st = ft.shelf_table[(h * 2 + age).to_u64()]
+                                        let _ = decs_set.add(mx, my, mz)
+                                        let _ = reg.set_block(ft, mx, my, mz, st)
+                                    }
+                                }
+                            }
+                            sfi += 1
+                        }
+                        k += 1u64
+                    }
+                } else {
+                    let h0 = rng.bounded(4)
+                    let h1 = horiz_cw(h0)
+                    let base_y = ly[0u64]
+                    let k: u64 = 0u64
+                    while k < lx.len() {
+                        let ddy = ly[k] - base_y
+                        if ddy >= 1 && ddy <= 4 {
+                            let sfi: i32 = 0
+                            while sfi < 2 {
+                                let h = if sfi == 0 { h0 } else { h1 }
+                                if rng.next_float() <= 0.25f32 {
+                                    let d = horiz_to_dir(h)
+                                    let mx = lx[k] + dir_dx(d); let my = ly[k]; let mz = lz[k] + dir_dz(d)
+                                    if ft.is_replaceable(reg.get_block(mx, my, mz))
+                                        && !is_water_or_water_nearby(ft, reg, mx, my, mz)
+                                        && !has_shelf_mush(ft, reg, mx, my - 1, mz)
+                                    {
+                                        let age = rng.bounded(2)
+                                        let st = ft.shelf_table[(h * 2 + age).to_u64()]
+                                        decs_set.add(mx, my, mz)
+                                        reg.set_block(ft, mx, my, mz, st)
+                                        break
+                                    }
+                                }
+                                sfi += 1
+                            }
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+        } else if dkind == 5 {
+            // TrunkVineDecorator
+            let k: u64 = 0u64
+            while k < lx.len() {
+                let px = lx[k]; let py = ly[k]; let pz = lz[k]
+                if rng.bounded(3) > 0 && ft.is_air(reg.get_block(px - 1, py, pz)) {
+                    let _ = decs_set.add(px - 1, py, pz); let _ = reg.set_block(ft, px - 1, py, pz, ft.vine_face_states[5u64])
+                }
+                if rng.bounded(3) > 0 && ft.is_air(reg.get_block(px + 1, py, pz)) {
+                    let _ = decs_set.add(px + 1, py, pz); let _ = reg.set_block(ft, px + 1, py, pz, ft.vine_face_states[4u64])
+                }
+                if rng.bounded(3) > 0 && ft.is_air(reg.get_block(px, py, pz - 1)) {
+                    let _ = decs_set.add(px, py, pz - 1); let _ = reg.set_block(ft, px, py, pz - 1, ft.vine_face_states[3u64])
+                }
+                if rng.bounded(3) > 0 && ft.is_air(reg.get_block(px, py, pz + 1)) {
+                    let _ = decs_set.add(px, py, pz + 1); let _ = reg.set_block(ft, px, py, pz + 1, ft.vine_face_states[2u64])
+                }
+                k += 1u64
+            }
+        } else if dkind == 6 {
+            // LeaveVineDecorator
+            let prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 1).to_u64()])
+            let k: u64 = 0u64
+            while k < fx.len() {
+                let px = fx[k]; let py = fy[k]; let pz = fz[k]
+                if rng.next_float() < prob && ft.is_air(reg.get_block(px - 1, py, pz)) {
+                    add_hanging_vine(ft, mut reg, mut decs_set, px - 1, py, pz, 5)
+                }
+                if rng.next_float() < prob && ft.is_air(reg.get_block(px + 1, py, pz)) {
+                    add_hanging_vine(ft, mut reg, mut decs_set, px + 1, py, pz, 4)
+                }
+                if rng.next_float() < prob && ft.is_air(reg.get_block(px, py, pz - 1)) {
+                    add_hanging_vine(ft, mut reg, mut decs_set, px, py, pz - 1, 3)
+                }
+                if rng.next_float() < prob && ft.is_air(reg.get_block(px, py, pz + 1)) {
+                    add_hanging_vine(ft, mut reg, mut decs_set, px, py, pz + 1, 2)
+                }
+                k += 1u64
+            }
+        } else if dkind == 7 {
+            // AlterGroundDecorator
+            let bsp = ft.pool[(doff + 1).to_u64()]
+            let bx: Vec<i32> = Vec.new(); let by: Vec<i32> = Vec.new(); let bz: Vec<i32> = Vec.new()
+            if rx.len() == 0u64 {
+                let k: u64 = 0u64; while k < lx.len() { bx.push(lx[k]); by.push(ly[k]); bz.push(lz[k]); k += 1u64 }
+            } else if lx.len() > 0u64 && ry[0u64] == ly[0u64] {
+                let k: u64 = 0u64; while k < lx.len() { bx.push(lx[k]); by.push(ly[k]); bz.push(lz[k]); k += 1u64 }
+                let k2: u64 = 0u64; while k2 < rx.len() { bx.push(rx[k2]); by.push(ry[k2]); bz.push(rz[k2]); k2 += 1u64 }
+            } else {
+                let k: u64 = 0u64; while k < rx.len() { bx.push(rx[k]); by.push(ry[k]); bz.push(rz[k]); k += 1u64 }
+            }
+            if bx.len() > 0u64 {
+                let min_y = by[0u64]
+                let k: u64 = 0u64
+                while k < bx.len() {
+                    if by[k] == min_y {
+                        let px = bx[k]; let py = by[k]; let pz = bz[k]
+                        alter_ground_circle(ft, mut reg, mut decs_set, bsp, mut rng, px - 1, py, pz - 1)
+                        alter_ground_circle(ft, mut reg, mut decs_set, bsp, mut rng, px + 2, py, pz - 1)
+                        alter_ground_circle(ft, mut reg, mut decs_set, bsp, mut rng, px - 1, py, pz + 2)
+                        alter_ground_circle(ft, mut reg, mut decs_set, bsp, mut rng, px + 2, py, pz + 2)
+                        let ci: i32 = 0
+                        while ci < 5 {
+                            let pl = rng.bounded(64)
+                            let xx = pl % 8; let zz = pl / 8
+                            if xx == 0 || xx == 7 || zz == 0 || zz == 7 {
+                                alter_ground_circle(ft, mut reg, mut decs_set, bsp, mut rng, px - 3 + xx, py, pz - 3 + zz)
+                            }
+                            ci += 1
+                        }
+                    }
+                    k += 1u64
+                }
+            }
+        } else if dkind == 8 {
+            // CocoaDecorator
+            let prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 1).to_u64()])
+            if !(rng.next_float() >= prob) && lx.len() > 0u64 {
+                let tree_y = ly[0u64]
+                let k: u64 = 0u64
+                while k < lx.len() {
+                    if ly[k] - tree_y <= 2 {
+                        let h: i32 = 0
+                        while h < 4 {
+                            if rng.next_float() <= 0.25f32 {
+                                let opp = dir_opp(horiz_to_dir(h))
+                                let cx = lx[k] + dir_dx(opp); let cy = ly[k]; let cz = lz[k] + dir_dz(opp)
+                                if ft.is_air(reg.get_block(cx, cy, cz)) {
+                                    let age = rng.bounded(3)
+                                    let st = ft.cocoa_table[(h * 3 + age).to_u64()]
+                                    let _ = decs_set.add(cx, cy, cz)
+                                    let _ = reg.set_block(ft, cx, cy, cz, st)
+                                }
+                            }
+                            h += 1
+                        }
+                    }
+                    k += 1u64
+                }
+            }
+        } else if dkind == 9 {
+            // AttachedToLeavesDecorator
+            let prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 1).to_u64()])
+            let ex_xz = ft.pool[(doff + 2).to_u64()]
+            let ex_y = ft.pool[(doff + 3).to_u64()]
+            let bsp = ft.pool[(doff + 4).to_u64()]
+            let req_empty = ft.pool[(doff + 5).to_u64()]
+            let ndirs = ft.pool[(doff + 6).to_u64()]
+            let bl = JavaBlockPosSet.new()
+            let sx: Vec<i32> = Vec.new(); let sy: Vec<i32> = Vec.new(); let sz: Vec<i32> = Vec.new()
+            let k: u64 = 0u64
+            while k < fx.len() { sx.push(fx[k]); sy.push(fy[k]); sz.push(fz[k]); k += 1u64 }
+            shuffle_pos_vecs(mut sx, mut sy, mut sz, mut rng)
+            let k2: u64 = 0u64
+            while k2 < sx.len() {
+                let d = ft.pool[(doff + 7 + rng.bounded(ndirs)).to_u64()]
+                let px = sx[k2] + dir_dx(d); let py = sy[k2] + dir_dy(d); let pz = sz[k2] + dir_dz(d)
+                if !bl.contains(px, py, pz) && rng.next_float() < prob {
+                    let emp_ok = true
+                    let ei: i32 = 1
+                    while ei <= req_empty {
+                        if !ft.is_air(reg.get_block(sx[k2] + dir_dx(d) * ei, sy[k2] + dir_dy(d) * ei, sz[k2] + dir_dz(d) * ei)) {
+                            emp_ok = false; break
+                        }
+                        ei += 1
+                    }
+                    if emp_ok {
+                        let oz = pz - ex_xz
+                        while oz <= pz + ex_xz {
+                            let oy = py - ex_y
+                            while oy <= py + ex_y {
+                                let ox = px - ex_xz
+                                while ox <= px + ex_xz {
+                                    let _ = bl.add(ox, oy, oz)
+                                    ox += 1
+                                }
+                                oy += 1
+                            }
+                            oz += 1
+                        }
+                        let st = crimson.feat_core.sample_state_opt(ft, reg, bsp, px, py, pz, mut rng)
+                        if st >= 0 {
+                            let _ = decs_set.add(px, py, pz)
+                            let _ = reg.set_block(ft, px, py, pz, st.to_u16())
+                        }
+                    }
+                }
+                k2 += 1u64
+            }
+        } else if dkind == 10 {
+            // PaleMossDecorator
+            let l_prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 1).to_u64()])
+            let t_prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 2).to_u64()])
+            let g_prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 3).to_u64()])
+            let sx: Vec<i32> = Vec.new(); let sy: Vec<i32> = Vec.new(); let sz: Vec<i32> = Vec.new()
+            let k: u64 = 0u64
+            while k < lx.len() { sx.push(lx[k]); sy.push(ly[k]); sz.push(lz[k]); k += 1u64 }
+            shuffle_pos_vecs(mut sx, mut sy, mut sz, mut rng)
+            if sx.len() > 0u64 {
+                let best_i: u64 = 0u64
+                let k2: u64 = 1u64
+                while k2 < sx.len() {
+                    if sy[k2] < sy[best_i] { best_i = k2 }
+                    k2 += 1u64
+                }
+                if rng.next_float() < g_prob {
+                    let pmp_fid = ft.pool[crimson.feat_tables.C_FEAT_PALE_MOSS_PATCH]
+                    let _ = crimson.feat_exec.exec_feature(ctx, mut reg, pmp_fid, mut rng, sx[best_i], sy[best_i] + 1, sz[best_i])
+                }
+                let k3: u64 = 0u64
+                while k3 < lx.len() {
+                    if rng.next_float() < t_prob && ft.is_air(reg.get_block(lx[k3], ly[k3] - 1, lz[k3])) {
+                        add_pale_moss_hanger(ft, mut reg, mut decs_set, mut rng, lx[k3], ly[k3] - 1, lz[k3])
+                    }
+                    k3 += 1u64
+                }
+                let k4: u64 = 0u64
+                while k4 < fx.len() {
+                    if rng.next_float() < l_prob && ft.is_air(reg.get_block(fx[k4], fy[k4] - 1, fz[k4])) {
+                        add_pale_moss_hanger(ft, mut reg, mut decs_set, mut rng, fx[k4], fy[k4] - 1, fz[k4])
+                    }
+                    k4 += 1u64
+                }
+            }
+        } else if dkind == 11 {
+            // CreakingHeartDecorator
+            let prob = crimson.feat_core.bits_to_f32(ft.pool[(doff + 1).to_u64()])
+            if lx.len() > 0u64 && !(rng.next_float() >= prob) {
+                let sx: Vec<i32> = Vec.new(); let sy: Vec<i32> = Vec.new(); let sz: Vec<i32> = Vec.new()
+                let k: u64 = 0u64
+                while k < lx.len() { sx.push(lx[k]); sy.push(ly[k]); sz.push(lz[k]); k += 1u64 }
+                shuffle_pos_vecs(mut sx, mut sy, mut sz, mut rng)
+                let log_tag = ft.pool[crimson.feat_tables.C_TAG_LOGS]
+                let k2: u64 = 0u64
+                while k2 < sx.len() {
+                    let px = sx[k2]; let py = sy[k2]; let pz = sz[k2]
+                    if ft.has_tag(reg.get_block(px, py - 1, pz), log_tag)
+                        && ft.has_tag(reg.get_block(px, py + 1, pz), log_tag)
+                        && ft.has_tag(reg.get_block(px, py, pz - 1), log_tag)
+                        && ft.has_tag(reg.get_block(px, py, pz + 1), log_tag)
+                        && ft.has_tag(reg.get_block(px - 1, py, pz), log_tag)
+                        && ft.has_tag(reg.get_block(px + 1, py, pz), log_tag)
+                    {
+                        let st = ft.pool[crimson.feat_tables.C_ST_CREAKING_HEART_DORMANT_NAT].to_u16()
+                        let _ = decs_set.add(px, py, pz)
+                        let _ = reg.set_block(ft, px, py, pz, st)
+                        break
+                    }
+                    k2 += 1u64
+                }
+            }
+        }
+        di += 1
+    }
+}
+
+// ---- Exact TreeFeature.updateLeaves BFS (updates DISTANCE 1..7 from logs inside bounding box) ----
+priv fn update_tree_leaves(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    roots: JavaBlockPosSet, trunks: JavaBlockPosSet, foliage: JavaBlockPosSet, decs: JavaBlockPosSet
+) {
+    let min_x = 2147483647; let max_x = -2147483648
+    let min_y = 2147483647; let max_y = -2147483648
+    let min_z = 2147483647; let max_z = -2147483648
+
+    let all_x: Vec<i32> = Vec.new(); let all_y: Vec<i32> = Vec.new(); let all_z: Vec<i32> = Vec.new()
+    roots.to_vecs(mut all_x, mut all_y, mut all_z)
+    trunks.to_vecs(mut all_x, mut all_y, mut all_z)
+    foliage.to_vecs(mut all_x, mut all_y, mut all_z)
+    decs.to_vecs(mut all_x, mut all_y, mut all_z)
+    if all_x.len() == 0u64 { return }
+    let i: u64 = 0u64
+    while i < all_x.len() {
+        if all_x[i] < min_x { min_x = all_x[i] }
+        if all_x[i] > max_x { max_x = all_x[i] }
+        if all_y[i] < min_y { min_y = all_y[i] }
+        if all_y[i] > max_y { max_y = all_y[i] }
+        if all_z[i] < min_z { min_z = all_z[i] }
+        if all_z[i] > max_z { max_z = all_z[i] }
+        i += 1u64
+    }
+    let sx = max_x - min_x + 1
+    let sy = max_y - min_y + 1
+    let sz = max_z - min_z + 1
+    let total = sx * sy * sz
+    let filled: Vec<u8> = Vec.new()
+    for _ in 0..total { filled.push(0u8) }
+
+    let lx: Vec<i32> = Vec.new(); let ly: Vec<i32> = Vec.new(); let lz: Vec<i32> = Vec.new()
+    trunks.to_vecs(mut lx, mut ly, mut lz)
+    let dxv: Vec<i32> = Vec.new(); let dyv: Vec<i32> = Vec.new(); let dzv: Vec<i32> = Vec.new()
+    decs.to_vecs(mut dxv, mut dyv, mut dzv)
+    let rx: Vec<i32> = Vec.new(); let ry: Vec<i32> = Vec.new(); let rz: Vec<i32> = Vec.new()
+    roots.to_vecs(mut rx, mut ry, mut rz)
+
+    let k: u64 = 0u64
+    while k < lx.len() { filled[(((lx[k] - min_x) * sy + (ly[k] - min_y)) * sz + (lz[k] - min_z)).to_u64()] = 1u8; k += 1u64 }
+    let k2: u64 = 0u64
+    while k2 < dxv.len() { filled[(((dxv[k2] - min_x) * sy + (dyv[k2] - min_y)) * sz + (dzv[k2] - min_z)).to_u64()] = 1u8; k2 += 1u64 }
+    let k3: u64 = 0u64
+    while k3 < rx.len() { filled[(((rx[k3] - min_x) * sy + (ry[k3] - min_y)) * sz + (rz[k3] - min_z)).to_u64()] = 1u8; k3 += 1u64 }
+
+    let cur_x: Vec<i32> = Vec.new(); let cur_y: Vec<i32> = Vec.new(); let cur_z: Vec<i32> = Vec.new()
+    let k4: u64 = 0u64
+    while k4 < lx.len() { cur_x.push(lx[k4]); cur_y.push(ly[k4]); cur_z.push(lz[k4]); k4 += 1u64 }
+    let nxt_x: Vec<i32> = Vec.new(); let nxt_y: Vec<i32> = Vec.new(); let nxt_z: Vec<i32> = Vec.new()
+
+    let dist: i32 = 0
+    while cur_x.len() > 0u64 || nxt_x.len() > 0u64 {
+        if cur_x.len() == 0u64 {
+            let m: u64 = 0u64
+            while m < nxt_x.len() { cur_x.push(nxt_x[m]); cur_y.push(nxt_y[m]); cur_z.push(nxt_z[m]); m += 1u64 }
+            nxt_x.clear(); nxt_y.clear(); nxt_z.clear()
+            dist += 1
+        }
+        let px = cur_x.pop() ?? 0; let py = cur_y.pop() ?? 0; let pz = cur_z.pop() ?? 0
+        let ndist = dist + 1
+        let d: i32 = 0
+        while d < 6 {
+            let nx = px + dir_dx(d); let ny = py + dir_dy(d); let nz = pz + dir_dz(d)
+            if nx >= min_x && nx <= max_x && ny >= min_y && ny <= max_y && nz >= min_z && nz <= max_z {
+                let fidx = (((nx - min_x) * sy + (ny - min_y)) * sz + (nz - min_z)).to_u64()
+                if filled[fidx] == 0u8 {
+                    let nst = reg.get_block(nx, ny, nz)
+                    let ex_d = ft.state_leaves_dist[nst.to_u64()].to_i32()
+                    if ex_d > 0 && ex_d >= ndist {
+                        reg.set_block(ft, nx, ny, nz, ft.set_leaves_dist(nst, ndist))
+                        filled[fidx] = 1u8
+                        if ndist + 1 < 7 {
+                            nxt_x.push(nx); nxt_y.push(ny); nxt_z.push(nz)
+                        }
+                    }
+                }
+            }
+            d += 1
+        }
+    }
+
+    // Exact TreeFeature.place lines 199-207: fill foliage into shape, then StructureTemplate.updateShapeAtEdge!
+    let fx: Vec<i32> = Vec.new(); let fy: Vec<i32> = Vec.new(); let fz: Vec<i32> = Vec.new()
+    foliage.to_vecs(mut fx, mut fy, mut fz)
+    let kf: u64 = 0u64
+    while kf < fx.len() {
+        let fidx = (((fx[kf] - min_x) * sy + (fy[kf] - min_y)) * sz + (fz[kf] - min_z)).to_u64()
+        filled[fidx] = 1u8
+        kf += 1u64
+    }
+    update_shape_at_edge(ft, mut reg, filled, min_x, min_y, min_z, sx, sy, sz)
+}
+
+priv fn tree_update_shape(
+    ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3,
+    st: u16, x: i32, y: i32, z: i32, dir: i32, nst: u16
+) -> u16 {
+    if ft.is_air(st) { return st }
+    if ft.is_double_plant(st) {
+        let is_lower = ft.state_upper_half[st.to_u64()] != 0xFFFFu16
+        let bid = ft.state_block_id[st.to_u64()]
+        let nbid = ft.state_block_id[nst.to_u64()]
+        if is_lower && dir == 1 {
+            if nbid != bid || ft.state_upper_half[nst.to_u64()] != 0xFFFFu16 {
+                return crimson.feat_tables.STATE_AIR
+            }
+        } else if !is_lower && dir == 0 {
+            if nbid != bid || ft.state_upper_half[nst.to_u64()] == 0xFFFFu16 {
+                return crimson.feat_tables.STATE_AIR
+            }
+        } else if is_lower && dir == 0 {
+            if !crimson.feat_core.can_survive(ft, reg, st, x, y, z) {
+                return crimson.feat_tables.STATE_AIR
+            }
+        }
+        return st
+    }
+    let bid = ft.state_block_id[st.to_u64()].to_i32()
+    if bid == ft.pool[crimson.feat_tables.C_BLK_VINE] {
+        if dir == 0 { return st }
+        let f: i32 = 1
+        while f < 6 {
+            if st == ft.vine_face_states[f.to_u64()] {
+                if f == 1 {
+                    let above = reg.get_block(x, y + 1, z)
+                    if ft.can_attach_multiface(above, 0) { return st }
+                    return crimson.feat_tables.STATE_AIR
+                }
+                let ax = x + dir_dx(f); let ay = y + dir_dy(f); let az = z + dir_dz(f)
+                if ft.can_attach_multiface(reg.get_block(ax, ay, az), f) { return st }
+                let above = reg.get_block(x, y + 1, z)
+                if above == st { return st }
+                return crimson.feat_tables.STATE_AIR
+            }
+            f += 1
+        }
+        return st
+    }
+    if bid == crimson.feat_tables.BLOCK_SNOW.to_i32() {
+        if !crimson.feat_core.can_survive(ft, reg, st, x, y, z) { return crimson.feat_tables.STATE_AIR }
+        return st
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_MANGROVE_PROPAGULE] {
+        // MangrovePropaguleBlock.updateShape: hanging=true breaks when UP neighbor no longer supports it
+        let base_st = ft.block_default_state[bid.to_u64()].to_i32() - 5
+        let is_hanging = ((st.to_i32() - base_st) & 4) == 0
+        if is_hanging && dir == 1 {
+            if !ft.has_tag(reg.get_block(x, y + 1, z), ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_HANGING_MANGROVE_PROP]) {
+                return crimson.feat_tables.STATE_AIR
+            }
+        }
+        return st
+    }
+    st
+}
+
+priv fn apply_edge_face(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    dir: i32, wx: i32, wy: i32, wz: i32
+) {
+    let nx = wx + dir_dx(dir); let ny = wy + dir_dy(dir); let nz = wz + dir_dz(dir)
+    let st = reg.get_block(wx, wy, wz)
+    let nst = reg.get_block(nx, ny, nz)
+    let new_st = tree_update_shape(ft, reg, st, wx, wy, wz, dir, nst)
+    if new_st != st { let _ = reg.set_block(ft, wx, wy, wz, new_st) }
+    let new_nst = tree_update_shape(ft, reg, nst, nx, ny, nz, dir_opp(dir), new_st)
+    if new_nst != nst { let _ = reg.set_block(ft, nx, ny, nz, new_nst) }
+}
+
+priv fn update_shape_at_edge(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    filled: Vec<u8>, min_x: i32, min_y: i32, min_z: i32, sx: i32, sy: i32, sz: i32
+) {
+    // AxisCycle.NONE: c=Z (neg=NORTH(2), pos=SOUTH(3)), a=X, b=Y
+    let x: i32 = 0
+    while x < sx {
+        let y: i32 = 0
+        while y < sy {
+            let last = false
+            let z: i32 = 0
+            while z <= sz {
+                let full = z != sz && filled[((x * sy + y) * sz + z).to_u64()] != 0u8
+                if !last && full { apply_edge_face(ft, mut reg, 2, min_x + x, min_y + y, min_z + z) }
+                if last && !full { apply_edge_face(ft, mut reg, 3, min_x + x, min_y + y, min_z + z - 1) }
+                last = full
+                z += 1
+            }
+            y += 1
+        }
+        x += 1
+    }
+    // AxisCycle.FORWARD: c=X (neg=WEST(4), pos=EAST(5)), a=Y, b=Z
+    let y2: i32 = 0
+    while y2 < sy {
+        let z2: i32 = 0
+        while z2 < sz {
+            let last = false
+            let x2: i32 = 0
+            while x2 <= sx {
+                let full = x2 != sx && filled[((x2 * sy + y2) * sz + z2).to_u64()] != 0u8
+                if !last && full { apply_edge_face(ft, mut reg, 4, min_x + x2, min_y + y2, min_z + z2) }
+                if last && !full { apply_edge_face(ft, mut reg, 5, min_x + x2 - 1, min_y + y2, min_z + z2) }
+                last = full
+                x2 += 1
+            }
+            z2 += 1
+        }
+        y2 += 1
+    }
+    // AxisCycle.BACKWARD: c=Y (neg=DOWN(0), pos=UP(1)), a=Z, b=X
+    let z3: i32 = 0
+    while z3 < sz {
+        let x3: i32 = 0
+        while x3 < sx {
+            let last = false
+            let y3: i32 = 0
+            while y3 <= sy {
+                let full = y3 != sy && filled[((x3 * sy + y3) * sz + z3).to_u64()] != 0u8
+                if !last && full { apply_edge_face(ft, mut reg, 0, min_x + x3, min_y + y3, min_z + z3) }
+                if last && !full { apply_edge_face(ft, mut reg, 1, min_x + x3, min_y + y3 - 1, min_z + z3) }
+                last = full
+                y3 += 1
+            }
+            x3 += 1
+        }
+        z3 += 1
+    }
+}
+
+// ---- Kind 21: TreeFeature ----
+pub fn place_tree(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, poff: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let tp_sp = ft.pool[poff.to_u64()]
+    let tp_off = ft.pool[(poff + 1).to_u64()]
+    let fp_sp = ft.pool[(poff + 2).to_u64()]
+    let fp_off = ft.pool[(poff + 3).to_u64()]
+    let ms_off = ft.pool[(poff + 4).to_u64()]
+    let bt_sp = ft.pool[(poff + 5).to_u64()]
+    let ignore_vines = ft.pool[(poff + 6).to_u64()] != 0
+    let rp_off = ft.pool[(poff + 7).to_u64()]
+    let dec_cnt = ft.pool[(poff + 8).to_u64()]
+    let dec_list_off = poff + 9
+
+    let tp_kind = ft.pool[tp_off.to_u64()]
+    let bh = ft.pool[(tp_off + 1).to_u64()]
+    let ha = ft.pool[(tp_off + 2).to_u64()]
+    let hb = ft.pool[(tp_off + 3).to_u64()]
+    let fp_kind = ft.pool[fp_off.to_u64()]
+    let fp_rad_ip = ft.pool[(fp_off + 1).to_u64()]
+    let fp_off_ip = ft.pool[(fp_off + 2).to_u64()]
+
+    // 1. Sample heights & radius (exact TreeFeature.doPlace order!)
+    let tree_h = bh + rng.bounded(ha + 1) + rng.bounded(hb + 1)
+    let fol_h: i32 = if fp_kind == 1 || fp_kind == 3 || fp_kind == 4 || fp_kind == 8 {
+        ft.pool[(fp_off + 3).to_u64()]
+    } else if fp_kind == 2 {
+        4
+    } else if fp_kind == 5 {
+        let th = tree_h - crimson.feat_core.sample_int(ft, ft.pool[(fp_off + 3).to_u64()], mut rng)
+        if th < 4 { 4 } else { th }
+    } else if fp_kind == 6 || fp_kind == 9 || fp_kind == 10 || fp_kind == 11 || fp_kind == 12 {
+        crimson.feat_core.sample_int(ft, ft.pool[(fp_off + 3).to_u64()], mut rng)
+    } else {
+        // fp_kind == 7 (Acacia)
+        0
+    }
+    let trunk_h = tree_h - fol_h
+    let leaf_r = crimson.feat_core.sample_int(ft, fp_rad_ip, mut rng)
+    if fp_kind == 6 {
+        // PineFoliagePlacer.foliageRadius override
+        let bnd = if trunk_h + 1 > 1 { trunk_h + 1 } else { 1 }
+        leaf_r += rng.bounded(bnd)
+    }
+
+    let tox = ox; let toy = oy; let toz = oz
+    if rp_off >= 0 {
+        toy = oy + crimson.feat_core.sample_int(ft, ft.pool[(rp_off + 1).to_u64()], mut rng)
+    }
+
+    let min_y = if oy < toy { oy } else { toy }
+    let max_y = (if oy > toy { oy } else { toy }) + tree_h + 1
+    if min_y < reg.min_y + 1 || max_y > reg.min_y + reg.height { return false }
+
+    let min_clipped = ft.pool[(ms_off + 1).to_u64()]
+    let clipped_h = get_max_free_tree_height(ft, reg, ms_off, tp_kind, tp_off, ignore_vines, tree_h, tox, toy, toz)
+    if clipped_h < tree_h && (min_clipped < 0 || clipped_h < min_clipped) { return false }
+
+    let roots = JavaBlockPosSet.new()
+    let trunks = JavaBlockPosSet.new()
+    let foliage = JavaBlockPosSet.new()
+    let decs = JavaBlockPosSet.new()
+
+    if rp_off >= 0 {
+        if !place_mangrove_roots(ft, mut reg, mut roots, rp_off, mut rng, ox, oy, oz, tox, toy, toz) {
+            return false
+        }
+    }
+
+    // Foliage attachments: (ax, ay, az, rad_off, dbl_bool)
+    let att_x: Vec<i32> = Vec.new(); let att_y: Vec<i32> = Vec.new(); let att_z: Vec<i32> = Vec.new()
+    let att_ro: Vec<i32> = Vec.new(); let att_dbl: Vec<u8> = Vec.new()
+
+    if tp_kind == 1 {
+        // StraightTrunkPlacer
+        let tw_ip = ft.pool[(tp_off + 4).to_u64()]
+        let tw = crimson.feat_core.sample_int(ft, tw_ip, mut rng)
+        let dnw = (tw - 1) / 2
+        let dse = tw / 2
+        let nw_x = tox - dnw; let nw_z = toz - dnw
+        let se_x = tox + dse; let se_z = toz + dse
+        let cz = nw_z
+        while cz <= se_z {
+            let cx = nw_x
+            while cx <= se_x {
+                place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, cx, toy - 1, cz)
+                cx += 1
+            }
+            cz += 1
+        }
+        let y = 0
+        while y < clipped_h {
+            let cz2 = nw_z
+            while cz2 <= se_z {
+                let cx2 = nw_x
+                while cx2 <= se_x {
+                    let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, cx2, toy + y, cz2, -1)
+                    cx2 += 1
+                }
+                cz2 += 1
+            }
+            y += 1
+        }
+        att_x.push(nw_x); att_y.push(toy + clipped_h); att_z.push(nw_z)
+        att_ro.push(0); att_dbl.push(if tw == 2 { 1u8 } else { 0u8 })
+    } else if tp_kind == 2 {
+        // DarkOakTrunkPlacer
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox, toy - 1, toz)
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox + 1, toy - 1, toz)
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox, toy - 1, toz + 1)
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox + 1, toy - 1, toz + 1)
+        let lean_d = horiz_to_dir(rng.bounded(4))
+        let lean_h = clipped_h - rng.bounded(4)
+        let lean_steps = 2 - rng.bounded(3)
+        let tx = tox; let tz = toz
+        let ey = toy + clipped_h - 1
+        let dy: i32 = 0
+        while dy < clipped_h {
+            if dy >= lean_h && lean_steps > 0 {
+                tx += dir_dx(lean_d); tz += dir_dz(lean_d); lean_steps -= 1
+            }
+            let yy = toy + dy
+            if is_air_or_leaves(ft, reg, tx, yy, tz) {
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tx, yy, tz, -1)
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tx + 1, yy, tz, -1)
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tx, yy, tz + 1, -1)
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tx + 1, yy, tz + 1, -1)
+            }
+            dy += 1
+        }
+        att_x.push(tx); att_y.push(ey); att_z.push(tz); att_ro.push(0); att_dbl.push(1u8)
+        let ddx: i32 = -1
+        while ddx <= 2 {
+            let ddz: i32 = -1
+            while ddz <= 2 {
+                if (ddx < 0 || ddx > 1 || ddz < 0 || ddz > 1) && rng.bounded(3) <= 0 {
+                    let len = rng.bounded(3) + 2
+                    let by: i32 = 0
+                    while by < len {
+                        let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox + ddx, ey - by - 1, toz + ddz, -1)
+                        by += 1
+                    }
+                    att_x.push(tox + ddx); att_y.push(ey); att_z.push(toz + ddz); att_ro.push(0); att_dbl.push(0u8)
+                }
+                ddz += 1
+            }
+            ddx += 1
+        }
+    } else if tp_kind == 3 {
+        // FancyTrunkPlacer
+        let h = clipped_h + 2
+        let tr_h = std.f64.floor(h.to_f64() * 0.618).to_i32()
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox, toy - 1, toz)
+        let t_ratio = h.to_f64() / 13.0
+        let cpy = std.f64.floor(1.382 + t_ratio * t_ratio).to_i32()
+        if cpy > 1 { cpy = 1 }
+        let trunk_top = toy + tr_h
+        let rel_y = h - 5
+        let fc_x: Vec<i32> = Vec.new(); let fc_y: Vec<i32> = Vec.new(); let fc_z: Vec<i32> = Vec.new(); let fc_bb: Vec<i32> = Vec.new()
+        fc_x.push(tox); fc_y.push(toy + rel_y); fc_z.push(toz); fc_bb.push(trunk_top)
+        while rel_y >= 0 {
+            let ts = fancy_tree_shape(h, rel_y)
+            if ts >= 0.0f32 {
+                let ci: i32 = 0
+                while ci < cpy {
+                    let rad = ts.to_f64() * (rng.next_float().to_f64() + 0.328)
+                    let ang = (rng.next_float() * 2.0f32).to_f64() * 3.14159265358979323846
+                    let xx = rad * std.f64.sin(ang) + 0.5
+                    let zz = rad * std.f64.cos(ang) + 0.5
+                    let csx = tox + std.f64.floor(xx).to_i32()
+                    let csy = toy + rel_y - 1
+                    let csz = toz + std.f64.floor(zz).to_i32()
+                    if fancy_make_limb(ft, mut reg, mut trunks, tp_sp, mut rng, csx, csy, csz, csx, csy + 5, csz, false) {
+                        let ddx = tox - csx; let ddz = toz - csz
+                        let bh_d = csy.to_f64() - std.f64.sqrt((ddx * ddx + ddz * ddz).to_f64()) * 0.381
+                        let bt = if bh_d > trunk_top.to_f64() { trunk_top } else { bh_d.to_i32() }
+                        if fancy_make_limb(ft, mut reg, mut trunks, tp_sp, mut rng, tox, bt, toz, csx, csy, csz, false) {
+                            fc_x.push(csx); fc_y.push(csy); fc_z.push(csz); fc_bb.push(bt)
+                        }
+                    }
+                    ci += 1
+                }
+            }
+            rel_y -= 1
+        }
+        let _ = fancy_make_limb(ft, mut reg, mut trunks, tp_sp, mut rng, tox, toy, toz, tox, toy + tr_h, toz, true)
+        let fi: u64 = 0u64
+        while fi < fc_x.len() {
+            let bb = fc_bb[fi]
+            if (tox != fc_x[fi] || bb != fc_y[fi] || toz != fc_z[fi]) && (bb - toy).to_f64() >= h.to_f64() * 0.2 {
+                let _ = fancy_make_limb(ft, mut reg, mut trunks, tp_sp, mut rng, tox, bb, toz, fc_x[fi], fc_y[fi], fc_z[fi], true)
+            }
+            fi += 1u64
+        }
+        let fi2: u64 = 0u64
+        while fi2 < fc_x.len() {
+            if (fc_bb[fi2] - toy).to_f64() >= h.to_f64() * 0.2 {
+                att_x.push(fc_x[fi2]); att_y.push(fc_y[fi2]); att_z.push(fc_z[fi2]); att_ro.push(0); att_dbl.push(0u8)
+            }
+            fi2 += 1u64
+        }
+    } else if tp_kind == 4 {
+        // ForkingTrunkPlacer
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox, toy - 1, toz)
+        let lean_d = horiz_to_dir(rng.bounded(4))
+        let lean_h = clipped_h - rng.bounded(4) - 1
+        let lean_steps = 3 - rng.bounded(3)
+        let tx = tox; let tz = toz
+        let has_ey = false; let ey: i32 = 0
+        let yo: i32 = 0
+        while yo < clipped_h {
+            let yy = toy + yo
+            if yo >= lean_h && lean_steps > 0 {
+                tx += dir_dx(lean_d); tz += dir_dz(lean_d); lean_steps -= 1
+            }
+            if place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tx, yy, tz, -1) {
+                has_ey = true; ey = yy + 1
+            }
+            yo += 1
+        }
+        if has_ey { att_x.push(tx); att_y.push(ey); att_z.push(tz); att_ro.push(1); att_dbl.push(0u8) }
+        tx = tox; tz = toz
+        let br_d = horiz_to_dir(rng.bounded(4))
+        if br_d != lean_d {
+            let br_pos = lean_h - rng.bounded(2) - 1
+            let br_steps = 1 + rng.bounded(3)
+            let has_ey2 = false; let ey2: i32 = 0
+            let yo2 = br_pos
+            while yo2 < clipped_h && br_steps > 0 {
+                if yo2 >= 1 {
+                    let yyx = toy + yo2
+                    tx += dir_dx(br_d); tz += dir_dz(br_d)
+                    if place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tx, yyx, tz, -1) {
+                        has_ey2 = true; ey2 = yyx + 1
+                    }
+                }
+                yo2 += 1
+                br_steps -= 1
+            }
+            if has_ey2 { att_x.push(tx); att_y.push(ey2); att_z.push(tz); att_ro.push(0); att_dbl.push(0u8) }
+        }
+    } else if tp_kind == 5 || tp_kind == 6 {
+        // GiantTrunkPlacer (5) & MegaJungleTrunkPlacer (6)
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox, toy - 1, toz)
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox + 1, toy - 1, toz)
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox, toy - 1, toz + 1)
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox + 1, toy - 1, toz + 1)
+        let hh: i32 = 0
+        while hh < clipped_h {
+            let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox, toy + hh, toz, -1)
+            if hh < clipped_h - 1 {
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox + 1, toy + hh, toz, -1)
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox + 1, toy + hh, toz + 1, -1)
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox, toy + hh, toz + 1, -1)
+            }
+            hh += 1
+        }
+        att_x.push(tox); att_y.push(toy + clipped_h); att_z.push(toz); att_ro.push(0); att_dbl.push(1u8)
+        if tp_kind == 6 {
+            let br_h = clipped_h - 2 - rng.bounded(4)
+            while br_h > clipped_h / 2 {
+                let angle = (rng.next_float() * 6.283185307179586f32).to_f64()
+                let bx: i32 = 0; let bz: i32 = 0
+                let b: i32 = 0
+                while b < 5 {
+                    bx = (1.5f32 + ctx.mth.cos(angle) * b.to_f32()).to_i32()
+                    bz = (1.5f32 + ctx.mth.sin(angle) * b.to_f32()).to_i32()
+                    let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox + bx, toy + br_h - 3 + b / 2, toz + bz, -1)
+                    b += 1
+                }
+                att_x.push(tox + bx); att_y.push(toy + br_h); att_z.push(toz + bz); att_ro.push(-2); att_dbl.push(0u8)
+                br_h -= 2 + rng.bounded(4)
+            }
+        }
+    } else if tp_kind == 7 {
+        // BendingTrunkPlacer
+        let min_h_leaves = ft.pool[(tp_off + 4).to_u64()]
+        let bend_len_ip = ft.pool[(tp_off + 5).to_u64()]
+        let dir = horiz_to_dir(rng.bounded(4))
+        let log_h = clipped_h - 1
+        let px = tox; let py = toy; let pz = toz
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, px, py - 1, pz)
+        let i: i32 = 0
+        while i <= log_h {
+            if i + 1 >= log_h + rng.bounded(2) {
+                px += dir_dx(dir); pz += dir_dz(dir)
+            }
+            if valid_tree_pos(ft, reg, px, py, pz) {
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, px, py, pz, -1)
+            }
+            if i >= min_h_leaves {
+                att_x.push(px); att_y.push(py); att_z.push(pz); att_ro.push(0); att_dbl.push(0u8)
+            }
+            py += 1
+            i += 1
+        }
+        let dir_len = crimson.feat_core.sample_int(ft, bend_len_ip, mut rng)
+        let j: i32 = 0
+        while j <= dir_len {
+            if valid_tree_pos(ft, reg, px, py, pz) {
+                let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, px, py, pz, -1)
+            }
+            att_x.push(px); att_y.push(py); att_z.push(pz); att_ro.push(0); att_dbl.push(0u8)
+            px += dir_dx(dir); pz += dir_dz(dir)
+            j += 1
+        }
+    } else if tp_kind == 8 {
+        // CherryTrunkPlacer
+        let bc_ip = ft.pool[(tp_off + 4).to_u64()]
+        let bhl_ip = ft.pool[(tp_off + 5).to_u64()]
+        let bs_min = ft.pool[(tp_off + 6).to_u64()]
+        let bs_max = ft.pool[(tp_off + 7).to_u64()]
+        let be_ip = ft.pool[(tp_off + 8).to_u64()]
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox, toy - 1, toz)
+        let f_off = clipped_h - 1 + rng.mth_between_inc(bs_min, bs_max)
+        if f_off < 0 { f_off = 0 }
+        let s_off = clipped_h - 1 + rng.mth_between_inc(bs_min, bs_max - 1)
+        if s_off < 0 { s_off = 0 }
+        if s_off >= f_off { s_off += 1 }
+        let br_cnt = crimson.feat_core.sample_int(ft, bc_ip, mut rng)
+        let has_mid = br_cnt == 3
+        let has_both = br_cnt >= 2
+        let tr_h = if has_mid {
+            clipped_h
+        } else if has_both {
+            (if f_off > s_off { f_off } else { s_off }) + 1
+        } else {
+            f_off + 1
+        }
+        let y: i32 = 0
+        while y < tr_h {
+            let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox, toy + y, toz, -1)
+            y += 1
+        }
+        if has_mid {
+            att_x.push(tox); att_y.push(toy + tr_h); att_z.push(toz); att_ro.push(0); att_dbl.push(0u8)
+        }
+        let tree_dir = horiz_to_dir(rng.bounded(4))
+        let sw_axis: i32 = if tree_dir == 4 || tree_dir == 5 { 0 } else { 2 }
+        cherry_generate_branch(ft, mut reg, mut trunks, tp_sp, mut rng, clipped_h, tox, toy, toz, sw_axis, tree_dir, f_off, f_off < tr_h - 1, bhl_ip, be_ip, mut att_x, mut att_y, mut att_z, mut att_ro, mut att_dbl)
+        if has_both {
+            cherry_generate_branch(ft, mut reg, mut trunks, tp_sp, mut rng, clipped_h, tox, toy, toz, sw_axis, dir_opp(tree_dir), s_off, s_off < tr_h - 1, bhl_ip, be_ip, mut att_x, mut att_y, mut att_z, mut att_ro, mut att_dbl)
+        }
+    } else if tp_kind == 9 {
+        // UpwardsBranchingTrunkPlacer
+        let ebs_ip = ft.pool[(tp_off + 4).to_u64()]
+        let prob = crimson.feat_core.bits_to_f32(ft.pool[(tp_off + 5).to_u64()])
+        let ebl_ip = ft.pool[(tp_off + 6).to_u64()]
+        let cgt_cnt = ft.pool[(tp_off + 7).to_u64()]
+        let cgt_off = tp_off + 8
+        let hp: i32 = 0
+        while hp < clipped_h {
+            let cur_h = toy + hp
+            if place_trunk_log_cgt(ft, mut reg, mut trunks, tp_sp, mut rng, tox, cur_h, toz, -1, cgt_off, cgt_cnt)
+                && hp < clipped_h - 1
+                && rng.next_float() < prob
+            {
+                let br_dir = horiz_to_dir(rng.bounded(4))
+                let br_len = crimson.feat_core.sample_int(ft, ebl_ip, mut rng)
+                let br_pos = br_len - crimson.feat_core.sample_int(ft, ebl_ip, mut rng) - 1
+                if br_pos < 0 { br_pos = 0 }
+                let br_steps = crimson.feat_core.sample_int(ft, ebs_ip, mut rng)
+                let h_along = cur_h + br_pos
+                let lx = tox; let lz = toz
+                let bi = br_pos
+                while bi < clipped_h && br_steps > 0 {
+                    if bi >= 1 {
+                        let ph = cur_h + bi
+                        lx += dir_dx(br_dir); lz += dir_dz(br_dir)
+                        h_along = ph
+                        if place_trunk_log_cgt(ft, mut reg, mut trunks, tp_sp, mut rng, lx, ph, lz, -1, cgt_off, cgt_cnt) {
+                            h_along = ph + 1
+                        }
+                        att_x.push(lx); att_y.push(ph); att_z.push(lz); att_ro.push(0); att_dbl.push(0u8)
+                    }
+                    bi += 1
+                    br_steps -= 1
+                }
+                if h_along - cur_h > 1 {
+                    att_x.push(lx); att_y.push(h_along); att_z.push(lz); att_ro.push(0); att_dbl.push(0u8)
+                    att_x.push(lx); att_y.push(h_along - 2); att_z.push(lz); att_ro.push(0); att_dbl.push(0u8)
+                }
+            }
+            if hp == clipped_h - 1 {
+                att_x.push(tox); att_y.push(cur_h + 1); att_z.push(toz); att_ro.push(0); att_dbl.push(0u8)
+            }
+            hp += 1
+        }
+    } else if tp_kind == 10 {
+        // PoplarTrunkPlacer
+        let thab_ip = ft.pool[(tp_off + 4).to_u64()]
+        let ba_ip = ft.pool[(tp_off + 5).to_u64()]
+        place_below_trunk(ft, mut reg, mut trunks, bt_sp, mut rng, tox, toy - 1, toz)
+        let tr_up = clipped_h - crimson.feat_core.sample_int(ft, thab_ip, mut rng)
+        let y: i32 = 0
+        while y < clipped_h {
+            let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox, toy + y, toz, -1)
+            let dirs = poplar_shuffled_horiz(mut rng)
+            if tr_up - 1 == y {
+                let n_br = crimson.feat_core.sample_int(ft, ba_ip, mut rng)
+                let bi: i32 = 0
+                while bi < n_br {
+                    let bd = dirs[bi.to_u64()]
+                    let ax: i32 = if bd == 4 || bd == 5 { 0 } else { 2 }
+                    let _ = place_trunk_log(ft, mut reg, mut trunks, tp_sp, mut rng, tox + dir_dx(bd), toy + y, toz + dir_dz(bd), ax)
+                    bi += 1
+                }
+            }
+            y += 1
+        }
+        att_x.push(tox); att_y.push(toy + tr_up); att_z.push(toz); att_ro.push(0); att_dbl.push(0u8)
+    } else {
+        return false
+    }
+
+    // Place foliage for each attachment
+    let ai: u64 = 0u64
+    while ai < att_x.len() {
+        let ax = att_x[ai]; let ay = att_y[ai]; let az = att_z[ai]
+        let ro = att_ro[ai]; let dbl = att_dbl[ai] != 0u8
+        let f_off = crimson.feat_core.sample_int(ft, fp_off_ip, mut rng)
+        if fp_kind == 1 {
+            // BlobFoliagePlacer
+            let yo = f_off
+            while yo >= f_off - fol_h {
+                let cr = leaf_r + ro - 1 - yo / 2
+                if cr < 0 { cr = 0 }
+                place_leaves_row(ft, mut reg, mut foliage, 1, fp_off, fp_sp, mut rng, ax, ay, az, cr, yo, dbl)
+                yo -= 1
+            }
+        } else if fp_kind == 2 {
+            // DarkOakFoliagePlacer
+            let py = ay + f_off
+            if dbl {
+                place_leaves_row(ft, mut reg, mut foliage, 2, fp_off, fp_sp, mut rng, ax, py, az, leaf_r + 2, -1, true)
+                place_leaves_row(ft, mut reg, mut foliage, 2, fp_off, fp_sp, mut rng, ax, py, az, leaf_r + 3, 0, true)
+                place_leaves_row(ft, mut reg, mut foliage, 2, fp_off, fp_sp, mut rng, ax, py, az, leaf_r + 2, 1, true)
+                if rng.next_boolean() {
+                    place_leaves_row(ft, mut reg, mut foliage, 2, fp_off, fp_sp, mut rng, ax, py, az, leaf_r, 2, true)
+                }
+            } else {
+                place_leaves_row(ft, mut reg, mut foliage, 2, fp_off, fp_sp, mut rng, ax, py, az, leaf_r + 2, -1, false)
+                place_leaves_row(ft, mut reg, mut foliage, 2, fp_off, fp_sp, mut rng, ax, py, az, leaf_r + 1, 0, false)
+            }
+        } else if fp_kind == 3 {
+            // FancyFoliagePlacer
+            let yo = f_off
+            while yo >= f_off - fol_h {
+                let cr = leaf_r + (if yo != f_off && yo != f_off - fol_h { 1 } else { 0 })
+                place_leaves_row(ft, mut reg, mut foliage, 3, fp_off, fp_sp, mut rng, ax, ay, az, cr, yo, dbl)
+                yo -= 1
+            }
+        } else if fp_kind == 4 {
+            // BushFoliagePlacer
+            let yo = f_off
+            while yo >= f_off - fol_h {
+                let cr = leaf_r + ro - 1 - yo
+                place_leaves_row(ft, mut reg, mut foliage, 4, fp_off, fp_sp, mut rng, ax, ay, az, cr, yo, dbl)
+                yo -= 1
+            }
+        } else if fp_kind == 5 {
+            // SpruceFoliagePlacer
+            let cur_r = rng.bounded(2)
+            let max_r: i32 = 1
+            let min_r: i32 = 0
+            let yo = f_off
+            while yo >= -fol_h {
+                place_leaves_row(ft, mut reg, mut foliage, 5, fp_off, fp_sp, mut rng, ax, ay, az, cur_r, yo, dbl)
+                if cur_r >= max_r {
+                    cur_r = min_r
+                    min_r = 1
+                    let lim = leaf_r + ro
+                    max_r = if max_r + 1 < lim { max_r + 1 } else { lim }
+                } else {
+                    cur_r += 1
+                }
+                yo -= 1
+            }
+        } else if fp_kind == 6 {
+            // PineFoliagePlacer
+            let cur_r: i32 = 0
+            let yo = f_off
+            while yo >= f_off - fol_h {
+                place_leaves_row(ft, mut reg, mut foliage, 6, fp_off, fp_sp, mut rng, ax, ay, az, cur_r, yo, dbl)
+                if cur_r >= 1 && yo == f_off - fol_h + 1 {
+                    cur_r -= 1
+                } else if cur_r < leaf_r + ro {
+                    cur_r += 1
+                }
+                yo -= 1
+            }
+        } else if fp_kind == 7 {
+            // AcaciaFoliagePlacer
+            let py = ay + f_off
+            place_leaves_row(ft, mut reg, mut foliage, 7, fp_off, fp_sp, mut rng, ax, py, az, leaf_r + ro, -1 - fol_h, dbl)
+            place_leaves_row(ft, mut reg, mut foliage, 7, fp_off, fp_sp, mut rng, ax, py, az, leaf_r - 1, -fol_h, dbl)
+            place_leaves_row(ft, mut reg, mut foliage, 7, fp_off, fp_sp, mut rng, ax, py, az, leaf_r + ro - 1, 0, dbl)
+        } else if fp_kind == 8 {
+            // MegaJungleFoliagePlacer
+            let lh = if dbl { fol_h } else { 1 + rng.bounded(2) }
+            let yo = f_off
+            while yo >= f_off - lh {
+                let cr = leaf_r + ro + 1 - yo
+                place_leaves_row(ft, mut reg, mut foliage, 8, fp_off, fp_sp, mut rng, ax, ay, az, cr, yo, dbl)
+                yo -= 1
+            }
+        } else if fp_kind == 9 {
+            // MegaPineFoliagePlacer
+            let prev_r: i32 = 0
+            let yy = ay - fol_h + f_off
+            while yy <= ay + f_off {
+                let yo = ay - yy
+                let sm_r = leaf_r + ro + std.f64.floor((yo.to_f32() / fol_h.to_f32() * 3.5f32).to_f64()).to_i32()
+                let jag_r = if yo > 0 && sm_r == prev_r && (yy & 1) == 0 { sm_r + 1 } else { sm_r }
+                place_leaves_row(ft, mut reg, mut foliage, 9, fp_off, fp_sp, mut rng, ax, yy, az, jag_r, 0, dbl)
+                prev_r = sm_r
+                yy += 1
+            }
+        } else if fp_kind == 10 {
+            // CherryFoliagePlacer
+            let py = ay + f_off
+            let cur_r = leaf_r + ro - 1
+            let hang_ch = crimson.feat_core.bits_to_f32(ft.pool[(fp_off + 6).to_u64()])
+            let hang_ext_ch = crimson.feat_core.bits_to_f32(ft.pool[(fp_off + 7).to_u64()])
+            place_leaves_row(ft, mut reg, mut foliage, 10, fp_off, fp_sp, mut rng, ax, py, az, cur_r - 2, fol_h - 3, dbl)
+            place_leaves_row(ft, mut reg, mut foliage, 10, fp_off, fp_sp, mut rng, ax, py, az, cur_r - 1, fol_h - 4, dbl)
+            let y = fol_h - 5
+            while y >= 0 {
+                place_leaves_row(ft, mut reg, mut foliage, 10, fp_off, fp_sp, mut rng, ax, py, az, cur_r, y, dbl)
+                y -= 1
+            }
+            place_leaves_row_hanging(ft, mut reg, mut foliage, 10, fp_off, fp_sp, mut rng, ax, py, az, cur_r, -1, dbl, hang_ch, hang_ext_ch)
+            place_leaves_row_hanging(ft, mut reg, mut foliage, 10, fp_off, fp_sp, mut rng, ax, py, az, cur_r - 1, -2, dbl, hang_ch, hang_ext_ch)
+        } else if fp_kind == 11 {
+            // RandomSpreadFoliagePlacer
+            let attempts = ft.pool[(fp_off + 4).to_u64()]
+            let i: i32 = 0
+            while i < attempts {
+                let px = ax + rng.bounded(leaf_r) - rng.bounded(leaf_r)
+                let py = ay + rng.bounded(fol_h) - rng.bounded(fol_h)
+                let pz = az + rng.bounded(leaf_r) - rng.bounded(leaf_r)
+                let _ = try_place_leaf(ft, mut reg, mut foliage, fp_sp, mut rng, px, py, pz)
+                i += 1
+            }
+        } else if fp_kind == 12 {
+            // PoplarFoliagePlacer
+            let py = ay + f_off
+            let cur_r = leaf_r + ro - 1
+            let flip = rng.next_boolean()
+            let side_hole = crimson.feat_core.bits_to_f32(ft.pool[(fp_off + 4).to_u64()])
+            poplar_place_row(ft, mut reg, mut foliage, fp_sp, mut rng, ax, py, az, cur_r - 2, fol_h - 1, dbl, fol_h, flip, side_hole)
+            poplar_place_row(ft, mut reg, mut foliage, fp_sp, mut rng, ax, py, az, cur_r - 1, fol_h - 2, dbl, fol_h, flip, side_hole)
+            poplar_place_row(ft, mut reg, mut foliage, fp_sp, mut rng, ax, py, az, cur_r - 1, fol_h - 3, dbl, fol_h, flip, side_hole)
+            let y = fol_h - 4
+            while y >= 1 {
+                poplar_place_row(ft, mut reg, mut foliage, fp_sp, mut rng, ax, py, az, cur_r, y, dbl, fol_h, flip, side_hole)
+                y -= 1
+            }
+            poplar_replace_leaves_with_log(ft, mut reg, mut foliage, tp_sp, fp_sp, mut rng, ax, py, az, cur_r, fol_h - 4, dbl, fol_h, flip)
+            poplar_place_row(ft, mut reg, mut foliage, fp_sp, mut rng, ax, py, az, cur_r - 1, 0, dbl, fol_h, flip, side_hole)
+            let bot_r = cur_r - 2
+            if bot_r < 1 { bot_r = 1 } else if bot_r > 2 { bot_r = 2 }
+            poplar_place_row(ft, mut reg, mut foliage, fp_sp, mut rng, ax, py, az, bot_r, -1, dbl, fol_h, flip, side_hole)
+        }
+        ai += 1u64
+    }
+
+    if trunks.size == 0 && foliage.size == 0 { return false }
+    run_tree_decorators(ctx, mut reg, trunks, foliage, roots, mut decs, dec_list_off, dec_cnt, mut rng)
+    update_tree_leaves(ft, mut reg, roots, trunks, foliage, decs)
+    true
+}
+
+// ---- Kind 22: FallenTreeFeature ----
+priv fn is_over_solid_ground(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32) -> bool {
+    ft.is_sturdy(reg.get_block(x, y - 1, z), 1)
+}
+
+pub fn place_fallen_tree(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, poff: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let tp_sp = ft.pool[poff.to_u64()]
+    let ll_ip = ft.pool[(poff + 1).to_u64()]
+    let n_stump = ft.pool[(poff + 2).to_u64()]
+    let n_log = ft.pool[(poff + 3).to_u64()]
+    let stump_off = poff + 4
+    let log_off = poff + 4 + n_stump
+
+    let empty1 = JavaBlockPosSet.new()
+    let empty2 = JavaBlockPosSet.new()
+    let decs_tmp = JavaBlockPosSet.new()
+
+    // 1. Place stump
+    let stump_set = JavaBlockPosSet.new()
+    let sst = crimson.feat_core.sample_state_opt(ft, reg, tp_sp, ox, oy, oz, mut rng)
+    if sst >= 0 { let _ = reg.set_block(ft, ox, oy, oz, sst.to_u16()) }
+    stump_set.add(ox, oy, oz)
+    run_tree_decorators(ctx, mut reg, stump_set, empty1, empty2, mut decs_tmp, stump_off, n_stump, mut rng)
+
+    // 2. Fallen log
+    let hdir = rng.bounded(4)
+    let dir = horiz_to_dir(hdir)
+    let axis: i32 = if dir == 4 || dir == 5 { 0 } else { 2 }
+    let log_len = crimson.feat_core.sample_int(ft, ll_ip, mut rng) - 2
+    let dist = 2 + rng.bounded(2)
+    let sx = ox + dir_dx(dir) * dist
+    let sy = oy + 1
+    let sz = oz + dir_dz(dir) * dist
+
+    // setGroundHeightForFallenLogStartPos
+    let i: i32 = 0
+    while i < 6 {
+        if valid_tree_pos(ft, reg, sx, sy, sz) && is_over_solid_ground(ft, reg, sx, sy, sz) { break }
+        sy -= 1
+        i += 1
+    }
+
+    // canPlaceEntireFallenLog
+    let gap: i32 = 0
+    let ok = true
+    let j = 0
+    while j < log_len {
+        let px = sx + dir_dx(dir) * j
+        let pz = sz + dir_dz(dir) * j
+        if !valid_tree_pos(ft, reg, px, sy, pz) { ok = false; break }
+        if !is_over_solid_ground(ft, reg, px, sy, pz) {
+            gap += 1
+            if gap > 2 { ok = false; break }
+        } else {
+            gap = 0
+        }
+        j += 1
+    }
+    if ok {
+        let fallen_set = JavaBlockPosSet.new()
+        let j2 = 0
+        while j2 < log_len {
+            let px = sx + dir_dx(dir) * j2
+            let pz = sz + dir_dz(dir) * j2
+            let ls = crimson.feat_core.sample_state_opt(ft, reg, tp_sp, px, sy, pz, mut rng)
+            let lst = if ls >= 0 { ls.to_u16() } else { reg.get_block(px, sy, pz) }
+            if axis == 0 { let ax = ft.state_axis_x[lst.to_u64()]; if ax != 0xFFFFu16 { lst = ax } }
+            else { let az = ft.state_axis_z[lst.to_u64()]; if az != 0xFFFFu16 { lst = az } }
+            reg.set_block(ft, px, sy, pz, lst)
+            fallen_set.add(px, sy, pz)
+            j2 += 1
+        }
+        run_tree_decorators(ctx, mut reg, fallen_set, empty1, empty2, mut decs_tmp, log_off, n_log, mut rng)
+    }
+    true
+}
+
+// ---- Kind 18 & 19: HugeRedMushroomFeature & HugeBrownMushroomFeature ----
+priv fn place_mush_blk(ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32, st: u16) {
+    let cur = reg.get_block(x, y, z)
+    if ft.is_air(cur) || ft.is_repl_by_mushrooms(cur) {
+        let _ = reg.set_block(ft, x, y, z, st)
+    }
+}
+
+pub fn place_huge_mushroom(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, poff: i32, is_red: bool, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let cap_sp = ft.pool[poff.to_u64()]
+    let stem_sp = ft.pool[(poff + 1).to_u64()]
+    let fol_r = ft.pool[(poff + 2).to_u64()]
+    let can_on = ft.pool[(poff + 3).to_u64()]
+
+    let h = rng.bounded(3) + 4
+    if rng.bounded(12) == 0 { h = h * 2 }
+
+    if oy < reg.min_y + 1 || oy + h + 1 > reg.min_y + reg.height - 1 { return false }
+    if !crimson.feat_core.test_pred(ft, reg, can_on, ox, oy - 1, oz) { return false }
+    let dy = 0
+    while dy <= h {
+        let r = if is_red { if dy >= h - 3 { fol_r } else { 0 } } else { if dy <= 3 { 0 } else { fol_r } }
+        let dx = -r
+        while dx <= r {
+            let dz = -r
+            while dz <= r {
+                if !is_air_or_leaves(ft, reg, ox + dx, oy + dy, oz + dz) { return false }
+                dz += 1
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+
+    // makeCap
+    if is_red {
+        let ddy = h - 3
+        while ddy <= h {
+            let rad = if ddy < h { fol_r } else { fol_r - 1 }
+            let center = fol_r - 2
+            let dx = -rad
+            while dx <= rad {
+                let dz = -rad
+                while dz <= rad {
+                    let xe = dx == -rad || dx == rad
+                    let ze = dz == -rad || dz == rad
+                    if ddy >= h || xe != ze {
+                        let base_st = crimson.feat_core.sample_state_opt(ft, reg, cap_sp, ox, oy, oz, mut rng).to_u16()
+                        let bid = ft.state_block_id[base_st.to_u64()].to_i32()
+                        let mk = if bid == ft.pool[crimson.feat_tables.C_BLK_RED_MUSHROOM_BLOCK] { 0 } else if bid == ft.pool[crimson.feat_tables.C_BLK_BROWN_MUSHROOM_BLOCK] { 1 } else { -1 }
+                        let st = if mk >= 0 {
+                            // Red mushroom cap: DOWN=false (cap_provider sets down=false), UP=(ddy>=h-1), N=(dz<-center), S=(dz>center), W=(dx<-center), E=(dx>center)
+                            let mask: i32 = 0
+                            if ddy >= h - 1 { mask = mask | (1 << 1) }
+                            if dz < -center { mask = mask | (1 << 2) }
+                            if dz > center { mask = mask | (1 << 3) }
+                            if dx < -center { mask = mask | (1 << 4) }
+                            if dx > center { mask = mask | (1 << 5) }
+                            ft.mush_table[(mk * 64 + mask).to_u64()]
+                        } else { base_st }
+                        place_mush_blk(ft, mut reg, ox + dx, oy + ddy, oz + dz, st)
+                    }
+                    dz += 1
+                }
+                dx += 1
+            }
+            ddy += 1
+        }
+    } else {
+        let dx = -fol_r
+        while dx <= fol_r {
+            let dz = -fol_r
+            while dz <= fol_r {
+                let mnx = dx == -fol_r; let mxx = dx == fol_r
+                let mnz = dz == -fol_r; let mxz = dz == fol_r
+                let xe = mnx || mxx; let ze = mnz || mxz
+                if !xe || !ze {
+                    let base_st = crimson.feat_core.sample_state_opt(ft, reg, cap_sp, ox, oy, oz, mut rng).to_u16()
+                    let bid = ft.state_block_id[base_st.to_u64()].to_i32()
+                    let mk = if bid == ft.pool[crimson.feat_tables.C_BLK_RED_MUSHROOM_BLOCK] { 0 } else if bid == ft.pool[crimson.feat_tables.C_BLK_BROWN_MUSHROOM_BLOCK] { 1 } else { -1 }
+                    let st = if mk >= 0 {
+                        // Brown mushroom cap: UP=true, DOWN=false
+                        let mask: i32 = 1 << 1
+                        if mnz || (xe && dz == 1 - fol_r) { mask = mask | (1 << 2) }
+                        if mxz || (xe && dz == fol_r - 1) { mask = mask | (1 << 3) }
+                        if mnx || (ze && dx == 1 - fol_r) { mask = mask | (1 << 4) }
+                        if mxx || (ze && dx == fol_r - 1) { mask = mask | (1 << 5) }
+                        ft.mush_table[(mk * 64 + mask).to_u64()]
+                    } else { base_st }
+                    place_mush_blk(ft, mut reg, ox + dx, oy + h, oz + dz, st)
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+    }
+
+    // placeTrunk
+    let ty = 0
+    while ty < h {
+        let st = crimson.feat_core.sample_state_opt(ft, reg, stem_sp, ox, oy, oz, mut rng).to_u16()
+        place_mush_blk(ft, mut reg, ox, oy + ty, oz, st)
+        ty += 1
+    }
+    true
+}
+
+// ---- Kind 20: HugeFungusFeature ----
+priv fn fungus_is_repl(ft: crimson.feat_tables.FeatTables, reg: crimson.feat_core.Region3x3, repl_pred: i32, x: i32, y: i32, z: i32, check_non_repl: bool) -> bool {
+    if ft.is_replaceable(reg.get_block(x, y, z)) { return true }
+    if check_non_repl { return crimson.feat_core.test_pred(ft, reg, repl_pred, x, y, z) }
+    false
+}
+
+priv fn try_place_weeping_vines(ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3, x: i32, y: i32, z: i32, mut rng: crimson.feat_core.WorldgenRng) {
+    let py = y - 1
+    if !ft.is_air(reg.get_block(x, py, z)) { return }
+    let goal = rng.mth_next_int(1, 5)
+    if rng.bounded(7) == 0 { goal = goal * 2 }
+    let h = 0
+    while h <= goal {
+        if ft.is_air(reg.get_block(x, py, z)) {
+            if h == goal || !ft.is_air(reg.get_block(x, py - 1, z)) {
+                let age = rng.mth_next_int(23, 25)
+                reg.set_block(ft, x, py, z, ft.weeping_table[age.to_u64()])
+                break
+            }
+            reg.set_block(ft, x, py, z, ft.pool[crimson.feat_tables.C_ST_WEEPING_VINES_PLANT].to_u16())
+        }
+        py -= 1
+        h += 1
+    }
+}
+
+priv fn place_fungus_hat_blk(
+    ft: crimson.feat_tables.FeatTables, mut reg: crimson.feat_core.Region3x3,
+    mut rng: crimson.feat_core.WorldgenRng, x: i32, y: i32, z: i32,
+    decor_st: u16, hat_st: u16, dp: f32, hp: f32, vp: f32
+) {
+    if rng.next_float() < dp {
+        let _ = reg.set_block(ft, x, y, z, decor_st)
+    } else if rng.next_float() < hp {
+        let _ = reg.set_block(ft, x, y, z, hat_st)
+        if rng.next_float() < vp {
+            try_place_weeping_vines(ft, mut reg, x, y, z, mut rng)
+        }
+    }
+}
+
+pub fn place_huge_fungus(ctx: crimson.feat_core.FeatCtx, mut reg: crimson.feat_core.Region3x3, poff: i32, mut rng: crimson.feat_core.WorldgenRng, ox: i32, oy: i32, oz: i32) -> bool {
+    let ft = ctx.ft
+    let valid_base_bid = ft.pool[poff.to_u64()]
+    let stem_st = ft.pool[(poff + 1).to_u64()].to_u16()
+    let hat_st = ft.pool[(poff + 2).to_u64()].to_u16()
+    let decor_st = ft.pool[(poff + 3).to_u64()].to_u16()
+    let repl_pred = ft.pool[(poff + 4).to_u64()]
+    let planted = ft.pool[(poff + 5).to_u64()] != 0
+
+    if ft.state_block_id[reg.get_block(ox, oy - 1, oz).to_u64()].to_i32() != valid_base_bid { return false }
+    let total_h = rng.mth_next_int(4, 13)
+    if rng.bounded(12) == 0 { total_h = total_h * 2 }
+    if !planted && oy + total_h + 1 >= reg.height { return false }
+
+    let is_huge = !planted && rng.next_float() < 0.06f32
+    reg.set_block(ft, ox, oy, oz, crimson.feat_tables.STATE_AIR)
+
+    // placeStem
+    let sr = if is_huge { 1 } else { 0 }
+    let dx = -sr
+    while dx <= sr {
+        let dz = -sr
+        while dz <= sr {
+            let adx = if dx < 0 { -dx } else { dx }
+            let adz = if dz < 0 { -dz } else { dz }
+            let corner = is_huge && adx == sr && adz == sr
+            let dy: i32 = 0
+            while dy < total_h {
+                let px = ox + dx; let py = oy + dy; let pz = oz + dz
+                if fungus_is_repl(ft, reg, repl_pred, px, py, pz, true) {
+                    if planted {
+                        let _ = reg.set_block(ft, px, py, pz, stem_st)
+                    } else if corner {
+                        if rng.next_float() < 0.1f32 { let _ = reg.set_block(ft, px, py, pz, stem_st) }
+                    } else {
+                        let _ = reg.set_block(ft, px, py, pz, stem_st)
+                    }
+                }
+                dy += 1
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+
+    // placeHat
+    let hat_bid = ft.state_block_id[hat_st.to_u64()].to_i32()
+    let place_vines = hat_bid == ft.pool[crimson.feat_tables.C_BLK_NETHER_WART_BLOCK]
+    let hh = rng.bounded(1 + total_h / 3) + 5
+    if hh > total_h { hh = total_h }
+    let hat_start = total_h - hh
+
+    let dy2 = hat_start
+    while dy2 <= total_h {
+        let rad: i32 = if dy2 < total_h - rng.bounded(3) { 2 } else { 1 }
+        if hh > 8 && dy2 < hat_start + 4 { rad = 3 }
+        if is_huge { rad += 1 }
+        let ddx = -rad
+        while ddx <= rad {
+            let ddz = -rad
+            while ddz <= rad {
+                let ex = ddx == -rad || ddx == rad
+                let ez = ddz == -rad || ddz == rad
+                let inside = !ex && !ez && dy2 != total_h
+                let corner = ex && ez
+                let is_bot = dy2 < hat_start + 3
+                let px = ox + ddx; let py = oy + dy2; let pz = oz + ddz
+                if fungus_is_repl(ft, reg, repl_pred, px, py, pz, false) {
+                    if is_bot {
+                        if !inside {
+                            if ft.state_block_id[reg.get_block(px, py - 1, pz).to_u64()].to_i32() == hat_bid {
+                                let _ = reg.set_block(ft, px, py, pz, hat_st)
+                            } else if rng.next_float() < 0.15f32 {
+                                let _ = reg.set_block(ft, px, py, pz, hat_st)
+                                if place_vines && rng.bounded(11) == 0 {
+                                    try_place_weeping_vines(ft, mut reg, px, py, pz, mut rng)
+                                }
+                            }
+                        }
+                    } else if inside {
+                        place_fungus_hat_blk(ft, mut reg, mut rng, px, py, pz, decor_st, hat_st, 0.1f32, 0.2f32, if place_vines { 0.1f32 } else { 0.0f32 })
+                    } else if corner {
+                        place_fungus_hat_blk(ft, mut reg, mut rng, px, py, pz, decor_st, hat_st, 0.01f32, 0.7f32, if place_vines { 0.083f32 } else { 0.0f32 })
+                    } else {
+                        place_fungus_hat_blk(ft, mut reg, mut rng, px, py, pz, decor_st, hat_st, 5.0e-4f32, 0.98f32, if place_vines { 0.07f32 } else { 0.0f32 })
+                    }
+                }
+                ddz += 1
+            }
+            ddx += 1
+        }
+        dy2 += 1
+    }
+    true
+}

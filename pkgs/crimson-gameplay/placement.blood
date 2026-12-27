@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// 100% Vanilla-exact Minecraft 26.4.1 (Protocol 779) Block Placement & updateShape Resolver
+namespace crimson_gameplay.placement
+
+// Vanilla Direction ordinals: DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5
+pub const DIR_DOWN: u64 = 0u64
+pub const DIR_UP: u64 = 1u64
+pub const DIR_NORTH: u64 = 2u64
+pub const DIR_SOUTH: u64 = 3u64
+pub const DIR_WEST: u64 = 4u64
+pub const DIR_EAST: u64 = 5u64
+
+pub const STATE_AIR: u16 = 0u16
+pub const STATE_WATER_SOURCE: u16 = 89u16 // water[level=0]
+
+// Exact Vanilla property enum indices verified from MC 26.4.1 StateDefinition:
+// Boolean properties: true=0, false=1
+pub const BOOL_TRUE: u64 = 0u64
+pub const BOOL_FALSE: u64 = 1u64
+
+// Horizontal facing: north=0, south=1, west=2, east=3 (matches dir - 2)
+// 6-way facing: north=0, east=1, south=2, west=3, up=4, down=5
+// Hopper facing: down=0, north=1, south=2, west=3, east=4
+// Slab type: top=0, bottom=1, double=2
+// Half (stairs/trapdoor): top=0, bottom=1
+// DoubleBlockHalf (door/tall plant): upper=0, lower=1
+// StairsShape: straight=0, inner_left=1, inner_right=2, outer_left=3, outer_right=4
+// BedPart: head=0, foot=1
+// DoorHingeSide: left=0, right=1
+// AttachFace: floor=0, wall=1, ceiling=2
+// Axis: x=0, y=1, z=2
+// RailShape: north_south=0, east_west=1
+
+priv const DX: [i32; 6] = [0i32, 0i32, 0i32, 0i32, -1i32, 1i32]
+priv const DY: [i32; 6] = [-1i32, 1i32, 0i32, 0i32, 0i32, 0i32]
+priv const DZ: [i32; 6] = [0i32, 0i32, -1i32, 1i32, 0i32, 0i32]
+
+@inline
+pub fn dir_opposite(d: u64) -> u64 { d ^ 1u64 }
+
+@inline
+pub fn dir_is_horiz(d: u64) -> bool { d >= 2u64 }
+
+@inline
+pub fn dir_axis(d: u64) -> u64 {
+    // x=0, y=1, z=2
+    if d == DIR_WEST || d == DIR_EAST { return 0u64 }
+    if d == DIR_DOWN || d == DIR_UP { return 1u64 }
+    2u64
+}
+
+@inline
+pub fn dir_cw(d: u64) -> u64 {
+    if d == DIR_NORTH { return DIR_EAST }
+    if d == DIR_EAST { return DIR_SOUTH }
+    if d == DIR_SOUTH { return DIR_WEST }
+    if d == DIR_WEST { return DIR_NORTH }
+    d
+}
+
+@inline
+pub fn dir_ccw(d: u64) -> u64 {
+    if d == DIR_NORTH { return DIR_WEST }
+    if d == DIR_WEST { return DIR_SOUTH }
+    if d == DIR_SOUTH { return DIR_EAST }
+    if d == DIR_EAST { return DIR_NORTH }
+    d
+}
+
+// Convert Direction ordinal -> horizontal facing property value (north=0, south=1, west=2, east=3)
+@inline
+pub fn dir_to_hfacing(d: u64) -> u64 { d - 2u64 }
+
+@inline
+pub fn hfacing_to_dir(hf: i32) -> u64 { (hf + 2i32).to_u64() }
+
+// Convert Direction ordinal -> 6-way facing property value (north=0, east=1, south=2, west=3, up=4, down=5)
+@inline
+pub fn dir_to_facing6(d: u64) -> u64 {
+    if d == DIR_NORTH { return 0u64 }
+    if d == DIR_EAST { return 1u64 }
+    if d == DIR_SOUTH { return 2u64 }
+    if d == DIR_WEST { return 3u64 }
+    if d == DIR_UP { return 4u64 }
+    5u64
+}
+
+// Convert Direction ordinal -> hopper facing property value (down=0, north=1, south=2, west=3, east=4)
+@inline
+pub fn dir_to_hopper_facing(d: u64) -> u64 {
+    if d == DIR_DOWN || d == DIR_UP { return 0u64 }
+    d - 1u64
+}
+
+// Exact port of protocol specification(double)
+pub fn horiz_dir_from_yaw(yaw: f32) -> u64 {
+    let f = yaw.to_f64() / 90.0f64 + 0.5f64
+    let fl = std.f64.floor(f).to_i64()
+    let m = ((fl % 4i64) + 4i64) % 4i64
+    // 0=SOUTH, 1=WEST, 2=NORTH, 3=EAST
+    if m == 0i64 { return DIR_SOUTH }
+    if m == 1i64 { return DIR_WEST }
+    if m == 2i64 { return DIR_NORTH }
+    DIR_EAST
+}
+
+// Exact port of RotationSegment.convertToSegment(float yaw + 180.0F) for standing signs
+pub fn sign_rotation_from_yaw(yaw: f32) -> u64 {
+    let deg = (yaw.to_f64() + 180.0f64) * 16.0f64 / 360.0f64 + 0.5f64
+    let fl = std.f64.floor(deg).to_i64()
+    (((fl % 16i64) + 16i64) % 16i64).to_u64()
+}
+
+// Exact port of Direction.orderedByNearest(yaw, pitch)
+pub fn ordered_by_nearest(yaw: f32, pitch: f32) -> [u64; 6] {
+    let pi = 3.141592653589793f64
+    let pitch_rad = pitch.to_f64() * (pi / 180.0f64)
+    let yaw_rad = -yaw.to_f64() * (pi / 180.0f64)
+    let sin_p = std.f64.sin(pitch_rad).to_f32()
+    let cos_p = std.f64.cos(pitch_rad).to_f32()
+    let sin_y = std.f64.sin(yaw_rad).to_f32()
+    let cos_y = std.f64.cos(yaw_rad).to_f32()
+    let pos_x = sin_y > 0.0f32
+    let neg_y = sin_p < 0.0f32
+    let pos_z = cos_y > 0.0f32
+    let ax = if pos_x { sin_y } else { -sin_y }
+    let ay = if neg_y { -sin_p } else { sin_p }
+    let az = if pos_z { cos_y } else { -cos_y }
+    let hx = ax * cos_p
+    let hz = az * cos_p
+    let dx = if pos_x { DIR_EAST } else { DIR_WEST }
+    let dy = if neg_y { DIR_UP } else { DIR_DOWN }
+    let dz = if pos_z { DIR_SOUTH } else { DIR_NORTH }
+    if ax > az {
+        if ay > hx { return [dy, dx, dz, dir_opposite(dz), dir_opposite(dx), dir_opposite(dy)] }
+        if hz > ay { return [dx, dz, dy, dir_opposite(dy), dir_opposite(dz), dir_opposite(dx)] }
+        return [dx, dy, dz, dir_opposite(dz), dir_opposite(dy), dir_opposite(dx)]
+    }
+    if ay > hz { return [dy, dz, dx, dir_opposite(dx), dir_opposite(dz), dir_opposite(dy)] }
+    if hx > ay { return [dz, dx, dy, dir_opposite(dy), dir_opposite(dx), dir_opposite(dz)] }
+    [dz, dy, dx, dir_opposite(dx), dir_opposite(dy), dir_opposite(dz)]
+}
+
+// 3x3x3 neighborhood centered at placement target (0,0,0), index = (dy+1)*9 + (dz+1)*3 + (dx+1)
+@derive(Copy)
+pub struct PlaceEnv {
+    pub blocks: [u16; 27],
+}
+
+@inline
+@overflow(wrap)
+pub fn PlaceEnv.at(e: PlaceEnv, dx: i32, dy: i32, dz: i32) -> u16 {
+    e.blocks[((dy + 1i32) * 9i32 + (dz + 1i32) * 3i32 + (dx + 1i32)).to_u64()]
+}
+
+@inline
+pub fn PlaceEnv.rel(e: PlaceEnv, dir: u64) -> u16 {
+    PlaceEnv.at(e, DX[dir], DY[dir], DZ[dir])
+}
+
+@derive(Copy)
+pub struct PlaceContext {
+    pub block_id: u16,
+    pub clicked_face: u64,
+    pub hit_x: f32,
+    pub hit_y: f32,
+    pub hit_z: f32,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub replace_clicked: bool,
+}
+
+@derive(Copy)
+pub struct PlaceResult {
+    pub valid: bool,
+    pub state: u16,
+    pub has_partner: bool,
+    pub partner_state: u16,
+    pub partner_dx: i32,
+    pub partner_dy: i32,
+    pub partner_dz: i32,
+}
+
+priv fn no_place() -> PlaceResult {
+    PlaceResult { valid: false, state: 0u16, has_partner: false, partner_state: 0u16, partner_dx: 0i32, partner_dy: 0i32, partner_dz: 0i32 }
+}
+
+priv fn ok_single(st: u16) -> PlaceResult {
+    PlaceResult { valid: true, state: st, has_partner: false, partner_state: 0u16, partner_dx: 0i32, partner_dy: 0i32, partner_dz: 0i32 }
+}
+
+priv fn ok_double(st: u16, pst: u16, dx: i32, dy: i32, dz: i32) -> PlaceResult {
+    PlaceResult { valid: true, state: st, has_partner: true, partner_state: pst, partner_dx: dx, partner_dy: dy, partner_dz: dz }
+}
+
+@inline
+priv fn is_water_source(sid: u16) -> bool {
+    sid == STATE_WATER_SOURCE
+}
+
+// ============================================================================
+// Exact Vanilla canSurvive
+// ============================================================================
+
+pub fn can_survive(
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    pt: crimson_gameplay.placement_tables.PlacementTables,
+    state: u16,
+    env: PlaceEnv,
+) -> bool {
+    let bid = meta.states[state.to_u64()].block_id
+    let fam = pt.entries[bid.to_u64()].family
+    if fam == crimson_gameplay.placement_tables.FAM_TORCH {
+        // TorchBlock: canSupportCenter(level, below, UP) -> sturdy face UP
+        let below = PlaceEnv.at(env, 0i32, -1i32, 0i32)
+        return meta.is_face_sturdy(below, DIR_UP)
+    }
+    if fam == crimson_gameplay.placement_tables.FAM_WALL_TORCH
+        || fam == crimson_gameplay.placement_tables.FAM_LADDER
+        || fam == crimson_gameplay.placement_tables.FAM_WALL_SIGN
+    {
+        let hf = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACING)
+        let facing = hfacing_to_dir(hf)
+        let sup = PlaceEnv.rel(env, dir_opposite(facing))
+        return meta.is_face_sturdy(sup, facing)
+    }
+    if fam == crimson_gameplay.placement_tables.FAM_SIGN {
+        let below = PlaceEnv.at(env, 0i32, -1i32, 0i32)
+        return !meta.is_air(below) && meta.is_face_sturdy(below, DIR_UP)
+    }
+    if fam == crimson_gameplay.placement_tables.FAM_FACE_ATTACHED {
+        // face: floor=0 (need below UP sturdy), wall=1 (need behind facing sturdy), ceiling=2 (need above DOWN sturdy)
+        let face = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACE)
+        if face == 0i32 {
+            return meta.is_face_sturdy(PlaceEnv.at(env, 0i32, -1i32, 0i32), DIR_UP)
+        }
+        if face == 2i32 {
+            return meta.is_face_sturdy(PlaceEnv.at(env, 0i32, 1i32, 0i32), DIR_DOWN)
+        }
+        let facing = hfacing_to_dir(meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACING))
+        return meta.is_face_sturdy(PlaceEnv.rel(env, dir_opposite(facing)), facing)
+    }
+    if fam == crimson_gameplay.placement_tables.FAM_DOOR {
+        // lower=1 needs sturdy UP face below; upper=0 needs lower door below
+        let half = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_HALF)
+        let below = PlaceEnv.at(env, 0i32, -1i32, 0i32)
+        if half == 1i32 {
+            return meta.is_face_sturdy(below, DIR_UP)
+        }
+        let b_bid = meta.states[below.to_u64()].block_id
+        return pt.entries[b_bid.to_u64()].family == crimson_gameplay.placement_tables.FAM_DOOR
+            && meta.get_prop(below, crimson_gameplay.block_meta.PNAME_HALF) == 1i32
+    }
+    if fam == crimson_gameplay.placement_tables.FAM_RAIL {
+        return meta.is_face_sturdy(PlaceEnv.at(env, 0i32, -1i32, 0i32), DIR_UP)
+    }
+    if fam == crimson_gameplay.placement_tables.FAM_DOUBLE_PLANT {
+        let half = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_HALF)
+        let below = PlaceEnv.at(env, 0i32, -1i32, 0i32)
+        if half == 1i32 {
+            // Soil check: dirt/grass_block/coarse_dirt/podzol/farmland/mud/moss -> non-air & sturdy UP (matches test grass/dirt)
+            return !meta.is_air(below) && meta.is_face_sturdy(below, DIR_UP)
+        }
+        let b_bid = meta.states[below.to_u64()].block_id
+        return b_bid == bid && meta.get_prop(below, crimson_gameplay.block_meta.PNAME_HALF) == 1i32
+    }
+    if fam == crimson_gameplay.placement_tables.FAM_VINE {
+        // Vine survives if at least one active direction attaches to a full/sturdy face or vine above
+        let n_on = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_NORTH) == 0i32
+        let s_on = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_SOUTH) == 0i32
+        let w_on = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_WEST) == 0i32
+        let e_on = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_EAST) == 0i32
+        let u_on = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_UP) == 0i32
+        if n_on && meta.is_face_sturdy(PlaceEnv.rel(env, DIR_NORTH), DIR_SOUTH) { return true }
+        if s_on && meta.is_face_sturdy(PlaceEnv.rel(env, DIR_SOUTH), DIR_NORTH) { return true }
+        if w_on && meta.is_face_sturdy(PlaceEnv.rel(env, DIR_WEST), DIR_EAST) { return true }
+        if e_on && meta.is_face_sturdy(PlaceEnv.rel(env, DIR_EAST), DIR_WEST) { return true }
+        if u_on && meta.is_face_sturdy(PlaceEnv.rel(env, DIR_UP), DIR_DOWN) { return true }
+        return false
+    }
+    // Diode (repeater/comparator) needs rigid floor below
+    if meta.get_prop(state, crimson_gameplay.block_meta.PNAME_DELAY) >= 0i32
+        || meta.get_prop(state, crimson_gameplay.block_meta.PNAME_MODE) >= 0i32
+    {
+        return meta.is_face_sturdy(PlaceEnv.at(env, 0i32, -1i32, 0i32), DIR_UP)
+    }
+    true
+}
+
+// ============================================================================
+// Exact Vanilla Stairs Shape (StairBlock.getStairsShape)
+// ============================================================================
+
+priv fn is_stair(meta: crimson_gameplay.block_meta.BlockMetaTables, pt: crimson_gameplay.placement_tables.PlacementTables, sid: u16) -> bool {
+    let bid = meta.states[sid.to_u64()].block_id
+    pt.entries[bid.to_u64()].family == crimson_gameplay.placement_tables.FAM_STAIR
+}
+
+priv fn stair_can_take_shape(
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    pt: crimson_gameplay.placement_tables.PlacementTables,
+    state: u16,
+    env: PlaceEnv,
+    nb_dir: u64,
+) -> bool {
+    let nb = PlaceEnv.rel(env, nb_dir)
+    if !is_stair(meta, pt, nb) { return true }
+    meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_FACING) != meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACING)
+        || meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_HALF) != meta.get_prop(state, crimson_gameplay.block_meta.PNAME_HALF)
+}
+
+pub fn compute_stairs_shape(
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    pt: crimson_gameplay.placement_tables.PlacementTables,
+    state: u16,
+    env: PlaceEnv,
+) -> u64 {
+    let facing = hfacing_to_dir(meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACING))
+    let half = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_HALF)
+
+    let behind = PlaceEnv.rel(env, facing)
+    if is_stair(meta, pt, behind) && meta.get_prop(behind, crimson_gameplay.block_meta.PNAME_HALF) == half {
+        let bf = hfacing_to_dir(meta.get_prop(behind, crimson_gameplay.block_meta.PNAME_FACING))
+        if dir_axis(bf) != dir_axis(facing) && stair_can_take_shape(meta, pt, state, env, dir_opposite(bf)) {
+            if bf == dir_ccw(facing) { return 3u64 } // OUTER_LEFT
+            return 4u64 // OUTER_RIGHT
+        }
+    }
+
+    let front = PlaceEnv.rel(env, dir_opposite(facing))
+    if is_stair(meta, pt, front) && meta.get_prop(front, crimson_gameplay.block_meta.PNAME_HALF) == half {
+        let ff = hfacing_to_dir(meta.get_prop(front, crimson_gameplay.block_meta.PNAME_FACING))
+        if dir_axis(ff) != dir_axis(facing) && stair_can_take_shape(meta, pt, state, env, ff) {
+            if ff == dir_ccw(facing) { return 1u64 } // INNER_LEFT
+            return 2u64 // INNER_RIGHT
+        }
+    }
+    0u64 // STRAIGHT
+}
+
+// ============================================================================
+// Exact Vanilla Door Hinge (DoorBlock.getHinge)
+// ============================================================================
+
+priv fn compute_door_hinge(
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    pt: crimson_gameplay.placement_tables.PlacementTables,
+    place_dir: u64,
+    hit_x: f32,
+    hit_z: f32,
+    env: PlaceEnv,
+) -> u64 {
+    let left_dir = dir_ccw(place_dir)
+    let right_dir = dir_cw(place_dir)
+    let ldx = DX[left_dir]
+    let ldz = DZ[left_dir]
+    let rdx = DX[right_dir]
+    let rdz = DZ[right_dir]
+
+    let ls = PlaceEnv.at(env, ldx, 0i32, ldz)
+    let las = PlaceEnv.at(env, ldx, 1i32, ldz)
+    let rs = PlaceEnv.at(env, rdx, 0i32, rdz)
+    let ras = PlaceEnv.at(env, rdx, 1i32, rdz)
+
+    let bal = 0i32
+    if (meta.states[ls.to_u64()].flags & crimson_gameplay.block_meta.FLAG_FULL_COLLISION) != 0u8 { bal -= 1i32 }
+    if (meta.states[las.to_u64()].flags & crimson_gameplay.block_meta.FLAG_FULL_COLLISION) != 0u8 { bal -= 1i32 }
+    if (meta.states[rs.to_u64()].flags & crimson_gameplay.block_meta.FLAG_FULL_COLLISION) != 0u8 { bal += 1i32 }
+    if (meta.states[ras.to_u64()].flags & crimson_gameplay.block_meta.FLAG_FULL_COLLISION) != 0u8 { bal += 1i32 }
+
+    let l_bid = meta.states[ls.to_u64()].block_id
+    let r_bid = meta.states[rs.to_u64()].block_id
+    let door_left = pt.entries[l_bid.to_u64()].family == crimson_gameplay.placement_tables.FAM_DOOR
+        && meta.get_prop(ls, crimson_gameplay.block_meta.PNAME_HALF) == 1i32
+    let door_right = pt.entries[r_bid.to_u64()].family == crimson_gameplay.placement_tables.FAM_DOOR
+        && meta.get_prop(rs, crimson_gameplay.block_meta.PNAME_HALF) == 1i32
+
+    if (!door_left || door_right) && bal <= 0i32 {
+        if (!door_right || door_left) && bal >= 0i32 {
+            let sx = DX[place_dir]
+            let sz = DZ[place_dir]
+            let cond = (sx >= 0i32 || !(hit_z < 0.5f32))
+                && (sx <= 0i32 || !(hit_z > 0.5f32))
+                && (sz >= 0i32 || !(hit_x > 0.5f32))
+                && (sz <= 0i32 || !(hit_x < 0.5f32))
+            return if cond { 0u64 } else { 1u64 } // 0=LEFT, 1=RIGHT
+        }
+        return 0u64 // LEFT
+    }
+    1u64 // RIGHT
+}
+
+// ============================================================================
+// Exact Vanilla getStateForPlacement (all families)
+// ============================================================================
+
+priv fn resolve_single_block(
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    pt: crimson_gameplay.placement_tables.PlacementTables,
+    bid: u16,
+    ctx: PlaceContext,
+    env: PlaceEnv,
+    nearest: [u64; 6],
+    horiz: u64,
+) -> PlaceResult {
+    let bi = meta.blocks[bid.to_u64()]
+    let fam = pt.entries[bid.to_u64()].family
+    let def_st = bi.default_state
+    let center = PlaceEnv.at(env, 0i32, 0i32, 0i32)
+    let water = is_water_source(center)
+
+    if fam == crimson_gameplay.placement_tables.FAM_STAIR {
+        let half = if ctx.clicked_face != DIR_DOWN && (ctx.clicked_face == DIR_UP || !(ctx.hit_y > 0.5f32)) { 1u64 } else { 0u64 }
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(horiz))
+        st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_HALF, half)
+        st = meta.set_waterlogged(st, water)
+        let shape = compute_stairs_shape(meta, pt, st, env)
+        st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_SHAPE, shape)
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_SLAB {
+        if meta.states[center.to_u64()].block_id == bid {
+            let st = meta.set_prop(center, crimson_gameplay.block_meta.PNAME_TYPE, 2u64) // DOUBLE
+            st = meta.set_waterlogged(st, false)
+            return ok_single(st)
+        }
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_TYPE, 1u64) // BOTTOM
+        st = meta.set_waterlogged(st, water)
+        let is_bot = ctx.clicked_face != DIR_DOWN && (ctx.clicked_face == DIR_UP || !(ctx.hit_y > 0.5f32))
+        if !is_bot {
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_TYPE, 0u64) // TOP
+        }
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_PILLAR || fam == crimson_gameplay.placement_tables.FAM_CHAIN {
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_AXIS, dir_axis(ctx.clicked_face))
+        st = meta.set_waterlogged(st, water)
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_HORIZ_OPP {
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(dir_opposite(horiz)))
+        st = meta.set_waterlogged(st, water)
+        if !can_survive(meta, pt, st, env) { return no_place() }
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_DIR_OPP {
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_facing6(dir_opposite(nearest[0])))
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_DIR_SAME {
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_facing6(nearest[0]))
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_HOPPER {
+        let d = dir_opposite(ctx.clicked_face)
+        let hf = dir_to_hopper_facing(d)
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, hf)
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_DOOR {
+        let above = PlaceEnv.at(env, 0i32, 1i32, 0i32)
+        if !meta.can_be_replaced(above) { return no_place() }
+        let hinge = compute_door_hinge(meta, pt, horiz, ctx.hit_x, ctx.hit_z, env)
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(horiz))
+        st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_HINGE, hinge)
+        st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_HALF, 1u64) // LOWER
+        if !can_survive(meta, pt, st, env) { return no_place() }
+        let upper = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_HALF, 0u64) // UPPER
+        return ok_double(st, upper, 0i32, 1i32, 0i32)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_TRAPDOOR {
+        let st = def_st
+        if !ctx.replace_clicked && dir_is_horiz(ctx.clicked_face) {
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(ctx.clicked_face))
+            let half = if ctx.hit_y > 0.5f32 { 0u64 } else { 1u64 }
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_HALF, half)
+        } else {
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(dir_opposite(horiz)))
+            let half = if ctx.clicked_face == DIR_UP { 1u64 } else { 0u64 }
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_HALF, half)
+        }
+        st = meta.set_waterlogged(st, water)
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_FENCE_GATE {
+        let ax = dir_axis(horiz)
+        let in_wall = if ax == 2u64 {
+            pt.entries[meta.states[PlaceEnv.rel(env, DIR_WEST).to_u64()].block_id.to_u64()].is_wall
+                || pt.entries[meta.states[PlaceEnv.rel(env, DIR_EAST).to_u64()].block_id.to_u64()].is_wall
+        } else {
+            pt.entries[meta.states[PlaceEnv.rel(env, DIR_NORTH).to_u64()].block_id.to_u64()].is_wall
+                || pt.entries[meta.states[PlaceEnv.rel(env, DIR_SOUTH).to_u64()].block_id.to_u64()].is_wall
+        }
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(horiz))
+        st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_IN_WALL, if in_wall { BOOL_TRUE } else { BOOL_FALSE })
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_BED {
+        let head_nb = PlaceEnv.rel(env, horiz)
+        if !meta.can_be_replaced(head_nb) { return no_place() }
+        let foot = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(horiz))
+        foot = meta.set_prop(foot, crimson_gameplay.block_meta.PNAME_PART, 1u64) // FOOT
+        let head = meta.set_prop(foot, crimson_gameplay.block_meta.PNAME_PART, 0u64) // HEAD
+        return ok_double(foot, head, DX[horiz], 0i32, DZ[horiz])
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_FACE_ATTACHED {
+        for i in 0..6u64 {
+            let d = nearest[i]
+            let st = if d == DIR_UP || d == DIR_DOWN {
+                let s0 = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACE, if d == DIR_UP { 2u64 } else { 0u64 })
+                meta.set_prop(s0, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(horiz))
+            } else {
+                let s0 = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACE, 1u64) // WALL
+                meta.set_prop(s0, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(dir_opposite(d)))
+            }
+            if can_survive(meta, pt, st, env) { return ok_single(st) }
+        }
+        return no_place()
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_WALL_TORCH || fam == crimson_gameplay.placement_tables.FAM_WALL_SIGN {
+        for i in 0..6u64 {
+            let d = nearest[i]
+            if dir_is_horiz(d) {
+                let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(dir_opposite(d)))
+                st = meta.set_waterlogged(st, water)
+                if can_survive(meta, pt, st, env) { return ok_single(st) }
+            }
+        }
+        return no_place()
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_SIGN {
+        let rot = sign_rotation_from_yaw(ctx.yaw)
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_ROTATION, rot)
+        st = meta.set_waterlogged(st, water)
+        if !can_survive(meta, pt, st, env) { return no_place() }
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_LADDER {
+        if !ctx.replace_clicked {
+            let behind = PlaceEnv.rel(env, dir_opposite(ctx.clicked_face))
+            if meta.states[behind.to_u64()].block_id == bid {
+                let bf = hfacing_to_dir(meta.get_prop(behind, crimson_gameplay.block_meta.PNAME_FACING))
+                if bf == ctx.clicked_face { return no_place() }
+            }
+        }
+        for i in 0..6u64 {
+            let d = nearest[i]
+            if dir_is_horiz(d) {
+                let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_FACING, dir_to_hfacing(dir_opposite(d)))
+                if can_survive(meta, pt, st, env) {
+                    st = meta.set_waterlogged(st, water)
+                    return ok_single(st)
+                }
+            }
+        }
+        return no_place()
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_RAIL {
+        let ew = horiz == DIR_EAST || horiz == DIR_WEST
+        let st = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_SHAPE, if ew { 1u64 } else { 0u64 })
+        st = meta.set_waterlogged(st, water)
+        if !can_survive(meta, pt, st, env) { return no_place() }
+        return ok_single(st)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_DOUBLE_PLANT {
+        let above = PlaceEnv.at(env, 0i32, 1i32, 0i32)
+        if !meta.can_be_replaced(above) { return no_place() }
+        let lower = meta.set_prop(def_st, crimson_gameplay.block_meta.PNAME_HALF, 1u64) // LOWER
+        if !can_survive(meta, pt, lower, env) { return no_place() }
+        let upper = meta.set_prop(lower, crimson_gameplay.block_meta.PNAME_HALF, 0u64) // UPPER
+        return ok_double(lower, upper, 0i32, 1i32, 0i32)
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_VINE {
+        for i in 0..6u64 {
+            let d = nearest[i]
+            if d == DIR_DOWN { continue }
+            let pname = if d == DIR_NORTH { crimson_gameplay.block_meta.PNAME_NORTH }
+                else if d == DIR_SOUTH { crimson_gameplay.block_meta.PNAME_SOUTH }
+                else if d == DIR_WEST { crimson_gameplay.block_meta.PNAME_WEST }
+                else if d == DIR_EAST { crimson_gameplay.block_meta.PNAME_EAST }
+                else { crimson_gameplay.block_meta.PNAME_UP }
+            if meta.is_face_sturdy(PlaceEnv.rel(env, d), dir_opposite(d)) {
+                let st = meta.set_prop(def_st, pname, BOOL_TRUE)
+                return ok_single(st)
+            }
+        }
+        return no_place()
+    }
+
+    // Default / Torch
+    let st = meta.set_waterlogged(def_st, water)
+    if !can_survive(meta, pt, st, env) { return no_place() }
+    ok_single(st)
+}
+
+pub fn get_state_for_placement(
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    pt: crimson_gameplay.placement_tables.PlacementTables,
+    ctx: PlaceContext,
+    env: PlaceEnv,
+) -> PlaceResult {
+    let nearest = ordered_by_nearest(ctx.yaw, ctx.pitch)
+    let horiz = horiz_dir_from_yaw(ctx.yaw)
+    let info = pt.entries[ctx.block_id.to_u64()]
+
+    // StandingAndWallBlockItem (torches, redstone torches, signs)
+    if info.wall_partner >= 0i32 {
+        let standing_res = resolve_single_block(meta, pt, ctx.block_id, ctx, env, nearest, horiz)
+        let wall_res = resolve_single_block(meta, pt, info.wall_partner.to_u16(), ctx, env, nearest, horiz)
+        for i in 0..6u64 {
+            let d = nearest[i]
+            if d == DIR_DOWN {
+                if standing_res.valid { return standing_res }
+            } else {
+                if wall_res.valid { return wall_res }
+            }
+        }
+        return no_place()
+    }
+
+    resolve_single_block(meta, pt, ctx.block_id, ctx, env, nearest, horiz)
+}
+
+// ============================================================================
+// Exact Vanilla updateShape
+// ============================================================================
+
+pub fn update_shape(
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    pt: crimson_gameplay.placement_tables.PlacementTables,
+    state: u16,
+    nb_dir: u64,
+    env: PlaceEnv,
+) -> u16 {
+    let bid = meta.states[state.to_u64()].block_id
+    let fam = pt.entries[bid.to_u64()].family
+
+    if fam == crimson_gameplay.placement_tables.FAM_STAIR {
+        if dir_is_horiz(nb_dir) {
+            let shape = compute_stairs_shape(meta, pt, state, env)
+            return meta.set_prop(state, crimson_gameplay.block_meta.PNAME_SHAPE, shape)
+        }
+        return state
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_DOOR {
+        let half = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_HALF)
+        let is_lower = half == 1i32
+        if dir_axis(nb_dir) == 1u64 && (is_lower == (nb_dir == DIR_UP)) {
+            let nb = PlaceEnv.rel(env, nb_dir)
+            let nb_bid = meta.states[nb.to_u64()].block_id
+            if pt.entries[nb_bid.to_u64()].family == crimson_gameplay.placement_tables.FAM_DOOR
+                && meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_HALF) != half
+            {
+                return meta.set_prop(nb, crimson_gameplay.block_meta.PNAME_HALF, half.to_u64())
+            }
+            return STATE_AIR
+        }
+        if is_lower && nb_dir == DIR_DOWN && !can_survive(meta, pt, state, env) {
+            return STATE_AIR
+        }
+        return state
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_FENCE_GATE {
+        let facing = hfacing_to_dir(meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACING))
+        if dir_axis(dir_cw(facing)) == dir_axis(nb_dir) {
+            let nb1 = PlaceEnv.rel(env, nb_dir)
+            let nb2 = PlaceEnv.rel(env, dir_opposite(nb_dir))
+            let in_wall = pt.entries[meta.states[nb1.to_u64()].block_id.to_u64()].is_wall
+                || pt.entries[meta.states[nb2.to_u64()].block_id.to_u64()].is_wall
+            return meta.set_prop(state, crimson_gameplay.block_meta.PNAME_IN_WALL, if in_wall { BOOL_TRUE } else { BOOL_FALSE })
+        }
+        return state
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_BED {
+        let facing = hfacing_to_dir(meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACING))
+        let part = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_PART) // 0=HEAD, 1=FOOT
+        let partner_dir = if part == 1i32 { facing } else { dir_opposite(facing) }
+        if nb_dir == partner_dir {
+            let nb = PlaceEnv.rel(env, nb_dir)
+            let nb_bid = meta.states[nb.to_u64()].block_id
+            if pt.entries[nb_bid.to_u64()].family == crimson_gameplay.placement_tables.FAM_BED
+                && meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_PART) != part
+            {
+                let occ = meta.get_prop(nb, crimson_gameplay.block_meta.PNAME_OCCUPIED)
+                return meta.set_prop(state, crimson_gameplay.block_meta.PNAME_OCCUPIED, occ.to_u64())
+            }
+            return STATE_AIR
+        }
+        return state
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_TORCH || fam == crimson_gameplay.placement_tables.FAM_SIGN {
+        if nb_dir == DIR_DOWN && !can_survive(meta, pt, state, env) { return STATE_AIR }
+        return state
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_WALL_TORCH
+        || fam == crimson_gameplay.placement_tables.FAM_LADDER
+        || fam == crimson_gameplay.placement_tables.FAM_WALL_SIGN
+    {
+        let facing = hfacing_to_dir(meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACING))
+        if dir_opposite(nb_dir) == facing && !can_survive(meta, pt, state, env) { return STATE_AIR }
+        return state
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_FACE_ATTACHED {
+        let face = meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACE)
+        let support_dir = if face == 0i32 { DIR_DOWN }
+            else if face == 2i32 { DIR_UP }
+            else { dir_opposite(hfacing_to_dir(meta.get_prop(state, crimson_gameplay.block_meta.PNAME_FACING))) }
+        if nb_dir == support_dir && !can_survive(meta, pt, state, env) { return STATE_AIR }
+        return state
+    }
+
+    if fam == crimson_gameplay.placement_tables.FAM_VINE {
+        // Recompute vine faces; if none remain, return AIR
+        let st = state
+        if nb_dir == DIR_NORTH && !meta.is_face_sturdy(PlaceEnv.rel(env, DIR_NORTH), DIR_SOUTH) {
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_NORTH, BOOL_FALSE)
+        } else if nb_dir == DIR_SOUTH && !meta.is_face_sturdy(PlaceEnv.rel(env, DIR_SOUTH), DIR_NORTH) {
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_SOUTH, BOOL_FALSE)
+        } else if nb_dir == DIR_WEST && !meta.is_face_sturdy(PlaceEnv.rel(env, DIR_WEST), DIR_EAST) {
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_WEST, BOOL_FALSE)
+        } else if nb_dir == DIR_EAST && !meta.is_face_sturdy(PlaceEnv.rel(env, DIR_EAST), DIR_WEST) {
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_EAST, BOOL_FALSE)
+        } else if nb_dir == DIR_UP && !meta.is_face_sturdy(PlaceEnv.rel(env, DIR_UP), DIR_DOWN) {
+            st = meta.set_prop(st, crimson_gameplay.block_meta.PNAME_UP, BOOL_FALSE)
+        }
+        if !can_survive(meta, pt, st, env) { return STATE_AIR }
+        return st
+    }
+
+    state
+}
+
+@inline
+@overflow(wrap)
+priv fn rd_u16(d: [u8], o: u64) -> u16 { d[o].to_u16() | (d[o + 1u64].to_u16() << 8u16) }
+
+@inline
+@overflow(wrap)
+priv fn rd_u32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn rd_i32(d: [u8], o: u64) -> i32 { rd_u32(d, o).to_i32() }
+
+test "block placement tables load" {
+    provide { std.sys.Host } {
+        let pt = crimson_gameplay.placement_tables.PlacementTables.new()
+        assert pt.entries.len() == crimson_gameplay.placement_tables.BLOCK_COUNT
+    }
+}

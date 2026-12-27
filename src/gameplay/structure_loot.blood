@@ -1,0 +1,968 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.structure_loot
+
+priv const SL_TOTAL_INTS: u64 = 12092u64
+priv const OFF_ENCH_MAX_LVL: u64 = 0u64
+priv const OFF_ENCH_WEIGHT: u64 = 43u64
+priv const OFF_ENCH_MIN_BASE: u64 = 86u64
+priv const OFF_ENCH_MIN_STEP: u64 = 129u64
+priv const OFF_ENCH_MAX_BASE: u64 = 172u64
+priv const OFF_ENCH_MAX_STEP: u64 = 215u64
+priv const OFF_ENCH_EXCL_GRP: u64 = 258u64
+priv const OFF_ENCH_SUPP_MASK: u64 = 301u64
+priv const OFF_ENCH_ON_RANDOM: u64 = 344u64
+priv const OFF_ENCH_IN_TABLE: u64 = 387u64
+priv const OFF_TBL_POOL_OFF: u64 = 430u64
+priv const OFF_TBL_POOL_LEN: u64 = 500u64
+priv const OFF_POOL_DATA: u64 = 570u64
+priv const OFF_ENTRY_DATA: u64 = 2030u64
+priv const OFF_MOD_DATA: u64 = 7610u64
+priv const OFF_STEW_DATA: u64 = 10985u64
+priv const OFF_ENCH_OPT_DATA: u64 = 11027u64
+priv const OFF_VALID_ITEM_OFF: u64 = 11048u64
+priv const OFF_VALID_ITEM_LEN: u64 = 11118u64
+priv const OFF_VALID_ITEM_IDS: u64 = 11188u64
+
+priv fn read_i32_table(fname: str, expected: u64) -> Vec<i32> needs { std.sys.Fs } {
+    let p1 = "data/tables/${fname}"
+    let raw: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if raw.len() == 0u64 {
+        let p2 = "../../data/tables/${fname}"
+        raw = try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    }
+    let out: Vec<i32> = Vec.with_capacity(expected)
+    if raw.len() < expected * 4u64 {
+        for _ in 0..expected { out.push(0) }
+        return out
+    }
+    let i: u64 = 0u64
+    while i < expected {
+        let b = i * 4u64
+        let u = raw[b].to_u32()
+            | (raw[b + 1u64].to_u32() << 8u32)
+            | (raw[b + 2u64].to_u32() << 16u32)
+            | (raw[b + 3u64].to_u32() << 24u32)
+        out.push(u.to_i32())
+        i += 1u64
+    }
+    out
+}
+
+
+pub const ITEM_BOOK: i32 = 1170
+pub const ITEM_ENCHANTED_BOOK: i32 = 1420
+pub const ITEM_HEART_OF_THE_SEA: i32 = 1516
+pub const ITEM_SUSPICIOUS_STEW: i32 = 1518
+pub const ITEM_OMINOUS_BOTTLE: i32 = 1685
+pub const ITEM_GOAT_HORN: i32 = 1530
+pub const ITEM_BURIED_TREASURE_MAP: i32 = 1273
+pub const ITEM_POTION: i32 = 1295
+
+@derive(Copy, Eq)
+pub struct LootResult {
+    pub item_id: i32,
+    pub count: u8,
+    pub damage: i32,
+    pub potion_id: i16,
+    pub ench_count: u8,
+    pub ench_ids: [u8; 6],
+    pub ench_lvls: [u8; 6],
+    pub is_stored_ench: bool,
+    pub stew_effect_id: i8,
+    pub stew_duration_ticks: i16,
+    pub ominous_amp: i8,
+    pub instrument_id: u8,
+    pub map_dest_id: i16,
+    pub map_decoration_id: i16,
+    pub map_zoom: u8,
+}
+
+pub fn LootResult.new(item_id: i32, count: u8) -> LootResult {
+    LootResult {
+        item_id: item_id, count: count, damage: 0, potion_id: -1i16,
+        ench_count: 0u8, ench_ids: [0u8; 6], ench_lvls: [0u8; 6],
+        is_stored_ench: false, stew_effect_id: -1i8, stew_duration_ticks: 0i16,
+        ominous_amp: -1i8, instrument_id: 0u8,
+        map_dest_id: -1i16, map_decoration_id: -1i16, map_zoom: 0u8,
+    }
+}
+
+pub fn LootResult.add_ench(mut r: LootResult, eid: i32, lvl: i32) {
+    if eid < 0 || eid > 255 || lvl <= 0 { return }
+    if r.item_id == ITEM_BOOK {
+        r.item_id = ITEM_ENCHANTED_BOOK
+        r.is_stored_ench = true
+    }
+    let e8 = eid.to_u8()
+    let l8 = (if lvl > 255 { 255 } else { lvl }).to_u8()
+    let n = r.ench_count.to_u64()
+    for i in 0u64..n {
+        if i < 6u64 && r.ench_ids[i] == e8 {
+            if l8 > r.ench_lvls[i] { r.ench_lvls[i] = l8 }
+            return
+        }
+    }
+    if n < 6u64 {
+        r.ench_ids[n] = e8
+        r.ench_lvls[n] = l8
+        r.ench_count = (n + 1u64).to_u8()
+    }
+}
+
+@derive(Copy)
+priv struct LootRng { state: u64 }
+
+@overflow(wrap)
+priv fn LootRng.new(seed: u64) -> LootRng {
+    let s = seed ^ 0x9E3779B97F4A7C15u64
+    if s == 0u64 { LootRng { state: 0xBF58476D1CE4E5B9u64 } } else { LootRng { state: s } }
+}
+
+@overflow(wrap)
+priv fn LootRng.next_u64(mut r: LootRng) -> u64 {
+    r.state = r.state + 0x9E3779B97F4A7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn LootRng.next_int(mut r: LootRng, bound: i32) -> i32 {
+    if bound <= 1 { return 0 }
+    (r.next_u64() % bound.to_u64()).to_i32()
+}
+
+priv fn LootRng.next_int_inclusive(mut r: LootRng, lo: i32, hi: i32) -> i32 {
+    if hi <= lo { return lo }
+    lo + r.next_int(hi - lo + 1)
+}
+
+priv fn LootRng.next_f32(mut r: LootRng) -> f32 {
+    ((r.next_u64() >> 40u64).to_f64() / 16777216.0).to_f32()
+}
+
+pub fn roll_binomial(seed: u64, n: i32, p: f32) -> i32 {
+    let rng = LootRng.new(seed)
+    rng_binomial(mut rng, n, p)
+}
+
+priv fn rng_binomial(mut r: LootRng, n: i32, p: f32) -> i32 {
+    if n <= 0 || p <= 0.0f32 { return 0 }
+    if p >= 1.0f32 { return n }
+    let hits: i32 = 0
+    let i: i32 = 0
+    while i < n {
+        if r.next_f32() < p { hits += 1 }
+        i += 1
+    }
+    hits
+}
+
+priv fn floor_f32(x: f32) -> i32 {
+    let i = x.to_i32()
+    if x < i.to_f32() { i - 1 } else { i }
+}
+
+pub fn loot_table_count() -> i32 { 70 }
+
+pub fn loot_table_name_by_index(idx: i32) -> str {
+    match idx {
+        0 => "chests/abandoned_camp_common_chest",
+        1 => "chests/abandoned_camp_secret_chest",
+        2 => "chests/abandoned_mineshaft",
+        3 => "chests/ancient_city",
+        4 => "chests/ancient_city_ice_box",
+        5 => "chests/bastion_bridge",
+        6 => "chests/bastion_hoglin_stable",
+        7 => "chests/bastion_other",
+        8 => "chests/bastion_treasure",
+        9 => "chests/buried_treasure",
+        10 => "chests/desert_pyramid",
+        11 => "chests/end_city_treasure",
+        12 => "chests/igloo_chest",
+        13 => "chests/jungle_temple",
+        14 => "chests/jungle_temple_dispenser",
+        15 => "chests/nether_bridge",
+        16 => "chests/pillager_outpost",
+        17 => "chests/ruined_portal",
+        18 => "chests/shipwreck_map",
+        19 => "chests/shipwreck_supply",
+        20 => "chests/shipwreck_treasure",
+        21 => "chests/simple_dungeon",
+        22 => "chests/spawn_bonus_chest",
+        23 => "chests/stronghold_corridor",
+        24 => "chests/stronghold_crossing",
+        25 => "chests/stronghold_library",
+        26 => "chests/trial_chambers/corridor",
+        27 => "chests/trial_chambers/entrance",
+        28 => "chests/trial_chambers/intersection",
+        29 => "chests/trial_chambers/intersection_barrel",
+        30 => "chests/trial_chambers/reward",
+        31 => "chests/trial_chambers/reward_common",
+        32 => "chests/trial_chambers/reward_ominous",
+        33 => "chests/trial_chambers/reward_ominous_common",
+        34 => "chests/trial_chambers/reward_ominous_rare",
+        35 => "chests/trial_chambers/reward_ominous_unique",
+        36 => "chests/trial_chambers/reward_rare",
+        37 => "chests/trial_chambers/reward_unique",
+        38 => "chests/trial_chambers/supply",
+        39 => "chests/underwater_ruin_big",
+        40 => "chests/underwater_ruin_small",
+        41 => "chests/village/village_armorer",
+        42 => "chests/village/village_butcher",
+        43 => "chests/village/village_cartographer",
+        44 => "chests/village/village_desert_house",
+        45 => "chests/village/village_fisher",
+        46 => "chests/village/village_fletcher",
+        47 => "chests/village/village_mason",
+        48 => "chests/village/village_plains_house",
+        49 => "chests/village/village_savanna_house",
+        50 => "chests/village/village_shepherd",
+        51 => "chests/village/village_snowy_house",
+        52 => "chests/village/village_taiga_house",
+        53 => "chests/village/village_tannery",
+        54 => "chests/village/village_temple",
+        55 => "chests/village/village_toolsmith",
+        56 => "chests/village/village_weaponsmith",
+        57 => "chests/woodland_mansion",
+        58 => "archaeology/desert_pyramid",
+        59 => "archaeology/desert_well",
+        60 => "archaeology/ocean_ruin_cold",
+        61 => "archaeology/ocean_ruin_warm",
+        62 => "archaeology/trail_ruins_common",
+        63 => "archaeology/trail_ruins_rare",
+        64 => "pots/trial_chambers/corridor",
+        65 => "spawners/ominous/trial_chamber/consumables",
+        66 => "spawners/ominous/trial_chamber/key",
+        67 => "spawners/trial_chamber/consumables",
+        68 => "spawners/trial_chamber/items_to_drop_when_ominous",
+        69 => "spawners/trial_chamber/key",
+        _ => "",
+    }
+}
+
+pub fn loot_table_index(table_name: str) -> i32 {
+    let n = if table_name.starts_with("minecraft:") { table_name[10u64..table_name.len()].clone() } else { table_name.clone() }
+    if n == "chests/abandoned_camp_common_chest" { 0 }
+    else if n == "chests/abandoned_camp_secret_chest" { 1 }
+    else if n == "chests/abandoned_mineshaft" { 2 }
+    else if n == "chests/ancient_city" { 3 }
+    else if n == "chests/ancient_city_ice_box" { 4 }
+    else if n == "chests/bastion_bridge" { 5 }
+    else if n == "chests/bastion_hoglin_stable" { 6 }
+    else if n == "chests/bastion_other" { 7 }
+    else if n == "chests/bastion_treasure" { 8 }
+    else if n == "chests/buried_treasure" { 9 }
+    else if n == "chests/desert_pyramid" { 10 }
+    else if n == "chests/end_city_treasure" { 11 }
+    else if n == "chests/igloo_chest" { 12 }
+    else if n == "chests/jungle_temple" { 13 }
+    else if n == "chests/jungle_temple_dispenser" { 14 }
+    else if n == "chests/nether_bridge" { 15 }
+    else if n == "chests/pillager_outpost" { 16 }
+    else if n == "chests/ruined_portal" { 17 }
+    else if n == "chests/shipwreck_map" { 18 }
+    else if n == "chests/shipwreck_supply" { 19 }
+    else if n == "chests/shipwreck_treasure" { 20 }
+    else if n == "chests/simple_dungeon" { 21 }
+    else if n == "chests/spawn_bonus_chest" { 22 }
+    else if n == "chests/stronghold_corridor" { 23 }
+    else if n == "chests/stronghold_crossing" { 24 }
+    else if n == "chests/stronghold_library" { 25 }
+    else if n == "chests/trial_chambers/corridor" { 26 }
+    else if n == "chests/trial_chambers/entrance" { 27 }
+    else if n == "chests/trial_chambers/intersection" { 28 }
+    else if n == "chests/trial_chambers/intersection_barrel" { 29 }
+    else if n == "chests/trial_chambers/reward" { 30 }
+    else if n == "chests/trial_chambers/reward_common" { 31 }
+    else if n == "chests/trial_chambers/reward_ominous" { 32 }
+    else if n == "chests/trial_chambers/reward_ominous_common" { 33 }
+    else if n == "chests/trial_chambers/reward_ominous_rare" { 34 }
+    else if n == "chests/trial_chambers/reward_ominous_unique" { 35 }
+    else if n == "chests/trial_chambers/reward_rare" { 36 }
+    else if n == "chests/trial_chambers/reward_unique" { 37 }
+    else if n == "chests/trial_chambers/supply" { 38 }
+    else if n == "chests/underwater_ruin_big" { 39 }
+    else if n == "chests/underwater_ruin_small" { 40 }
+    else if n == "chests/village/village_armorer" { 41 }
+    else if n == "chests/village/village_butcher" { 42 }
+    else if n == "chests/village/village_cartographer" { 43 }
+    else if n == "chests/village/village_desert_house" { 44 }
+    else if n == "chests/village/village_fisher" { 45 }
+    else if n == "chests/village/village_fletcher" { 46 }
+    else if n == "chests/village/village_mason" { 47 }
+    else if n == "chests/village/village_plains_house" { 48 }
+    else if n == "chests/village/village_savanna_house" { 49 }
+    else if n == "chests/village/village_shepherd" { 50 }
+    else if n == "chests/village/village_snowy_house" { 51 }
+    else if n == "chests/village/village_taiga_house" { 52 }
+    else if n == "chests/village/village_tannery" { 53 }
+    else if n == "chests/village/village_temple" { 54 }
+    else if n == "chests/village/village_toolsmith" { 55 }
+    else if n == "chests/village/village_weaponsmith" { 56 }
+    else if n == "chests/woodland_mansion" { 57 }
+    else if n == "archaeology/desert_pyramid" { 58 }
+    else if n == "archaeology/desert_well" { 59 }
+    else if n == "archaeology/ocean_ruin_cold" { 60 }
+    else if n == "archaeology/ocean_ruin_warm" { 61 }
+    else if n == "archaeology/trail_ruins_common" { 62 }
+    else if n == "archaeology/trail_ruins_rare" { 63 }
+    else if n == "pots/trial_chambers/corridor" { 64 }
+    else if n == "spawners/ominous/trial_chamber/consumables" { 65 }
+    else if n == "spawners/ominous/trial_chamber/key" { 66 }
+    else if n == "spawners/trial_chamber/consumables" { 67 }
+    else if n == "spawners/trial_chamber/items_to_drop_when_ominous" { 68 }
+    else if n == "spawners/trial_chamber/key" { 69 }
+    else { -1 }
+}
+
+priv const ENCH_COUNT: i32 = 43
+
+priv fn item_ench_cat(item_id: i32) -> i32 {
+    match item_id {
+        1028 => 32768, // flint_and_steel
+        1031 => 512, // bow
+        1050 => 4, // wooden_pickaxe
+        1051 => 2, // wooden_axe
+        1052 => 16, // wooden_hoe
+        1053 => 1, // copper_sword
+        1056 => 2, // copper_axe
+        1060 => 4, // stone_pickaxe
+        1061 => 2, // stone_axe
+        1063 => 1, // golden_sword
+        1064 => 8, // golden_shovel
+        1065 => 4, // golden_pickaxe
+        1066 => 2, // golden_axe
+        1067 => 16, // golden_hoe
+        1068 => 1, // iron_sword
+        1069 => 8, // iron_shovel
+        1070 => 4, // iron_pickaxe
+        1071 => 2, // iron_axe
+        1073 => 1, // diamond_sword
+        1074 => 8, // diamond_shovel
+        1075 => 4, // diamond_pickaxe
+        1076 => 2, // diamond_axe
+        1077 => 16, // diamond_hoe
+        1091 => 32, // leather_helmet
+        1092 => 64, // leather_chestplate
+        1093 => 128, // leather_leggings
+        1094 => 256, // leather_boots
+        1096 => 64, // copper_chestplate
+        1097 => 128, // copper_leggings
+        1098 => 256, // copper_boots
+        1100 => 64, // chainmail_chestplate
+        1103 => 32, // iron_helmet
+        1104 => 64, // iron_chestplate
+        1105 => 128, // iron_leggings
+        1106 => 256, // iron_boots
+        1107 => 32, // diamond_helmet
+        1108 => 64, // diamond_chestplate
+        1109 => 128, // diamond_leggings
+        1110 => 256, // diamond_boots
+        1111 => 32, // golden_helmet
+        1112 => 64, // golden_chestplate
+        1113 => 128, // golden_leggings
+        1114 => 256, // golden_boots
+        1170 => 65536, // book
+        1210 => 2048, // fishing_rod
+        1279 => 32768, // shears
+        1471 => 32768, // shield
+        1473 => 16384, // stone_spear
+        1474 => 16384, // copper_spear
+        1475 => 16384, // iron_spear
+        1477 => 16384, // diamond_spear
+        1509 => 4096, // trident
+        1517 => 1024, // crossbow
+        _ => 0,
+    }
+}
+
+priv fn item_max_damage(item_id: i32) -> i32 {
+    match item_id {
+        1028 => 64, // flint_and_steel
+        1031 => 384, // bow
+        1050 => 59, // wooden_pickaxe
+        1051 => 59, // wooden_axe
+        1052 => 59, // wooden_hoe
+        1053 => 190, // copper_sword
+        1056 => 190, // copper_axe
+        1060 => 131, // stone_pickaxe
+        1061 => 131, // stone_axe
+        1063 => 32, // golden_sword
+        1064 => 32, // golden_shovel
+        1065 => 32, // golden_pickaxe
+        1066 => 32, // golden_axe
+        1067 => 32, // golden_hoe
+        1068 => 250, // iron_sword
+        1069 => 250, // iron_shovel
+        1070 => 250, // iron_pickaxe
+        1071 => 250, // iron_axe
+        1073 => 1561, // diamond_sword
+        1074 => 1561, // diamond_shovel
+        1075 => 1561, // diamond_pickaxe
+        1076 => 1561, // diamond_axe
+        1077 => 1561, // diamond_hoe
+        1091 => 55, // leather_helmet
+        1092 => 80, // leather_chestplate
+        1093 => 75, // leather_leggings
+        1094 => 65, // leather_boots
+        1096 => 176, // copper_chestplate
+        1097 => 165, // copper_leggings
+        1098 => 143, // copper_boots
+        1100 => 240, // chainmail_chestplate
+        1103 => 165, // iron_helmet
+        1104 => 240, // iron_chestplate
+        1105 => 225, // iron_leggings
+        1106 => 195, // iron_boots
+        1107 => 363, // diamond_helmet
+        1108 => 528, // diamond_chestplate
+        1109 => 495, // diamond_leggings
+        1110 => 429, // diamond_boots
+        1111 => 77, // golden_helmet
+        1112 => 112, // golden_chestplate
+        1113 => 105, // golden_leggings
+        1114 => 91, // golden_boots
+        1210 => 64, // fishing_rod
+        1279 => 238, // shears
+        1471 => 336, // shield
+        1473 => 131, // stone_spear
+        1474 => 190, // copper_spear
+        1475 => 250, // iron_spear
+        1477 => 1561, // diamond_spear
+        1509 => 250, // trident
+        1517 => 465, // crossbow
+        _ => 0,
+    }
+}
+
+priv fn item_enchantability(item_id: i32) -> i32 {
+    match item_id {
+        1031 => 1, // bow
+        1050 => 15, // wooden_pickaxe
+        1051 => 15, // wooden_axe
+        1052 => 15, // wooden_hoe
+        1053 => 13, // copper_sword
+        1056 => 13, // copper_axe
+        1060 => 5, // stone_pickaxe
+        1061 => 5, // stone_axe
+        1063 => 22, // golden_sword
+        1064 => 22, // golden_shovel
+        1065 => 22, // golden_pickaxe
+        1066 => 22, // golden_axe
+        1067 => 22, // golden_hoe
+        1068 => 14, // iron_sword
+        1069 => 14, // iron_shovel
+        1070 => 14, // iron_pickaxe
+        1071 => 14, // iron_axe
+        1073 => 10, // diamond_sword
+        1074 => 10, // diamond_shovel
+        1075 => 10, // diamond_pickaxe
+        1076 => 10, // diamond_axe
+        1077 => 10, // diamond_hoe
+        1091 => 15, // leather_helmet
+        1092 => 15, // leather_chestplate
+        1093 => 15, // leather_leggings
+        1094 => 15, // leather_boots
+        1096 => 8, // copper_chestplate
+        1097 => 8, // copper_leggings
+        1098 => 8, // copper_boots
+        1100 => 12, // chainmail_chestplate
+        1103 => 9, // iron_helmet
+        1104 => 9, // iron_chestplate
+        1105 => 9, // iron_leggings
+        1106 => 9, // iron_boots
+        1107 => 10, // diamond_helmet
+        1108 => 10, // diamond_chestplate
+        1109 => 10, // diamond_leggings
+        1110 => 10, // diamond_boots
+        1111 => 25, // golden_helmet
+        1112 => 25, // golden_chestplate
+        1113 => 25, // golden_leggings
+        1114 => 25, // golden_boots
+        1170 => 1, // book
+        1210 => 1, // fishing_rod
+        1473 => 5, // stone_spear
+        1474 => 13, // copper_spear
+        1475 => 14, // iron_spear
+        1477 => 10, // diamond_spear
+        1509 => 1, // trident
+        1517 => 1, // crossbow
+        _ => 1,
+    }
+}
+
+priv fn ench_compatible_with_item(tbl: Vec<i32>, eid: i32, item_id: i32) -> bool {
+    if item_id == ITEM_BOOK || item_id == ITEM_ENCHANTED_BOOK { return true }
+    let cat = item_ench_cat(item_id)
+    if cat == 0 { return false }
+    (tbl[OFF_ENCH_SUPP_MASK + (eid.to_u64())] & cat) != 0
+}
+
+priv fn ench_conflicts_with(tbl: Vec<i32>, a: i32, b: i32) -> bool {
+    if a == b { return true }
+    let ga = tbl[OFF_ENCH_EXCL_GRP + (a.to_u64())]
+    let gb = tbl[OFF_ENCH_EXCL_GRP + (b.to_u64())]
+    if ga != 0 && ga == gb { return true }
+    if (a == 32 && (b == 19 || b == 5)) || (b == 32 && (a == 19 || a == 5)) { return true }
+    false
+}
+
+priv fn apply_enchant_randomly(tbl: Vec<i32>, mut r: LootResult, mut rng: LootRng, opt_off: i32, opt_len: i32) {
+    let cands: Vec<i32> = Vec.new()
+    if opt_off < 0 {
+        let eid: i32 = 0
+        while eid < ENCH_COUNT {
+            if tbl[OFF_ENCH_ON_RANDOM + (eid.to_u64())] != 0 && ench_compatible_with_item(tbl, eid, r.item_id) {
+                cands.push(eid)
+            }
+            eid += 1
+        }
+    } else {
+        let i: i32 = 0
+        while i < opt_len {
+            let eid = tbl[OFF_ENCH_OPT_DATA + ((opt_off + i).to_u64())]
+            if ench_compatible_with_item(tbl, eid, r.item_id) {
+                cands.push(eid)
+            }
+            i += 1
+        }
+    }
+    if cands.len() == 0u64 { return }
+    let pick = cands[rng.next_int(cands.len().to_i32()).to_u64()]
+    let max_l = tbl[OFF_ENCH_MAX_LVL + (pick.to_u64())]
+    let lvl = rng.next_int_inclusive(1, max_l)
+    LootResult.add_ench(mut r, pick, lvl)
+}
+
+priv fn apply_enchant_with_levels(tbl: Vec<i32>, mut r: LootResult, mut rng: LootRng, min_lvl: i32, max_lvl: i32, allow_treasure: bool) {
+    let base_lvl = rng.next_int_inclusive(min_lvl, max_lvl)
+    let ench_val = item_enchantability(r.item_id)
+    if ench_val <= 0 { return }
+    let mod_lvl = base_lvl + 1 + rng.next_int(ench_val / 4 + 1) + rng.next_int(ench_val / 4 + 1)
+    let amp = (rng.next_f32() + rng.next_f32() - 1.0f32) * 0.15f32
+    let eff_lvl = ((mod_lvl.to_f32() * (1.0f32 + amp)) + 0.5f32).to_i32()
+    if eff_lvl < 1 { eff_lvl = 1 }
+    let avail_id: Vec<i32> = Vec.new()
+    let avail_lvl: Vec<i32> = Vec.new()
+    let avail_w: Vec<i32> = Vec.new()
+    let eid: i32 = 0
+    while eid < ENCH_COUNT {
+        let allowed = if allow_treasure { tbl[OFF_ENCH_ON_RANDOM + (eid.to_u64())] != 0 } else { tbl[OFF_ENCH_IN_TABLE + (eid.to_u64())] != 0 }
+        if allowed && ench_compatible_with_item(tbl, eid, r.item_id) {
+            let ml = tbl[OFF_ENCH_MAX_LVL + (eid.to_u64())]
+            let chosen_l: i32 = 0
+            let l = ml
+            while l >= 1 {
+                let lo = tbl[OFF_ENCH_MIN_BASE + (eid.to_u64())] + (l - 1) * tbl[OFF_ENCH_MIN_STEP + (eid.to_u64())]
+                let hi = tbl[OFF_ENCH_MAX_BASE + (eid.to_u64())] + (l - 1) * tbl[OFF_ENCH_MAX_STEP + (eid.to_u64())]
+                if eff_lvl >= lo && eff_lvl <= hi {
+                    chosen_l = l
+                    break
+                }
+                l -= 1
+            }
+            if chosen_l > 0 {
+                avail_id.push(eid)
+                avail_lvl.push(chosen_l)
+                avail_w.push(tbl[OFF_ENCH_WEIGHT + (eid.to_u64())])
+            }
+        }
+        eid += 1
+    }
+    if avail_id.len() == 0u64 { return }
+    let active: Vec<bool> = Vec.with_capacity(avail_id.len())
+    for _ in 0u64..avail_id.len() { active.push(true) }
+    let first = true
+    while first || rng.next_int(50) <= eff_lvl {
+        first = false
+        let tw: i32 = 0
+        for i in 0u64..avail_id.len() {
+            if active[i] { tw += avail_w[i] }
+        }
+        if tw <= 0 { break }
+        let roll = rng.next_int(tw)
+        let acc: i32 = 0
+        let picked: i32 = -1
+        for i in 0u64..avail_id.len() {
+            if active[i] {
+                acc += avail_w[i]
+                if roll < acc {
+                    picked = i.to_i32()
+                    break
+                }
+            }
+        }
+        if picked < 0 { break }
+        let pe = avail_id[picked.to_u64()]
+        let pl = avail_lvl[picked.to_u64()]
+        LootResult.add_ench(mut r, pe, pl)
+        for i in 0u64..avail_id.len() {
+            if active[i] && ench_conflicts_with(tbl, pe, avail_id[i]) {
+                active[i] = false
+            }
+        }
+        eff_lvl = eff_lvl / 2
+        if r.ench_count >= 6u8 { break }
+    }
+}
+
+
+priv fn eval_num_provider(mut rng: LootRng, kind: i32, a: i32, b: i32) -> i32 {
+    if kind == 0 { a }
+    else if kind == 1 { rng.next_int_inclusive(a, b) }
+    else if kind == 2 { rng_binomial(mut rng, a, b.to_f32() / 10000.0f32) }
+    else { a }
+}
+
+priv fn apply_modifiers(tbl: Vec<i32>, mut r: LootResult, mut rng: LootRng, mod_off: i32, mod_len: i32) {
+    let i: i32 = 0
+    while i < mod_len {
+        let base = ((mod_off + i) * 5).to_u64()
+        let op = tbl[OFF_MOD_DATA + (base)]
+        let a = tbl[OFF_MOD_DATA + (base + 1u64)]
+        let b = tbl[OFF_MOD_DATA + (base + 2u64)]
+        let c = tbl[OFF_MOD_DATA + (base + 3u64)]
+        let d = tbl[OFF_MOD_DATA + (base + 4u64)]
+        if op == 1 {
+            let v = eval_num_provider(mut rng, a, b, c)
+            let nc = if d != 0 { r.count.to_i32() + v } else { v }
+            let clamped = if nc < 1 { 1 } else if nc > 64 { 64 } else { nc }
+            r.count = clamped.to_u8()
+        } else if op == 2 {
+            let md = item_max_damage(r.item_id)
+            if md > 0 {
+                let lo = a.to_f32() / 10000.0f32
+                let hi = b.to_f32() / 10000.0f32
+                let frac = lo + rng.next_f32() * (hi - lo)
+                let dmg = floor_f32((1.0f32 - frac) * md.to_f32())
+                let nd = if c != 0 { r.damage + dmg } else { dmg }
+                r.damage = if nd < 0 { 0 } else if nd >= md { md - 1 } else { nd }
+            }
+        } else if op == 3 {
+            r.potion_id = a.to_i16()
+        } else if op == 4 {
+            if b > 0 {
+                let pick = rng.next_int(b)
+                let sb = ((a + pick) * 3).to_u64()
+                r.stew_effect_id = tbl[OFF_STEW_DATA + (sb)].to_i8()
+                let sec = rng.next_int_inclusive(tbl[OFF_STEW_DATA + (sb + 1u64)], tbl[OFF_STEW_DATA + (sb + 2u64)])
+                r.stew_duration_ticks = (sec * 20).to_i16()
+            }
+        } else if op == 5 {
+            r.ominous_amp = rng.next_int_inclusive(a, b).to_i8()
+        } else if op == 6 {
+            r.instrument_id = rng.next_int_inclusive(a, b).to_u8()
+        } else if op == 7 {
+            apply_enchant_randomly(tbl, mut r, mut rng, a, b)
+        } else if op == 8 {
+            apply_enchant_with_levels(tbl, mut r, mut rng, a, b, c != 0)
+        } else if op == 9 {
+            LootResult.add_ench(mut r, a, b)
+        } else if op == 10 {
+            r.map_dest_id = a.to_i16()
+            r.map_decoration_id = b.to_i16()
+            r.map_zoom = c.to_u8()
+        }
+        i += 1
+    }
+}
+
+priv fn eval_table_inner(tbl: Vec<i32>, table_idx: i32, mut rng: LootRng, luck: f32, depth: i32, mut out: Vec<LootResult>) {
+    if table_idx < 0 || table_idx >= 70 || depth > 4 { return }
+    let p_off = tbl[OFF_TBL_POOL_OFF + (table_idx.to_u64())]
+    let p_len = tbl[OFF_TBL_POOL_LEN + (table_idx.to_u64())]
+    let pi: i32 = 0
+    while pi < p_len {
+        let pb = ((p_off + pi) * 10).to_u64()
+        let r_kind = tbl[OFF_POOL_DATA + (pb)]
+        let r_a = tbl[OFF_POOL_DATA + (pb + 1u64)]
+        let r_b = tbl[OFF_POOL_DATA + (pb + 2u64)]
+        let bonus_x100 = tbl[OFF_POOL_DATA + (pb + 3u64)]
+        let chance_x10000 = tbl[OFF_POOL_DATA + (pb + 4u64)]
+        let e_off = tbl[OFF_POOL_DATA + (pb + 5u64)]
+        let e_len = tbl[OFF_POOL_DATA + (pb + 6u64)]
+        let pmod_off = tbl[OFF_POOL_DATA + (pb + 7u64)]
+        let pmod_len = tbl[OFF_POOL_DATA + (pb + 8u64)]
+        let pass_cond = if chance_x10000 >= 10000 { true } else { (rng.next_f32() * 10000.0f32) < chance_x10000.to_f32() }
+        if pass_cond && e_len > 0 {
+            let base_rolls = eval_num_provider(mut rng, r_kind, r_a, r_b)
+            let extra_rolls = if bonus_x100 != 0 { floor_f32((bonus_x100.to_f32() / 100.0f32) * luck) } else { 0 }
+            let total_rolls = base_rolls + extra_rolls
+            let total_w: i32 = 0
+            let ei: i32 = 0
+            while ei < e_len {
+                let eb = ((e_off + ei) * 6).to_u64()
+                let w = tbl[OFF_ENTRY_DATA + (eb + 2u64)]
+                let q = tbl[OFF_ENTRY_DATA + (eb + 3u64)]
+                let ew = if q == 0 { w } else { floor_f32(w.to_f32() + q.to_f32() * luck) }
+                if ew > 0 { total_w += ew }
+                ei += 1
+            }
+            if total_w > 0 {
+                let ri: i32 = 0
+                while ri < total_rolls {
+                    let roll = rng.next_int(total_w)
+                    let acc: i32 = 0
+                    let chosen: i32 = -1
+                    let j: i32 = 0
+                    while j < e_len {
+                        let eb = ((e_off + j) * 6).to_u64()
+                        let w = tbl[OFF_ENTRY_DATA + (eb + 2u64)]
+                        let q = tbl[OFF_ENTRY_DATA + (eb + 3u64)]
+                        let ew = if q == 0 { w } else { floor_f32(w.to_f32() + q.to_f32() * luck) }
+                        if ew > 0 {
+                            acc += ew
+                            if roll < acc {
+                                chosen = j
+                                break
+                            }
+                        }
+                        j += 1
+                    }
+                    if chosen >= 0 {
+                        let eb = ((e_off + chosen) * 6).to_u64()
+                        let ekind = tbl[OFF_ENTRY_DATA + (eb)]
+                        let target = tbl[OFF_ENTRY_DATA + (eb + 1u64)]
+                        let emod_off = tbl[OFF_ENTRY_DATA + (eb + 4u64)]
+                        let emod_len = tbl[OFF_ENTRY_DATA + (eb + 5u64)]
+                        if ekind == 0 {
+                            let item = LootResult.new(target, 1u8)
+                            apply_modifiers(tbl, mut item, mut rng, emod_off, emod_len)
+                            apply_modifiers(tbl, mut item, mut rng, pmod_off, pmod_len)
+                            out.push(item)
+                        } else if ekind == 2 {
+                            eval_table_inner(tbl, target, mut rng, luck, depth + 1, mut out)
+                        }
+                    }
+                    ri += 1
+                }
+            }
+        }
+        pi += 1
+    }
+}
+
+@overflow(wrap)
+pub fn eval_structure_loot_by_id(table_idx: i32, seed: u64, luck: f32) -> Vec<LootResult> needs { std.sys.Fs } {
+    let tbl = read_i32_table("structure_loot.bin", SL_TOTAL_INTS)
+    let out: Vec<LootResult> = Vec.new()
+    if table_idx < 0 || table_idx >= 70 { return out }
+    let rng = LootRng.new(seed ^ ((table_idx.to_u64() + 1u64) * 0x517CC1B727220A95u64))
+    eval_table_inner(tbl, table_idx, mut rng, luck, 0, mut out)
+    out
+}
+
+pub fn eval_structure_loot(table_name: str, seed: u64, luck: f32) -> Vec<LootResult> needs { std.sys.Fs } {
+    let idx = loot_table_index(table_name)
+    eval_structure_loot_by_id(idx, seed, luck)
+}
+
+priv fn village_profession_chest(variant: i32, house_table: str) -> str {
+    match variant {
+        0 => house_table.clone(),
+        1 => "chests/village/village_armorer",
+        2 => "chests/village/village_butcher",
+        3 => "chests/village/village_cartographer",
+        4 => "chests/village/village_fisher",
+        5 => "chests/village/village_fletcher",
+        6 => "chests/village/village_mason",
+        7 => "chests/village/village_shepherd",
+        8 => "chests/village/village_tannery",
+        9 => "chests/village/village_temple",
+        10 => "chests/village/village_toolsmith",
+        11 => "chests/village/village_weaponsmith",
+        _ => house_table.clone(),
+    }
+}
+
+/// Maps MC 26.4.1 struct_id (0..51 from data/struct_data.bin, plus 100=simple_dungeon,
+/// 101=spawn_bonus_chest, 102=desert_well) + variant to its canonical loot table name.
+pub fn structure_kind_to_loot_table(struct_id: i32, variant: i32) -> str {
+    if struct_id >= 0 && struct_id <= 17 {
+        return if variant == 1 { "chests/abandoned_camp_secret_chest" } else { "chests/abandoned_camp_common_chest" }
+    }
+    if struct_id >= 34 && struct_id <= 40 {
+        return "chests/ruined_portal"
+    }
+    match struct_id {
+        18 => if variant == 1 { "chests/ancient_city_ice_box" } else { "chests/ancient_city" },
+        19 => match variant { 1 => "chests/bastion_treasure", 2 => "chests/bastion_bridge", 3 => "chests/bastion_hoglin_stable", _ => "chests/bastion_other" },
+        20 => "chests/buried_treasure",
+        21 => if variant == 1 { "archaeology/desert_pyramid" } else { "chests/desert_pyramid" },
+        22 => "chests/end_city_treasure",
+        23 => "chests/nether_bridge",
+        24 => "chests/igloo_chest",
+        25 => if variant == 1 { "chests/jungle_temple_dispenser" } else { "chests/jungle_temple" },
+        26 => "chests/woodland_mansion",
+        27 => "chests/abandoned_mineshaft",
+        28 => "chests/abandoned_mineshaft",
+        31 => match variant { 1 => "chests/underwater_ruin_big", 2 => "archaeology/ocean_ruin_cold", _ => "chests/underwater_ruin_small" },
+        32 => match variant { 1 => "chests/underwater_ruin_big", 2 => "archaeology/ocean_ruin_warm", _ => "chests/underwater_ruin_small" },
+        33 => "chests/pillager_outpost",
+        41 => match variant { 1 => "chests/shipwreck_treasure", 2 => "chests/shipwreck_map", _ => "chests/shipwreck_supply" },
+        42 => match variant { 1 => "chests/shipwreck_treasure", 2 => "chests/shipwreck_map", _ => "chests/shipwreck_supply" },
+        43 => match variant { 1 => "chests/stronghold_crossing", 2 => "chests/stronghold_library", _ => "chests/stronghold_corridor" },
+        45 => if variant == 1 { "archaeology/trail_ruins_rare" } else { "archaeology/trail_ruins_common" },
+        46 => match variant {
+            1 => "chests/trial_chambers/entrance",
+            2 => "chests/trial_chambers/intersection",
+            3 => "chests/trial_chambers/intersection_barrel",
+            4 => "chests/trial_chambers/supply",
+            5 => "chests/trial_chambers/reward",
+            6 => "chests/trial_chambers/reward_ominous",
+            7 => "pots/trial_chambers/corridor",
+            8 => "spawners/trial_chamber/consumables",
+            9 => "spawners/trial_chamber/key",
+            10 => "spawners/ominous/trial_chamber/consumables",
+            11 => "spawners/ominous/trial_chamber/key",
+            12 => "spawners/trial_chamber/items_to_drop_when_ominous",
+            _ => "chests/trial_chambers/corridor",
+        },
+        47 => village_profession_chest(variant, "chests/village/village_desert_house"),
+        48 => village_profession_chest(variant, "chests/village/village_plains_house"),
+        49 => village_profession_chest(variant, "chests/village/village_savanna_house"),
+        50 => village_profession_chest(variant, "chests/village/village_snowy_house"),
+        51 => village_profession_chest(variant, "chests/village/village_taiga_house"),
+        100 => "chests/simple_dungeon",
+        101 => "chests/spawn_bonus_chest",
+        102 => "archaeology/desert_well",
+        _ => "",
+    }
+}
+
+
+pub fn is_valid_item_for_table(table_idx: i32, item_id: i32) -> bool needs { std.sys.Fs } {
+    let tbl = read_i32_table("structure_loot.bin", SL_TOTAL_INTS)
+    if table_idx < 0 || table_idx >= 70 { return false }
+    let off = tbl[OFF_VALID_ITEM_OFF + (table_idx.to_u64())]
+    let len = tbl[OFF_VALID_ITEM_LEN + (table_idx.to_u64())]
+    let i: i32 = 0
+    while i < len {
+        if tbl[OFF_VALID_ITEM_IDS + ((off + i).to_u64())] == item_id { return true }
+        i += 1
+    }
+    false
+}
+
+test "structure_loot all 70 MC 26.4.1 tables produce valid protocol items" {
+    provide { std.sys.Host } {
+    assert loot_table_count() == 70
+    let ti: i32 = 0
+    while ti < 70 {
+        let name = loot_table_name_by_index(ti)
+        assert name.len() > 0u64
+        assert loot_table_index(name) == ti
+        assert loot_table_index("minecraft:$name") == ti
+        let total_items: i32 = 0
+        let s: u64 = 1u64
+        while s <= 16u64 {
+            let res = eval_structure_loot(name, s * 0x1234567u64 + ti.to_u64(), 0.0f32)
+            for k in 0u64..res.len() {
+                let it = res[k]
+                assert it.item_id > 0
+                assert it.count >= 1u8 && it.count <= 64u8
+                assert is_valid_item_for_table(ti, it.item_id)
+                total_items += 1
+            }
+            s += 1u64
+        }
+        assert total_items > 0
+        ti += 1
+    }
+    }
+}
+
+test "structure_loot modifiers: potions, enchants, damage, stew, ominous, map, goat horn" {
+    provide { std.sys.Host } {
+    let bt = eval_structure_loot("minecraft:chests/buried_treasure", 42u64, 0.0f32)
+    let saw_heart = false
+    let saw_wb_pot = false
+    for i in 0u64..bt.len() {
+        if bt[i].item_id == ITEM_HEART_OF_THE_SEA { saw_heart = true }
+        if bt[i].item_id == ITEM_POTION && bt[i].potion_id == 22i16 { saw_wb_pot = true }
+    }
+    assert saw_heart
+    for s in 1u64..40u64 {
+        let b2 = eval_structure_loot("chests/buried_treasure", s, 0.0f32)
+        for i in 0u64..b2.len() {
+            if b2[i].item_id == ITEM_POTION && b2[i].potion_id == 22i16 { saw_wb_pot = true }
+        }
+    }
+    assert saw_wb_pot
+
+    let sm = eval_structure_loot("chests/shipwreck_map", 777u64, 0.0f32)
+    let saw_map = false
+    for i in 0u64..sm.len() {
+        if sm[i].item_id == ITEM_BURIED_TREASURE_MAP && sm[i].map_dest_id >= 0i16 && sm[i].map_zoom == 1u8 {
+            saw_map = true
+        }
+    }
+    assert saw_map
+
+    let saw_stew = false
+    for s in 1u64..80u64 {
+        let ss = eval_structure_loot("chests/shipwreck_supply", s, 0.0f32)
+        for i in 0u64..ss.len() {
+            if ss[i].item_id == ITEM_SUSPICIOUS_STEW && ss[i].stew_effect_id >= 0i8 && ss[i].stew_duration_ticks >= 100i16 {
+                saw_stew = true
+            }
+        }
+    }
+    assert saw_stew
+
+    let saw_horn = false
+    for s in 1u64..80u64 {
+        let po = eval_structure_loot("chests/pillager_outpost", s, 0.0f32)
+        for i in 0u64..po.len() {
+            if po[i].item_id == ITEM_GOAT_HORN && po[i].instrument_id >= 1u8 && po[i].instrument_id <= 4u8 {
+                saw_horn = true
+            }
+        }
+    }
+    assert saw_horn
+
+    let saw_ominous = false
+    let saw_wind_burst = false
+    for s in 1u64..300u64 {
+        let tr = eval_structure_loot("chests/trial_chambers/reward_ominous", s, 0.0f32)
+        for i in 0u64..tr.len() {
+            if tr[i].item_id == ITEM_OMINOUS_BOTTLE && tr[i].ominous_amp >= 2i8 && tr[i].ominous_amp <= 4i8 {
+                saw_ominous = true
+            }
+            if tr[i].item_id == ITEM_ENCHANTED_BOOK && tr[i].is_stored_ench && tr[i].ench_count >= 1u8 && tr[i].ench_ids[0u64] == 42u8 {
+                saw_wind_burst = true
+            }
+        }
+    }
+    assert saw_ominous
+    assert saw_wind_burst
+
+    let saw_dmg = false
+    let saw_ench = false
+    let saw_swift = false
+    for s in 1u64..200u64 {
+        let ac = eval_structure_loot("chests/ancient_city", s, 0.0f32)
+        for i in 0u64..ac.len() {
+            if ac[i].damage > 0 { saw_dmg = true }
+            if ac[i].ench_count > 0u8 { saw_ench = true }
+            if ac[i].item_id == ITEM_ENCHANTED_BOOK && ac[i].ench_count > 0u8 && ac[i].ench_ids[0u64] == 38u8 {
+                saw_swift = true
+            }
+        }
+    }
+    assert saw_dmg && saw_ench && saw_swift
+
+    assert structure_kind_to_loot_table(20, 0) == "chests/buried_treasure"
+    assert structure_kind_to_loot_table(21, 0) == "chests/desert_pyramid"
+    assert structure_kind_to_loot_table(21, 1) == "archaeology/desert_pyramid"
+    assert structure_kind_to_loot_table(22, 0) == "chests/end_city_treasure"
+    assert structure_kind_to_loot_table(46, 6) == "chests/trial_chambers/reward_ominous"
+    assert structure_kind_to_loot_table(46, 7) == "pots/trial_chambers/corridor"
+    assert structure_kind_to_loot_table(46, 9) == "spawners/trial_chamber/key"
+    assert structure_kind_to_loot_table(48, 1) == "chests/village/village_armorer"
+    assert structure_kind_to_loot_table(100, 0) == "chests/simple_dungeon"
+    let b = roll_binomial(12345u64, 20, 0.5f32)
+    assert b >= 0 && b <= 20
+    }
+}

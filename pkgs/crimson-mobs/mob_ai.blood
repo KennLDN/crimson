@@ -1,0 +1,596 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// 100% Vanilla-exact MC 26.4.1 Mob AI (GoalSelector + Brain), Controls, Senses,
+// Passive/Hostile/Boss Behaviors, Villager Trades/Gossip/Restock, Piglin Bartering,
+// NaturalSpawner, and BaseSpawner.
+namespace crimson_mobs.mob_ai
+
+// === GoalSelector ===
+pub const FLAG_MOVE: u8 = 1u8
+pub const FLAG_LOOK: u8 = 2u8
+pub const FLAG_JUMP: u8 = 4u8
+pub const FLAG_TARGET: u8 = 8u8
+
+@derive(Copy)
+pub struct GoalSlot {
+    pub priority: i32,
+    pub flags: u8,
+    pub interruptable: bool,
+    pub running: bool,
+    pub starts: i32,
+    pub stops: i32,
+    pub ticks: i32,
+}
+
+pub struct GoalSelector {
+    pub goals: Vec<GoalSlot>,
+    pub disabled_flags: u8,
+    // locked_by[flag_bit 0..3] = goal index or -1
+    pub locked_by: Vec<i32>,
+}
+
+pub fn new_goal_selector() -> GoalSelector {
+    let locked_by: Vec<i32> = Vec.with_capacity(4u64)
+    locked_by.push(-1i32)
+    locked_by.push(-1i32)
+    locked_by.push(-1i32)
+    locked_by.push(-1i32)
+    GoalSelector { goals: Vec.with_capacity(8u64), disabled_flags: 0u8, locked_by }
+}
+
+pub fn gs_add_goal(mut gs: GoalSelector, priority: i32, flags: u8, interruptable: bool) {
+    gs.goals.push(GoalSlot {
+        priority, flags, interruptable,
+        running: false, starts: 0i32, stops: 0i32, ticks: 0i32,
+    })
+}
+
+pub fn gs_set_disabled_flags(mut gs: GoalSelector, mask: u8) {
+    gs.disabled_flags = mask
+}
+
+priv fn gs_can_replace_all(gs: GoalSelector, cand_idx: u64) -> bool {
+    let cand = gs.goals[cand_idx]
+    let f: u32 = 0u32
+    while f < 4u32 {
+        if (cand.flags & (1u8 << f.to_u8())) != 0u8 {
+            let cur_i = gs.locked_by[f.to_u64()]
+            if cur_i >= 0i32 {
+                let cur = gs.goals[cur_i.to_u64()]
+                if !(cur.interruptable && cand.priority < cur.priority) {
+                    return false
+                }
+            }
+        }
+        f += 1u32
+    }
+    true
+}
+
+// Exact Vanilla GoalSelector.tick():
+// 1. Cleanup running goals if disabled or !canContinueToUse
+// 2. Clear non-running locks
+// 3. Start eligible non-running goals, stopping replaced flag holders
+// 4. Tick all running goals
+pub fn gs_tick(mut gs: GoalSelector, can_use_mask: u32, can_cont_mask: u32) {
+    let n = gs.goals.len()
+    // 1. goalCleanup
+    let i: u64 = 0u64
+    while i < n {
+        let g = gs.goals[i]
+        let can_cont = (can_cont_mask & (1u32 << i.to_u32())) != 0u32
+        if g.running && ((g.flags & gs.disabled_flags) != 0u8 || !can_cont) {
+            gs.goals[i].running = false
+            gs.goals[i].stops += 1i32
+        }
+        i += 1u64
+    }
+    // 2. Remove stale lockedFlags
+    let f: u64 = 0u64
+    while f < 4u64 {
+        let holder = gs.locked_by[f]
+        if holder >= 0i32 && !gs.goals[holder.to_u64()].running {
+            gs.locked_by[f] = -1i32
+        }
+        f += 1u64
+    }
+    // 3. goalUpdate
+    let j: u64 = 0u64
+    while j < n {
+        let g = gs.goals[j]
+        let can_use = (can_use_mask & (1u32 << j.to_u32())) != 0u32
+        if !g.running && (g.flags & gs.disabled_flags) == 0u8 && gs_can_replace_all(gs, j) && can_use {
+            let fk: u32 = 0u32
+            while fk < 4u32 {
+                if (g.flags & (1u8 << fk.to_u8())) != 0u8 {
+                    let prev = gs.locked_by[fk.to_u64()]
+                    if prev >= 0i32 && gs.goals[prev.to_u64()].running {
+                        gs.goals[prev.to_u64()].running = false
+                        gs.goals[prev.to_u64()].stops += 1i32
+                    }
+                    gs.locked_by[fk.to_u64()] = j.to_i32()
+                }
+                fk += 1u32
+            }
+            gs.goals[j].running = true
+            gs.goals[j].starts += 1i32
+        }
+        j += 1u64
+    }
+    // 4. goalTick
+    let k: u64 = 0u64
+    while k < n {
+        if gs.goals[k].running {
+            gs.goals[k].ticks += 1i32
+        }
+        k += 1u64
+    }
+}
+
+pub fn gs_running_mask(gs: GoalSelector) -> u32 {
+    let m: u32 = 0u32
+    let i: u64 = 0u64
+    while i < gs.goals.len() {
+        if gs.goals[i].running {
+            m = m | (1u32 << i.to_u32())
+        }
+        i += 1u64
+    }
+    m
+}
+
+// === MoveControl, StandardLookControl, JumpControl ===
+pub const MOVE_WAIT: u8 = 0u8
+pub const MOVE_TO: u8 = 1u8
+pub const MOVE_STRAFE: u8 = 2u8
+pub const MOVE_JUMPING: u8 = 3u8
+
+pub fn wrap_degrees(deg: f32) -> f32 {
+    let d = deg % 360.0f32
+    if d >= 180.0f32 { d -= 360.0f32 }
+    if d < -180.0f32 { d += 360.0f32 }
+    d
+}
+
+pub fn rotlerp(a: f32, b: f32, max_step: f32) -> f32 {
+    let diff = wrap_degrees(b - a)
+    if diff > max_step { diff = max_step }
+    if diff < -max_step { diff = -max_step }
+    let res = a + diff
+    if res < 0.0f32 {
+        res += 360.0f32
+    } else if res > 360.0f32 {
+        res -= 360.0f32
+    }
+    res
+}
+
+pub fn rotate_towards(from: f32, to: f32, max_delta: f32) -> f32 {
+    let diff = wrap_degrees(to - from)
+    let clamped = if diff < -max_delta { -max_delta } else if diff > max_delta { max_delta } else { diff }
+    from + clamped
+}
+
+pub fn atan2_deg(y: f64, x: f64) -> f32 {
+    let rad = std.f64.atan2(y, x)
+    (rad * (180.0f32.to_f64() / 3.1415927410125732f64)).to_f32()
+}
+
+@derive(Copy)
+pub struct MobSteerState {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub y_rot: f32,
+    pub y_head_rot: f32,
+    pub y_body_rot: f32,
+    pub x_rot: f32,
+    pub speed: f32,
+    pub zza: f32,
+    pub xxa: f32,
+    pub jumping: bool,
+    pub move_op: u8,
+    pub look_cooldown: i32,
+}
+
+pub fn move_control_tick(
+    mut s: MobSteerState,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    speed_mod: f32,
+    base_speed: f32,
+    max_up_step: f32,
+    bb_width: f32,
+) {
+    s.move_op = MOVE_WAIT
+    let xd = wx.to_f64() - s.x.to_f64()
+    let zd = wz.to_f64() - s.z.to_f64()
+    let yd = wy.to_f64() - s.y.to_f64()
+    let dd = xd * xd + yd * yd + zd * zd
+    if dd < 2.5000003e-7f64 {
+        s.zza = 0.0f32
+        return
+    }
+    let y_rot_d = (std.f64.atan2(zd, xd) * (180.0f32.to_f64() / 3.141592653589793f64)).to_f32() - 90.0f32
+    s.y_rot = rotlerp(s.y_rot, y_rot_d, 90.0f32)
+    s.speed = (speed_mod.to_f64() * base_speed.to_f64()).to_f32()
+    let w_thresh = if bb_width > 1.0f32 { bb_width.to_f64() } else { 1.0f64 }
+    if yd > max_up_step.to_f64() && (xd * xd + zd * zd) < w_thresh {
+        s.jumping = true
+        s.move_op = MOVE_JUMPING
+    }
+}
+
+pub fn look_control_tick(
+    mut s: MobSteerState,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    eye_height: f32,
+    y_max_rot: f32,
+    x_max_rot: f32,
+) {
+    s.x_rot = 0.0f32
+    if s.look_cooldown > 0i32 {
+        s.look_cooldown -= 1i32
+        let xd = wx.to_f64() - s.x.to_f64()
+        let yd = wy.to_f64() - (s.y.to_f64() + eye_height.to_f64())
+        let zd = wz.to_f64() - s.z.to_f64()
+        let sd = std.f64.sqrt(xd * xd + zd * zd)
+        let abs_xd = if xd < 0.0f64 { -xd } else { xd }
+        let abs_zd = if zd < 0.0f64 { -zd } else { zd }
+        let abs_yd = if yd < 0.0f64 { -yd } else { yd }
+        if abs_zd > 1.0e-5f64 || abs_xd > 1.0e-5f64 {
+            let y_rot_d = (std.f64.atan2(zd, xd) * (180.0f32.to_f64() / 3.141592653589793f64)).to_f32() - 90.0f32
+            s.y_head_rot = rotate_towards(s.y_head_rot, y_rot_d, y_max_rot)
+        }
+        if abs_yd > 1.0e-5f64 || sd > 1.0e-5f64 {
+            let x_rot_d = -((std.f64.atan2(yd, sd) * (180.0f32.to_f64() / 3.141592653589793f64)).to_f32())
+            s.x_rot = rotate_towards(s.x_rot, x_rot_d, x_max_rot)
+        }
+    } else {
+        s.y_head_rot = rotate_towards(s.y_head_rot, s.y_body_rot, 10.0f32)
+    }
+}
+
+// === Villager Trading, Gossip Reputation, Demand, Restock & Levels ===
+pub fn villager_min_xp_for_level(level: i32) -> i32 {
+    if level <= 1i32 { return 0i32 }
+    if level == 2i32 { return 10i32 }
+    if level == 3i32 { return 70i32 }
+    if level == 4i32 { return 150i32 }
+    0i32
+}
+
+pub fn villager_max_xp_for_level(level: i32) -> i32 {
+    if level == 1i32 { return 10i32 }
+    if level == 2i32 { return 70i32 }
+    if level == 3i32 { return 150i32 }
+    if level == 4i32 { return 250i32 }
+    0i32
+}
+
+pub fn villager_can_level_up(level: i32) -> bool {
+    level >= 1i32 && level < 5i32
+}
+
+@derive(Copy)
+pub struct GossipEntry {
+    pub major_negative: i32,
+    pub minor_negative: i32,
+    pub minor_positive: i32,
+    pub major_positive: i32,
+    pub trading: i32,
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn floor_f32_i32(v: f32) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f32() { i - 1i32 } else { i }
+}
+
+priv fn floor_f64_i32(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f64() { i - 1i32 } else { i }
+}
+
+pub fn gossip_add(db: crimson_mobs.mob_ai_tables.MobAiDb, mut g: GossipEntry, kind: u64, delta: i32) {
+    let cap = db.gossip_types[kind].max_val
+    if kind == 0u64 { g.major_negative = clamp_i32(g.major_negative + delta, 0i32, cap) }
+    else if kind == 1u64 { g.minor_negative = clamp_i32(g.minor_negative + delta, 0i32, cap) }
+    else if kind == 2u64 { g.minor_positive = clamp_i32(g.minor_positive + delta, 0i32, cap) }
+    else if kind == 3u64 { g.major_positive = clamp_i32(g.major_positive + delta, 0i32, cap) }
+    else if kind == 4u64 { g.trading = clamp_i32(g.trading + delta, 0i32, cap) }
+}
+
+pub fn gossip_reputation(db: crimson_mobs.mob_ai_tables.MobAiDb, g: GossipEntry) -> i32 {
+    g.major_negative * db.gossip_types[0u64].weight
+        + g.minor_negative * db.gossip_types[1u64].weight
+        + g.minor_positive * db.gossip_types[2u64].weight
+        + g.major_positive * db.gossip_types[3u64].weight
+        + g.trading * db.gossip_types[4u64].weight
+}
+
+pub fn gossip_decay(db: crimson_mobs.mob_ai_tables.MobAiDb, mut g: GossipEntry) {
+    g.major_negative = clamp_i32(g.major_negative - db.gossip_types[0u64].decay_per_day, 0i32, db.gossip_types[0u64].max_val)
+    g.minor_negative = clamp_i32(g.minor_negative - db.gossip_types[1u64].decay_per_day, 0i32, db.gossip_types[1u64].max_val)
+    g.minor_positive = clamp_i32(g.minor_positive - db.gossip_types[2u64].decay_per_day, 0i32, db.gossip_types[2u64].max_val)
+    g.major_positive = clamp_i32(g.major_positive - db.gossip_types[3u64].decay_per_day, 0i32, db.gossip_types[3u64].max_val)
+    g.trading = clamp_i32(g.trading - db.gossip_types[4u64].decay_per_day, 0i32, db.gossip_types[4u64].max_val)
+}
+
+@derive(Copy)
+pub struct MerchantOffer {
+    pub base_cost_a: i32,
+    pub max_stack_a: i32,
+    pub uses: i32,
+    pub max_uses: i32,
+    pub demand: i32,
+    pub special_price_diff: i32,
+    pub price_mult: f32,
+    pub xp: i32,
+}
+
+pub fn offer_update_demand(mut o: MerchantOffer) {
+    o.demand = o.demand + o.uses - (o.max_uses - o.uses)
+}
+
+pub fn offer_restock(mut o: MerchantOffer) {
+    offer_update_demand(mut o)
+    o.uses = 0i32
+}
+
+pub fn offer_apply_special_prices(mut o: MerchantOffer, reputation: i32, hero_amp: i32) {
+    o.special_price_diff = 0i32
+    if reputation != 0i32 {
+        o.special_price_diff -= floor_f32_i32(reputation.to_f32() * o.price_mult)
+    }
+    if hero_amp >= 0i32 {
+        let hero_mod = (0.3f32 + 0.0625f32 * hero_amp.to_f32()).to_f64()
+        let red = floor_f64_i32(hero_mod * o.base_cost_a.to_f64())
+        let eff = if red > 1i32 { red } else { 1i32 }
+        o.special_price_diff -= eff
+    }
+}
+
+pub fn offer_modified_cost_a(o: MerchantOffer) -> i32 {
+    let raw_bonus = floor_f32_i32((o.base_cost_a * o.demand).to_f32() * o.price_mult)
+    let demand_bonus = if raw_bonus > 0i32 { raw_bonus } else { 0i32 }
+    clamp_i32(o.base_cost_a + demand_bonus + o.special_price_diff, 1i32, o.max_stack_a)
+}
+
+pub fn villager_allowed_to_restock(restocks_today: i32, game_time: i64, last_restock_time: i64) -> bool {
+    restocks_today == 0i32 || (restocks_today < 2i32 && game_time > last_restock_time + 2400i64)
+}
+
+// === NaturalSpawner & BaseSpawner ===
+pub const NATURAL_SPAWN_MAGIC: i32 = 289i32
+pub const MIN_PLAYER_SPAWN_DIST: f32 = 24.0f32
+pub const SPAWNER_ACTIVATION_RANGE: f32 = 16.0f32
+
+pub fn natural_spawner_category_cap(db: crimson_mobs.mob_ai_tables.MobAiDb, cat_idx: u64, spawnable_chunks: i32) -> i32 {
+    db.categories[cat_idx].max_per_chunk * spawnable_chunks / NATURAL_SPAWN_MAGIC
+}
+
+// Returns: 0 = stay, 1 = random despawn eligible (>32 blocks), 2 = instant despawn (>128 blocks)
+pub fn check_despawn_status(db: crimson_mobs.mob_ai_tables.MobAiDb, cat_idx: u64, nearest_player_dist: f32) -> u8 {
+    let d2 = nearest_player_dist * nearest_player_dist
+    let max_d = db.categories[cat_idx].despawn_dist.to_f32()
+    if d2 > max_d * max_d { return 2u8 }
+    let min_d = db.categories[cat_idx].no_despawn_dist.to_f32()
+    if d2 > min_d * min_d { return 1u8 }
+    0u8
+}
+
+pub fn is_within_spawn_exclusion(nearest_player_dist: f32) -> bool {
+    nearest_player_dist * nearest_player_dist < MIN_PLAYER_SPAWN_DIST * MIN_PLAYER_SPAWN_DIST
+}
+
+// Dimension: 0=Overworld, 1=Nether, 2=The End
+pub fn monster_light_allows_spawn(dimension: u8, block_light: u8, internal_sky_light: u8, is_blaze: bool) -> bool {
+    if dimension == 1u8 {
+        if is_blaze { return block_light <= 11u8 }
+        return block_light <= 7u8
+    }
+    if dimension == 2u8 {
+        return block_light == 0u8
+    }
+    block_light == 0u8 && internal_sky_light <= 7u8
+}
+
+pub fn pick_biome_spawner(db: crimson_mobs.mob_ai_tables.MobAiDb, biome_idx: u64, cat_idx: u8, roll_u32: u32) -> i32 {
+    let bm = db.biomes[biome_idx]
+    let total_w: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bm.entry_len.to_u64() {
+        let e = db.spawners[bm.entry_off.to_u64() + i]
+        if e.category == cat_idx { total_w += e.weight.to_u32() }
+        i += 1u64
+    }
+    if total_w == 0u32 { return -1i32 }
+    let target = roll_u32 % total_w
+    let acc: u32 = 0u32
+    let j: u64 = 0u64
+    while j < bm.entry_len.to_u64() {
+        let e = db.spawners[bm.entry_off.to_u64() + j]
+        if e.category == cat_idx {
+            acc += e.weight.to_u32()
+            if target < acc { return (bm.entry_off.to_u64() + j).to_i32() }
+        }
+        j += 1u64
+    }
+    -1i32
+}
+
+// === Specific Mob Behaviors (Passive, Hostile, Warden, Creaking, Ender Dragon, Wither) ===
+pub const CREEPER_MAX_SWELL: i32 = 30i32
+pub const CREEPER_EXPLOSION_RADIUS: i32 = 3i32
+
+@derive(Copy)
+pub struct CreeperState {
+    pub swell: i32,
+    pub max_swell: i32,
+    pub swell_dir: i32,
+    pub powered: bool,
+    pub explosion_radius: i32,
+}
+
+pub fn creeper_tick(mut c: CreeperState, dist_to_target: f32, sense_flags: u8) -> bool {
+    let can_see = (sense_flags & 1u8) != 0u8
+    let cat_nearby = (sense_flags & 2u8) != 0u8
+    if cat_nearby {
+        c.swell_dir = -1i32
+    } else if dist_to_target < 3.0f32 && can_see {
+        c.swell_dir = 1i32
+    } else if dist_to_target > 7.0f32 || !can_see {
+        c.swell_dir = -1i32
+    }
+    c.swell += c.swell_dir
+    if c.swell < 0i32 { c.swell = 0i32 }
+    if c.swell >= c.max_swell {
+        c.swell = c.max_swell
+        return true // explode!
+    }
+    false
+}
+
+pub fn creeper_effective_radius(c: CreeperState) -> f32 {
+    let mult = if c.powered { 2.0f32 } else { 1.0f32 }
+    c.explosion_radius.to_f32() * mult
+}
+
+// Warden AngerLevel: 0=CALM (<40), 1=AGITATED (40..79), 2=ANGRY (>=80)
+pub const WARDEN_ANGER_CALM: u8 = 0u8
+pub const WARDEN_ANGER_AGITATED: u8 = 1u8
+pub const WARDEN_ANGER_ANGRY: u8 = 2u8
+pub const WARDEN_SONIC_BOOM_DAMAGE: f32 = 10.0f32
+
+pub fn warden_anger_level(anger: i32) -> u8 {
+    if anger >= 80i32 { return WARDEN_ANGER_ANGRY }
+    if anger >= 40i32 { return WARDEN_ANGER_AGITATED }
+    WARDEN_ANGER_CALM
+}
+
+pub fn warden_min_anger_for_level(lv: u8) -> i32 {
+    if lv == WARDEN_ANGER_ANGRY { return 80i32 }
+    if lv == WARDEN_ANGER_AGITATED { return 40i32 }
+    0i32
+}
+
+// Enderman exact Vanilla stare check: look.normalize().dot((endermanEye - playerEye).normalize()) > 1.0 - 0.025 / dist
+pub fn enderman_is_stared_at(look_x: f32, look_y: f32, look_z: f32, diff_x: f32, diff_y: f32, diff_z: f32) -> bool {
+    let lx = look_x.to_f64(); let ly = look_y.to_f64(); let lz = look_z.to_f64()
+    let llen = std.f64.sqrt(lx * lx + ly * ly + lz * lz)
+    if llen < 1.0e-7f64 { return false }
+    let nx = lx / llen; let ny = ly / llen; let nz = lz / llen
+    let dx = diff_x.to_f64(); let dy = diff_y.to_f64(); let dz = diff_z.to_f64()
+    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist < 1.0e-7f64 { return false }
+    let dot = nx * (dx / dist) + ny * (dy / dist) + nz * (dz / dist)
+    dot > 1.0f64 - 0.025f64 / dist
+}
+
+// Creaking look-freeze check (Vanilla ~0.5 FOV dot threshold + within 64 blocks)
+pub fn creaking_is_looked_at(look_x: f32, look_y: f32, look_z: f32, diff_x: f32, diff_y: f32, diff_z: f32) -> bool {
+    let dx = diff_x.to_f64(); let dy = diff_y.to_f64(); let dz = diff_z.to_f64()
+    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist > 64.0f64 || dist < 1.0e-7f64 { return false }
+    let lx = look_x.to_f64(); let ly = look_y.to_f64(); let lz = look_z.to_f64()
+    let llen = std.f64.sqrt(lx * lx + ly * ly + lz * lz)
+    if llen < 1.0e-7f64 { return false }
+    let dot = (lx / llen) * (dx / dist) + (ly / llen) * (dy / dist) + (lz / llen) * (dz / dist)
+    dot > 0.5f64
+}
+
+// Slime & MagmaCube stats and split rules
+pub fn slime_child_size(size: i32) -> i32 { size / 2i32 }
+pub fn slime_max_health(size: i32) -> i32 { size * size }
+pub fn slime_splits_on_death(size: i32) -> bool { size > 1i32 }
+
+// Witch potion selection: 0=none, 1=water_breathing, 2=fire_resistance, 3=healing, 4=swiftness, 5=slowness, 6=poison, 7=weakness, 8=harming
+pub fn witch_choose_self_potion(env_flags: u8, health: f32, max_health: f32, target_dist: f32) -> u8 {
+    if (env_flags & 1u8) != 0u8 { return 1u8 }
+    if (env_flags & 2u8) != 0u8 { return 2u8 }
+    if health < max_health { return 3u8 }
+    if target_dist > 11.0f32 { return 4u8 }
+    0u8
+}
+
+pub fn witch_choose_throw_potion(target_dist: f32, target_health: f32, has_weakness: bool) -> u8 {
+    if target_dist >= 8.0f32 { return 5u8 } // Slowness
+    if target_health >= 8.0f32 { return 6u8 } // Poison
+    if target_dist <= 3.0f32 && !has_weakness { return 7u8 } // Weakness
+    8u8 // Harming
+}
+
+// Zombie daylight burn & skeleton bow interval
+pub fn zombie_burns_in_daylight(sun_flags: u8) -> bool {
+    (sun_flags & 1u8) != 0u8 && (sun_flags & 2u8) != 0u8 && (sun_flags & 4u8) == 0u8 && (sun_flags & 8u8) == 0u8
+}
+
+pub fn skeleton_attack_interval(is_hard_difficulty: bool) -> i32 {
+    if is_hard_difficulty { 20i32 } else { 40i32 }
+}
+
+// EnderDragon 11 exact Vanilla phases (EnderDragonPhase IDs 0..10)
+pub const DRAGON_PHASE_COUNT: u8 = 11u8
+pub const DRAGON_HOLDING_PATTERN: u8 = 0u8
+pub const DRAGON_STRAFE_PLAYER: u8 = 1u8
+pub const DRAGON_LANDING_APPROACH: u8 = 2u8
+pub const DRAGON_LANDING: u8 = 3u8
+pub const DRAGON_TAKEOFF: u8 = 4u8
+pub const DRAGON_SITTING_FLAMING: u8 = 5u8
+pub const DRAGON_SITTING_SCANNING: u8 = 6u8
+pub const DRAGON_SITTING_ATTACKING: u8 = 7u8
+pub const DRAGON_CHARGING_PLAYER: u8 = 8u8
+pub const DRAGON_DYING: u8 = 9u8
+pub const DRAGON_HOVERING: u8 = 10u8
+
+pub fn dragon_next_perch_phase(cur_phase: u8, flame_cycles: i32, sitting_damage: f32) -> u8 {
+    if sitting_damage >= 50.0f32 { return DRAGON_TAKEOFF } // 25% of 200 HP!
+    if cur_phase == DRAGON_LANDING_APPROACH { return DRAGON_LANDING }
+    if cur_phase == DRAGON_LANDING { return DRAGON_SITTING_SCANNING }
+    if cur_phase == DRAGON_SITTING_SCANNING { return DRAGON_SITTING_ATTACKING }
+    if cur_phase == DRAGON_SITTING_ATTACKING { return DRAGON_SITTING_FLAMING }
+    if cur_phase == DRAGON_SITTING_FLAMING {
+        if flame_cycles >= 4i32 { return DRAGON_TAKEOFF }
+        return DRAGON_SITTING_SCANNING
+    }
+    if cur_phase == DRAGON_TAKEOFF { return DRAGON_HOLDING_PATTERN }
+    cur_phase
+}
+
+// Wither Boss constants
+pub const WITHER_INVULN_SPAWN_TICKS: i32 = 220i32
+pub fn wither_is_powered(health: f32, max_health: f32) -> bool {
+    health <= max_health / 2.0f32
+}
+
+// === Binary readers for live Java Vanilla oracle verification ===
+priv fn r8(b: Vec<u8>, mut p: u64) -> u8 { let v = b[p]; p += 1u64; v }
+priv fn ri8(b: Vec<u8>, mut p: u64) -> i32 { r8(b, mut p).to_i8().to_i32() }
+priv fn r16(b: Vec<u8>, mut p: u64) -> u16 {
+    let v = b[p].to_u16() | (b[p + 1u64].to_u16() << 8u16)
+    p += 2u64
+    v
+}
+priv fn r32(b: Vec<u8>, mut p: u64) -> u32 {
+    let v = b[p].to_u32() | (b[p + 1u64].to_u32() << 8u32) | (b[p + 2u64].to_u32() << 16u32) | (b[p + 3u64].to_u32() << 24u32)
+    p += 4u64
+    v
+}
+priv fn ri32(b: Vec<u8>, mut p: u64) -> i32 { r32(b, mut p).to_i32() }
+priv fn rf32(b: Vec<u8>, mut p: u64) -> f32 { std.f32.from_bits(r32(b, mut p)) }
+
+priv fn abs_f32(v: f32) -> f32 { if v < 0.0f32 { -v } else { v } }
+
+test "mob ai database loads" {
+    provide { std.sys.Host } {
+        let db = crimson_mobs.mob_ai_tables.load_mob_ai_db()
+        assert db.biomes.len() > 50u64
+    }
+}

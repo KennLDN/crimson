@@ -1,0 +1,2366 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.worldgen_pipeline
+
+// 100% Vanilla MC 26.4.1 3-Stage Chunk Pipeline:
+//   Stage 1: Terrain (Overworld / Nether / End 3D density + Beardifier + Biomes + Carvers + Aquifers + MaterialRules)
+//   Stage 2: Structures (ALL 28 Jigsaw + ALL 15 Classic) + ALL 57 Features via Region3x3 (steps 0..10)
+//   Stage 3: Exact BFS Sky+Block Lighting + wire packet serialization
+
+// ---- Cached Structure Start (Jigsaw or Classic) ----
+pub struct ClassicStart {
+    pub valid: bool,
+    pub struct_id: i32,
+    pub kind: i32, // 1=buried_treasure, 2=swamp_hut, 3=desert_pyramid, 4=jungle_temple, 5=igloo,
+                   // 6=shipwreck, 7=ocean_ruin, 8=ruined_portal, 9=nether_fossil, 10=end_city,
+                   // 11=woodland_mansion, 12=mineshaft, 13=fortress, 14=stronghold, 15=ocean_monument
+    pub step: i32,
+    pub terrain_adapt: i32,
+    pub cx: i32,
+    pub cz: i32,
+    pub bb: crimson.struct_placement.BoundingBox,
+    pub bt: Option<crimson_structures_classic.BuriedTreasurePiece>,
+    pub sh_hut: Option<crimson_structures_classic.SwampHutPiece>,
+    pub dp: Option<crimson_structures_classic.DesertPyramidPiece>,
+    pub jt: Option<crimson_structures_classic.JungleTemplePiece>,
+    pub igloos: Vec<crimson_structures_classic.IglooPiece>,
+    pub ship: Option<crimson_structures_classic.ShipwreckPiece>,
+    pub oruins: Vec<crimson_structures_classic.OceanRuinPiece>,
+    pub rp: Option<crimson_structures_classic.RuinedPortalPiece>,
+    pub nf: Option<crimson_structures_classic.NetherFossilPiece>,
+    pub end_city: Vec<crimson_structures_classic.EndCityPiece>,
+    pub mansion: Vec<crimson_structures_classic.MansionPiece>,
+    pub mineshaft: Option<crimson_structures_classic.MineshaftData>,
+    pub fortress: Vec<crimson_structures_classic.FortressPiece>,
+    pub stronghold: Vec<crimson_structures_classic.StrongholdPiece>,
+    pub monument: Option<crimson_structures_classic.OceanMonumentData>,
+}
+
+pub struct ChunkStarts {
+    pub jigsaw: Vec<crimson.struct_jigsaw.JigsawStart>,
+    pub classic: Vec<ClassicStart>,
+}
+
+pub struct WorldgenPipeline {
+    pub seed: u64,
+    pub fctx: crimson.feat_core.FeatCtx,
+    pub sctx: crimson.struct_placement.StructWorldCtx,
+    pub classic_tbl: crimson_structures_classic.ClassicStateTables,
+    pub classic_lib: crimson_structures_classic.TemplateLibrary,
+    pub ow_starts: Map<i64, ChunkStarts>,
+    pub ne_starts: Map<i64, ChunkStarts>,
+    pub en_starts: Map<i64, ChunkStarts>,
+    pub ow_starts_done: Set<i64>,
+    pub ne_starts_done: Set<i64>,
+    pub en_starts_done: Set<i64>,
+    pub reg_blocks: Vec<u16>,
+    pub reg_biomes: Vec<u16>,
+    pub reg_hmaps: Vec<i32>,
+    pub reg_primed: Vec<u8>,
+}
+
+priv fn read_file_vec(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    let _ = try { std.sys.Fs.read_into(path, mut raw)? } catch { _ => { assert false } }
+    let v = raw.view_of()
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(v[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn load_classic_tables_pair() -> (crimson_structures_classic.ClassicStateTables, crimson_structures_classic.TemplateLibrary) needs { std.sys.Fs } {
+    let ctbl_raw = read_file_vec("data/classic_state_tables.bin")
+    let clib_raw = read_file_vec("data/classic_templates.bin")
+    (crimson_structures_classic.load_state_tables(ctbl_raw), crimson_structures_classic.load_template_library(clib_raw))
+}
+
+priv fn load_feat_ctx_files() -> crimson.feat_core.FeatCtx needs { std.sys.Fs } {
+    let ft = crimson.feat_tables.FeatTables.load("data/feat_data.bin")
+    let bt_f = crimson.wg_biomes.BiomeTables.load("data/wg_rtree.bin")
+    crimson.feat_core.FeatCtx.new(move ft, move bt_f)
+}
+
+priv fn load_struct_ctx_files(seed: u64, level_type: u8) -> crimson.struct_placement.StructWorldCtx needs { std.sys.Fs } {
+    let st = crimson.struct_tables.StructTables.load("data/struct_data.bin")
+    let bt_s = crimson.wg_biomes.BiomeTables.load("data/wg_rtree.bin")
+    crimson.struct_placement.StructWorldCtx.new_with_type(seed.to_i64(), level_type, move st, move bt_s)
+}
+
+pub fn WorldgenPipeline.new(seed: u64) -> WorldgenPipeline needs { std.sys.Fs } {
+    WorldgenPipeline.new_with_type(seed, crimson.wg_density.LEVEL_NORMAL)
+}
+
+pub fn WorldgenPipeline.new_with_type(seed: u64, level_type: u8) -> WorldgenPipeline needs { std.sys.Fs } {
+    let fctx = load_feat_ctx_files()
+    let sctx = load_struct_ctx_files(seed, level_type)
+    let (ctbl, clib) = load_classic_tables_pair()
+    WorldgenPipeline {
+        seed: seed,
+        fctx: move fctx,
+        sctx: move sctx,
+        classic_tbl: move ctbl,
+        classic_lib: move clib,
+        ow_starts: Map.new(),
+        ne_starts: Map.new(),
+        en_starts: Map.new(),
+        ow_starts_done: Set.new(),
+        ne_starts_done: Set.new(),
+        en_starts_done: Set.new(),
+        reg_blocks: [],
+        reg_biomes: [],
+        reg_hmaps: [],
+        reg_primed: [],
+    }
+}
+
+pub fn WorldgenPipeline.new_parallel(seed: u64) -> WorldgenPipeline needs { std.sys.Fs, std.tasks.Tasks } {
+    WorldgenPipeline.new_parallel_with_type(seed, crimson.wg_density.LEVEL_NORMAL)
+}
+
+pub fn WorldgenPipeline.new_parallel_with_type(seed: u64, level_type: u8) -> WorldgenPipeline needs { std.sys.Fs, std.tasks.Tasks } {
+    let fctx_opt: Option<crimson.feat_core.FeatCtx> = .None
+    let sctx_opt: Option<crimson.struct_placement.StructWorldCtx> = .None
+    let cl_opt: Option<(crimson_structures_classic.ClassicStateTables, crimson_structures_classic.TemplateLibrary)> = .None
+    scope(max_concurrency = 3) {
+        let t_f = fork { load_feat_ctx_files() }
+        let t_s = fork { load_struct_ctx_files(seed, level_type) }
+        let t_c = fork { load_classic_tables_pair() }
+        fctx_opt = .Some(std.tasks.Task.join_ok(move t_f))
+        sctx_opt = .Some(std.tasks.Task.join_ok(move t_s))
+        cl_opt = .Some(std.tasks.Task.join_ok(move t_c))
+    }
+    let .Some(fctx) = move fctx_opt else { assert false }
+    let .Some(sctx) = move sctx_opt else { assert false }
+    let .Some((ctbl, clib)) = move cl_opt else { assert false }
+    WorldgenPipeline {
+        seed: seed,
+        fctx: move fctx,
+        sctx: move sctx,
+        classic_tbl: move ctbl,
+        classic_lib: move clib,
+        ow_starts: Map.new(),
+        ne_starts: Map.new(),
+        en_starts: Map.new(),
+        ow_starts_done: Set.new(),
+        ne_starts_done: Set.new(),
+        en_starts_done: Set.new(),
+        reg_blocks: [],
+        reg_biomes: [],
+        reg_hmaps: [],
+        reg_primed: [],
+    }
+}
+
+priv fn cbb_to_bb(b: crimson_structures_classic.BBox) -> crimson.struct_placement.BoundingBox {
+    crimson.struct_placement.BoundingBox.new(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z)
+}
+
+priv fn empty_classic_start(struct_id: i32, kind: i32, step: i32, ta: i32, cx: i32, cz: i32) -> ClassicStart {
+    ClassicStart {
+        valid: false,
+        struct_id: struct_id,
+        kind: kind,
+        step: step,
+        terrain_adapt: ta,
+        cx: cx,
+        cz: cz,
+        bb: crimson.struct_placement.BoundingBox.new(0, 0, 0, 0, 0, 0),
+        bt: .None,
+        sh_hut: .None,
+        dp: .None,
+        jt: .None,
+        igloos: Vec.new(),
+        ship: .None,
+        oruins: Vec.new(),
+        rp: .None,
+        nf: .None,
+        end_city: Vec.new(),
+        mansion: Vec.new(),
+        mineshaft: .None,
+        fortress: Vec.new(),
+        stronghold: Vec.new(),
+        monument: .None,
+    }
+}
+
+priv fn classify_classic_name(nm: str) -> i32 {
+    if nm == "minecraft:buried_treasure" { return 1 }
+    if nm == "minecraft:swamp_hut" { return 2 }
+    if nm == "minecraft:desert_pyramid" { return 3 }
+    if nm == "minecraft:jungle_pyramid" { return 4 }
+    if nm == "minecraft:igloo" { return 5 }
+    if nm == "minecraft:shipwreck" || nm == "minecraft:shipwreck_beached" { return 6 }
+    if nm == "minecraft:ocean_ruin_cold" || nm == "minecraft:ocean_ruin_warm" { return 7 }
+    if nm == "minecraft:ruined_portal" || nm == "minecraft:ruined_portal_desert"
+        || nm == "minecraft:ruined_portal_jungle" || nm == "minecraft:ruined_portal_mountain"
+        || nm == "minecraft:ruined_portal_nether" || nm == "minecraft:ruined_portal_ocean"
+        || nm == "minecraft:ruined_portal_swamp" { return 8 }
+    if nm == "minecraft:nether_fossil" { return 9 }
+    if nm == "minecraft:end_city" { return 10 }
+    if nm == "minecraft:mansion" { return 11 }
+    if nm == "minecraft:mineshaft" || nm == "minecraft:mineshaft_mesa" { return 12 }
+    if nm == "minecraft:fortress" { return 13 }
+    if nm == "minecraft:stronghold" { return 14 }
+    if nm == "minecraft:monument" { return 15 }
+    0
+}
+
+priv fn generate_classic_start(
+    mut wp: WorldgenPipeline,
+    dim: i32,
+    struct_id: i32,
+    cx: i32,
+    cz: i32,
+) -> ClassicStart {
+    let nm = wp.sctx.st.struct_names[struct_id.to_u64()]
+    let sb = (struct_id * 20).to_u64()
+    let step = wp.sctx.st.structs[sb + 5u64]
+    let ta = wp.sctx.st.structs[sb + 6u64]
+    let kind = classify_classic_name(nm)
+    let cs = empty_classic_start(struct_id, kind, step, ta, cx, cz)
+    if kind == 0 { return cs }
+
+    let bx = cx << 4
+    let bz = cz << 4
+    let r = crimson_structures_classic.rng_set_large_feature_seed(wp.seed.to_i64(), cx, cz)
+
+    // Biome validation at structure center (Vanilla Structure.findValidGenerationPoint)
+    // Note: kind 8 (RuinedPortal), 9 (NetherFossil), 10 (EndCity), 13 (Fortress) validate exact stub pos below.
+    let min_y = if dim == 0 { -64 } else { 0 }
+    let max_y = if dim == 0 { 319 } else if dim == 2 { 255 } else { 127 }
+    if kind != 8 && kind != 9 && kind != 10 && kind != 13 {
+        let check_x = bx + 8
+        let check_z = bz + 8
+        if !wp.sctx.could_structure_exist_in_column(dim, struct_id, check_x, check_z, min_y, max_y) {
+            return cs
+        }
+    }
+
+    if kind == 1 {
+        let p = crimson_structures_classic.buried_treasure_new(bx + 9, 90, bz + 9)
+        cs.bb = cbb_to_bb(p.bb)
+        cs.bt = .Some(p)
+        cs.valid = true
+    } else if kind == 2 {
+        let p = crimson_structures_classic.swamp_hut_new(mut r, bx, bz)
+        cs.bb = cbb_to_bb(p.sc.pc.bb)
+        cs.sh_hut = .Some(p)
+        cs.valid = true
+    } else if kind == 3 {
+        let p = crimson_structures_classic.desert_pyramid_new(mut r, bx, bz)
+        cs.bb = cbb_to_bb(p.sc.pc.bb)
+        cs.dp = .Some(p)
+        cs.valid = true
+    } else if kind == 4 {
+        let p = crimson_structures_classic.jungle_temple_new(mut r, bx, bz)
+        cs.bb = cbb_to_bb(p.sc.pc.bb)
+        cs.jt = .Some(p)
+        cs.valid = true
+    } else if kind == 5 {
+        let rot = crimson_structures_classic.rot_random(mut r)
+        let y = wp.sctx.get_first_free_height(dim, bx, bz, 0)
+        let pcs = crimson_structures_classic.igloo_add_pieces(wp.classic_lib, bx, y, bz, rot, mut r)
+        if pcs.len() > 0u64 {
+            let obb = cbb_to_bb(pcs[0u64].bb)
+            let i: u64 = 1u64
+            while i < pcs.len() { obb.encapsulate_box(cbb_to_bb(pcs[i].bb)); i += 1u64 }
+            cs.bb = obb
+            cs.igloos = pcs
+            cs.valid = true
+        }
+    } else if kind == 6 {
+        let rot = crimson_structures_classic.rot_random(mut r)
+        let is_beached = nm == "minecraft:shipwreck_beached"
+        let y = if is_beached {
+            wp.sctx.get_first_free_height(dim, bx, bz, 0)
+        } else {
+            wp.sctx.get_first_free_height(dim, bx, bz, 2)
+        }
+        let p = crimson_structures_classic.shipwreck_add_piece(wp.classic_lib, bx, y, bz, rot, mut r, is_beached)
+        cs.bb = cbb_to_bb(p.bb)
+        cs.ship = .Some(p)
+        cs.valid = true
+    } else if kind == 7 {
+        let rot = crimson_structures_classic.rot_random(mut r)
+        let is_cold = nm == "minecraft:ocean_ruin_cold"
+        let y = wp.sctx.get_first_free_height(dim, bx, bz, 2)
+        let pcs = crimson_structures_classic.ocean_ruin_add_pieces(wp.classic_lib, bx, y, bz, rot, mut r, is_cold, 0.3f32, 0.9f32)
+        if pcs.len() > 0u64 {
+            let obb = cbb_to_bb(pcs[0u64].bb)
+            let i: u64 = 1u64
+            while i < pcs.len() { obb.encapsulate_box(cbb_to_bb(pcs[i].bb)); i += 1u64 }
+            cs.bb = obb
+            cs.oruins = pcs
+            cs.valid = true
+        }
+    } else if kind == 8 {
+        // Exact Vanilla MC 26.4.1 RuinedPortalStructure.findGenerationPoint
+        let is_nether = nm == "minecraft:ruined_portal_nether"
+        let is_ocean = nm == "minecraft:ruined_portal_ocean"
+        let is_jungle = nm == "minecraft:ruined_portal_jungle"
+        let is_swamp = nm == "minecraft:ruined_portal_swamp"
+        let is_desert = nm == "minecraft:ruined_portal_desert"
+        let is_mtn = nm == "minecraft:ruined_portal_mountain"
+        // Quick column check: ruined_portal_nether only in dim==1, others only in dim==0
+        if (is_nether && dim != 1) || (!is_nether && dim != 0) {
+            return cs
+        }
+        // Step 1: Choose Setup (standard & mountain have 2 equal-weight setups: [0.5, 0.5])
+        let vp: u8 = 0u8
+        let air_pocket_prob: f32 = 0.0f32
+        let mossiness: f32 = 0.2f32
+        let overgrown = false
+        let vines = false
+        let can_be_cold = false
+        let replace_blackstone = false
+        if is_nether {
+            vp = 5u8 // VP_IN_NETHER
+            air_pocket_prob = 0.0f32
+            mossiness = 0.0f32
+            replace_blackstone = true
+        } else if is_desert {
+            vp = 1u8 // VP_PARTLY_BURIED
+            air_pocket_prob = 0.0f32
+            mossiness = 0.0f32
+        } else if is_jungle {
+            vp = 0u8 // VP_ON_LAND_SURFACE
+            air_pocket_prob = 0.0f32
+            mossiness = 0.8f32
+            overgrown = true
+            vines = true
+        } else if is_ocean {
+            vp = 2u8 // VP_ON_OCEAN_FLOOR
+            air_pocket_prob = 0.0f32
+            mossiness = 0.8f32
+            can_be_cold = true
+        } else if is_swamp {
+            vp = 2u8 // VP_ON_OCEAN_FLOOR
+            air_pocket_prob = 0.0f32
+            mossiness = 0.5f32
+            vines = true
+        } else if is_mtn {
+            let pick = crimson_structures_classic.rng_next_float(mut r)
+            if pick < 0.5f32 {
+                vp = 3u8 // VP_IN_MOUNTAIN
+                air_pocket_prob = 1.0f32
+            } else {
+                vp = 0u8 // VP_ON_LAND_SURFACE
+                air_pocket_prob = 0.0f32
+            }
+            mossiness = 0.2f32
+            can_be_cold = true
+        } else {
+            // standard ruined_portal
+            let pick = crimson_structures_classic.rng_next_float(mut r)
+            if pick < 0.5f32 {
+                vp = 4u8 // VP_UNDERGROUND
+                air_pocket_prob = 1.0f32
+            } else {
+                vp = 0u8 // VP_ON_LAND_SURFACE
+                air_pocket_prob = 0.0f32
+            }
+            mossiness = 0.2f32
+            can_be_cold = true
+        }
+        // Step 2: sample(random, air_pocket_prob)
+        let air_pocket = if air_pocket_prob == 0.0f32 {
+            false
+        } else if air_pocket_prob == 1.0f32 {
+            true
+        } else {
+            crimson_structures_classic.rng_next_float(mut r) < air_pocket_prob
+        }
+        // Step 3: giant vs regular template
+        let giant = crimson_structures_classic.rng_next_float(mut r) < 0.05f32
+        let tpl_name = if giant {
+            let gi = crimson_structures_classic.rng_next_int(mut r, 3)
+            if gi == 0 { "minecraft:ruined_portal/giant_portal_1" }
+            else if gi == 1 { "minecraft:ruined_portal/giant_portal_2" }
+            else { "minecraft:ruined_portal/giant_portal_3" }
+        } else {
+            let si = crimson_structures_classic.rng_next_int(mut r, 10)
+            if si == 0 { "minecraft:ruined_portal/portal_1" }
+            else if si == 1 { "minecraft:ruined_portal/portal_2" }
+            else if si == 2 { "minecraft:ruined_portal/portal_3" }
+            else if si == 3 { "minecraft:ruined_portal/portal_4" }
+            else if si == 4 { "minecraft:ruined_portal/portal_5" }
+            else if si == 5 { "minecraft:ruined_portal/portal_6" }
+            else if si == 6 { "minecraft:ruined_portal/portal_7" }
+            else if si == 7 { "minecraft:ruined_portal/portal_8" }
+            else if si == 8 { "minecraft:ruined_portal/portal_9" }
+            else { "minecraft:ruined_portal/portal_10" }
+        }
+        // Step 4: rotation then mirror
+        let rot = crimson_structures_classic.rot_random(mut r)
+        let mir: u8 = if crimson_structures_classic.rng_next_float(mut r) < 0.5f32 { 0u8 } else { 2u8 }
+        // Step 5: Compute boundingBox at basePosition (bx, 0, bz) to get center & 4 corners
+        let dummy_props = crimson_structures_classic.RuinedPortalProps {
+            cold: false, mossiness: mossiness, air_pocket: air_pocket,
+            overgrown: overgrown, vines: vines, replace_blackstone: replace_blackstone,
+        }
+        let tmp_p = crimson_structures_classic.ruined_portal_new(wp.classic_lib, tpl_name, bx, 0, bz, rot, mir, vp, dummy_props)
+        let tbb = tmp_p.bb
+        let (bcx, _, bcz) = crimson_structures_classic.bbox_center(tbb)
+        let y_span = crimson_structures_classic.bbox_yspan(tbb)
+        let hm_type = if vp == 2u8 { 2 } else { 0 }
+        let surf_y = wp.sctx.get_first_free_height(dim, bcx, bcz, hm_type) - 1
+        // Step 6: exact findSuitableY
+        let rp_min_y = min_y + 15
+        let new_y: i32 = if vp == 5u8 {
+            if air_pocket {
+                32 + crimson_structures_classic.rng_next_int(mut r, 69)
+            } else if crimson_structures_classic.rng_next_float(mut r) < 0.5f32 {
+                27 + crimson_structures_classic.rng_next_int(mut r, 3)
+            } else {
+                29 + crimson_structures_classic.rng_next_int(mut r, 72)
+            }
+        } else if vp == 3u8 {
+            let max_y_rp = surf_y - y_span
+            if 70 < max_y_rp { 70 + crimson_structures_classic.rng_next_int(mut r, max_y_rp - 70 + 1) } else { max_y_rp }
+        } else if vp == 4u8 {
+            let max_y_rp = surf_y - y_span
+            if rp_min_y < max_y_rp { rp_min_y + crimson_structures_classic.rng_next_int(mut r, max_y_rp - rp_min_y + 1) } else { max_y_rp }
+        } else if vp == 1u8 {
+            surf_y - y_span + 2 + crimson_structures_classic.rng_next_int(mut r, 7)
+        } else {
+            surf_y
+        }
+        let c0 = wp.sctx.get_base_column(dim, tbb.min_x, tbb.min_z)
+        let c1 = wp.sctx.get_base_column(dim, tbb.max_x, tbb.min_z)
+        let c2 = wp.sctx.get_base_column(dim, tbb.min_x, tbb.max_z)
+        let c3 = wp.sctx.get_base_column(dim, tbb.max_x, tbb.max_z)
+        let on_ocean = vp == 2u8
+        let col_h = c0.len().to_i32()
+        let proj_y = new_y
+        while proj_y > rp_min_y {
+            let ci_y = proj_y - min_y
+            let solid_cnt: i32 = 0
+            if ci_y >= 0 && ci_y < col_h {
+                let idx_y = ci_y.to_u64()
+                let s0 = c0[idx_y]; if (on_ocean && s0 == 1u8) || (!on_ocean && s0 != 0u8) { solid_cnt += 1 }
+                let s1 = c1[idx_y]; if (on_ocean && s1 == 1u8) || (!on_ocean && s1 != 0u8) { solid_cnt += 1 }
+                let s2 = c2[idx_y]; if (on_ocean && s2 == 1u8) || (!on_ocean && s2 != 0u8) { solid_cnt += 1 }
+                let s3 = c3[idx_y]; if (on_ocean && s3 == 1u8) || (!on_ocean && s3 != 0u8) { solid_cnt += 1 }
+            }
+            if solid_cnt >= 3 { break }
+            proj_y -= 1
+        }
+        // Step 7: Vanilla Structure.findValidGenerationPoint checks validBiome at stub.position() = (bx, proj_y, bz)
+        let orig_bid = wp.sctx.get_noise_biome(dim, bx >> 2, proj_y >> 2, bz >> 2)
+        if wp.sctx.st.struct_allows_biome(struct_id, orig_bid) {
+            let is_cold = can_be_cold && (orig_bid == 13 || orig_bid == 14 || orig_bid == 16 || orig_bid == 17 || orig_bid == 23 || orig_bid == 35 || orig_bid == 41 || orig_bid == 42 || orig_bid == 44 || orig_bid == 45)
+            let props = crimson_structures_classic.RuinedPortalProps {
+                cold: is_cold,
+                mossiness: mossiness,
+                air_pocket: air_pocket,
+                overgrown: overgrown,
+                vines: vines,
+                replace_blackstone: replace_blackstone,
+            }
+            let p = crimson_structures_classic.ruined_portal_new(wp.classic_lib, tpl_name, bx, proj_y, bz, rot, mir, vp, props)
+            cs.bb = cbb_to_bb(p.bb)
+            cs.rp = .Some(p)
+            cs.valid = true
+        }
+    } else if kind == 9 {
+        // Exact Vanilla MC 26.4.1 NetherFossilStructure.findGenerationPoint
+        let fx = bx + crimson_structures_classic.rng_next_int(mut r, 16)
+        let fz = bz + crimson_structures_classic.rng_next_int(mut r, 16)
+        let sea_lvl: i32 = 32
+        // height = uniform(min_inclusive: absolute 32, max_inclusive: below_top 2 = 125)
+        let fy = 32 + crimson_structures_classic.rng_next_int(mut r, 94)
+        let col = wp.sctx.get_base_column(dim, fx, fz)
+        let col_h = col.len().to_i32()
+        while fy > sea_lvl {
+            fy -= 1
+            if fy >= 0 && fy + 1 < col_h {
+                if col[(fy + 1).to_u64()] == 0u8 && col[fy.to_u64()] == 1u8 {
+                    break
+                }
+            }
+        }
+        if fy > sea_lvl {
+            let fbid = wp.sctx.get_noise_biome(dim, fx >> 2, fy >> 2, fz >> 2)
+            if wp.sctx.st.struct_allows_biome(struct_id, fbid) {
+                let p = crimson_structures_classic.nether_fossil_add_piece(wp.classic_lib, mut r, fx, fy, fz)
+                cs.bb = cbb_to_bb(p.bb)
+                cs.nf = .Some(p)
+                cs.valid = true
+            }
+        }
+    } else if kind == 10 {
+        // Exact Vanilla MC 26.4.1 EndCityStructure.findGenerationPoint
+        let ex = bx + 7
+        let ez = bz + 7
+        if wp.sctx.could_structure_exist_in_column(dim, struct_id, ex, ez, 0, 255) {
+            let rot = crimson_structures_classic.rot_random(mut r)
+            let ey = wp.sctx.get_lowest_y_in_5x5(dim, ex, ez, rot.to_i32())
+            if ey >= 60 {
+                let ebid = wp.sctx.get_noise_biome(dim, ex >> 2, ey >> 2, ez >> 2)
+                if wp.sctx.st.struct_allows_biome(struct_id, ebid) {
+                    let pcs = crimson_structures_classic.end_city_generate(wp.classic_lib, ex, ey, ez, rot, mut r)
+                    if pcs.len() > 0u64 {
+                        let obb = cbb_to_bb(pcs[0u64].bb)
+                        let i: u64 = 1u64
+                        while i < pcs.len() { obb.encapsulate_box(cbb_to_bb(pcs[i].bb)); i += 1u64 }
+                        cs.bb = obb
+                        cs.end_city = pcs
+                        cs.valid = true
+                    }
+                }
+            }
+        }
+    } else if kind == 11 {
+        let rot = crimson_structures_classic.rot_random(mut r)
+        let y = wp.sctx.get_first_free_height(dim, bx + 7, bz + 7, 0)
+        if y >= 60 {
+            let pcs = crimson_structures_classic.woodland_mansion_generate(wp.classic_lib, bx + 7, y, bz + 7, rot, mut r)
+            if pcs.len() > 0u64 {
+                let obb = cbb_to_bb(pcs[0u64].bb)
+                let i: u64 = 1u64
+                while i < pcs.len() { obb.encapsulate_box(cbb_to_bb(pcs[i].bb)); i += 1u64 }
+                cs.bb = obb
+                cs.mansion = pcs
+                cs.valid = true
+            }
+        }
+    } else if kind == 12 {
+        let _ = crimson_structures_classic.rng_next_double(mut r)
+        let is_mesa = nm == "minecraft:mineshaft_mesa"
+        let surf_h = wp.sctx.get_first_free_height(dim, bx + 8, bz + 8, 2)
+        let ms = crimson_structures_classic.mineshaft_generate(cx, cz, is_mesa, 63, -64, surf_h, mut r)
+        if ms.pieces.len() > 0u64 {
+            // Exact Vanilla Structure.findValidGenerationPoint: check biome at stub.position() = (bx+8, 50 + yOffset, bz)
+            // Note room piece starts at min_y=50 before vertical offset dy, so ms.pieces[0].bb.min_y == 50 + yOffset!
+            let stub_y = ms.pieces[0u64].bb.min_y
+            let stub_bid = wp.sctx.get_noise_biome(dim, (bx + 8) >> 2, stub_y >> 2, bz >> 2)
+            if wp.sctx.st.struct_allows_biome(struct_id, stub_bid) {
+                let obb = cbb_to_bb(ms.pieces[0u64].bb)
+                let i: u64 = 1u64
+                while i < ms.pieces.len() { obb.encapsulate_box(cbb_to_bb(ms.pieces[i].bb)); i += 1u64 }
+                cs.bb = obb
+                cs.mineshaft = .Some(ms)
+                cs.valid = true
+            }
+        }
+    } else if kind == 13 {
+        let fbid = wp.sctx.get_noise_biome(dim, bx >> 2, 16, bz >> 2)
+        if !wp.sctx.st.struct_allows_biome(struct_id, fbid) {
+            return cs
+        }
+        let pcs = crimson_structures_classic.nether_fortress_generate(cx, cz, mut r)
+        if pcs.len() > 0u64 {
+            let obb = cbb_to_bb(pcs[0u64].bb)
+            let i: u64 = 1u64
+            while i < pcs.len() { obb.encapsulate_box(cbb_to_bb(pcs[i].bb)); i += 1u64 }
+            cs.bb = obb
+            cs.fortress = pcs
+            cs.valid = true
+        }
+    } else if kind == 14 {
+        let pcs = crimson_structures_classic.stronghold_generate(wp.seed.to_i64(), cx, cz, 63, -64)
+        if pcs.len() > 0u64 {
+            let obb = cbb_to_bb(pcs[0u64].bb)
+            let i: u64 = 1u64
+            while i < pcs.len() { obb.encapsulate_box(cbb_to_bb(pcs[i].bb)); i += 1u64 }
+            cs.bb = obb
+            cs.stronghold = pcs
+            cs.valid = true
+        }
+    } else if kind == 15 {
+        let mon = crimson_structures_classic.ocean_monument_generate(wp.seed.to_i64(), cx, cz)
+        cs.bb = cbb_to_bb(mon.bb)
+        cs.monument = .Some(mon)
+        cs.valid = true
+    }
+    cs
+}
+
+// Compute and cache all structure starts originating at chunk (dim, scx, scz)
+priv fn ensure_chunk_starts(mut wp: WorldgenPipeline, dim: i32, scx: i32, scz: i32) {
+    let key = crimson.chunk.chunk_key(scx, scz)
+    if dim == 0 {
+        if wp.ow_starts_done.contains(key) { return }
+    } else if dim == 1 {
+        if wp.ne_starts_done.contains(key) { return }
+    } else {
+        if wp.en_starts_done.contains(key) { return }
+    }
+
+    let jigs: Vec<crimson.struct_jigsaw.JigsawStart> = Vec.new()
+    let clas: Vec<ClassicStart> = Vec.new()
+    let dim_bit = 1 << dim
+    let n_sets = wp.sctx.st.n_sets
+    let sid: i32 = 0
+    while sid < n_sets {
+        let sbase = (sid * 12).to_u64()
+        let dmask = wp.sctx.st.sets[sbase + 11u64]
+        if wp.sctx.st.set_names[sid.to_u64()] == "minecraft:ruined_portals" { dmask = dmask | 2 }
+        if (dmask & dim_bit) != 0 {
+            if wp.sctx.is_structure_chunk(sid, scx, scz) {
+                let ent_off = wp.sctx.st.sets[sbase + 9u64]
+                let ent_cnt = wp.sctx.st.sets[sbase + 10u64]
+                if ent_cnt == 1 {
+                    let picked_struct = wp.sctx.st.pool_i32[ent_off.to_u64()]
+                    let stype = wp.sctx.st.structs[(picked_struct * 20).to_u64()]
+                    if stype == 0 {
+                        let js = crimson.struct_jigsaw.generate_jigsaw(mut wp.sctx, dim, picked_struct, scx, scz)
+                        if js.valid { jigs.push(move js) }
+                    } else {
+                        let cs = generate_classic_start(mut wp, dim, picked_struct, scx, scz)
+                        if cs.valid { clas.push(move cs) }
+                    }
+                } else if ent_cnt > 1 {
+                    // Exact Vanilla StructureSet.tryGenerateStartInChunk: weighted retry without replacement!
+                    let opt_sids: Vec<i32> = Vec.with_capacity(ent_cnt.to_u64())
+                    let opt_ws: Vec<i32> = Vec.with_capacity(ent_cnt.to_u64())
+                    let tot_w: i32 = 0
+                    let ei: i32 = 0
+                    while ei < ent_cnt {
+                        let esid = wp.sctx.st.pool_i32[(ent_off + ei * 2).to_u64()]
+                        let ew = wp.sctx.st.pool_i32[(ent_off + ei * 2 + 1).to_u64()]
+                        opt_sids.push(esid)
+                        opt_ws.push(ew)
+                        tot_w += ew
+                        ei += 1
+                    }
+                    let rng = crimson.random.Lcg48Rng.new(0u64)
+                    rng.set_large_feature_seed(wp.seed, scx, scz)
+                    let rem = ent_cnt
+                    while rem > 0 && tot_w > 0 {
+                        let w_pick = rng.bounded(tot_w.to_u64()).to_i32()
+                        let idx: i32 = 0
+                        while idx < rem {
+                            w_pick -= opt_ws[idx.to_u64()]
+                            if w_pick < 0 { break }
+                            idx += 1
+                        }
+                        if idx >= rem { idx = rem - 1 }
+                        let picked_struct = opt_sids[idx.to_u64()]
+                        let picked_w = opt_ws[idx.to_u64()]
+                        let stype = wp.sctx.st.structs[(picked_struct * 20).to_u64()]
+                        let ok = false
+                        if stype == 0 {
+                            let js = crimson.struct_jigsaw.generate_jigsaw(mut wp.sctx, dim, picked_struct, scx, scz)
+                            if js.valid { jigs.push(move js); ok = true }
+                        } else {
+                            let cs = generate_classic_start(mut wp, dim, picked_struct, scx, scz)
+                            if cs.valid { clas.push(move cs); ok = true }
+                        }
+                        if ok { break }
+                        // Remove idx preserving exact Java ArrayList.remove(index) order
+                        let sh = idx
+                        while sh + 1 < rem {
+                            opt_sids[sh.to_u64()] = opt_sids[(sh + 1).to_u64()]
+                            opt_ws[sh.to_u64()] = opt_ws[(sh + 1).to_u64()]
+                            sh += 1
+                        }
+                        rem -= 1
+                        tot_w -= picked_w
+                    }
+                }
+            }
+        }
+        sid += 1
+    }
+
+    let has_any = jigs.len() > 0u64 || clas.len() > 0u64
+    if dim == 0 {
+        if wp.ow_starts_done.len() > 131072u64 { wp.ow_starts_done.clear(); wp.ow_starts.clear() }
+        wp.ow_starts_done.insert(key)
+        if has_any {
+            let entry = ChunkStarts { jigsaw: jigs, classic: clas }
+            wp.ow_starts.insert(key, move entry)
+        }
+    } else if dim == 1 {
+        wp.ne_starts_done.insert(key)
+        if has_any {
+            let entry = ChunkStarts { jigsaw: jigs, classic: clas }
+            wp.ne_starts.insert(key, move entry)
+        }
+    } else {
+        wp.en_starts_done.insert(key)
+        if has_any {
+            let entry = ChunkStarts { jigsaw: jigs, classic: clas }
+            wp.en_starts.insert(key, move entry)
+        }
+    }
+}
+
+// Collect Beardifier for Stage 1 terrain shaping around chunk (dim, cx, cz)
+pub fn WorldgenPipeline.collect_beardifier(
+    mut wp: WorldgenPipeline,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+) -> (bool, crimson.struct_placement.Beardifier) {
+    let min_x = cx << 4
+    let min_z = cz << 4
+    let chunk_bb = crimson.struct_placement.BoundingBox.new(min_x - 12, -1000, min_z - 12, min_x + 27, 1000, min_z + 27)
+    let rigids: Vec<crimson.struct_placement.BeardRigid> = Vec.new()
+    let juncs: Vec<crimson.struct_placement.JigsawJunction> = Vec.new()
+    let has_box = false
+    let aff = crimson.struct_placement.BoundingBox.new(0, 0, 0, 0, 0, 0)
+
+    let rad: i32 = 8
+    let dx: i32 = -rad
+    while dx <= rad {
+        let dz: i32 = -rad
+        while dz <= rad {
+            ensure_chunk_starts(mut wp, dim, cx + dx, cz + dz)
+            let key = crimson.chunk.chunk_key(cx + dx, cz + dz)
+            let opt = if dim == 0 {
+                wp.ow_starts.get_view(key)
+            } else if dim == 1 {
+                wp.ne_starts.get_view(key)
+            } else {
+                wp.en_starts.get_view(key)
+            }
+            if opt is .Some(cstarts) {
+                let ji: u64 = 0u64
+                while ji < cstarts.jigsaw.len() {
+                    let js = cstarts.jigsaw[ji]
+                    let ta = wp.sctx.st.structs[(js.struct_id * 20 + 6).to_u64()]
+                    if ta != 0 && js.bb.intersects(chunk_bb) {
+                        let pi: u64 = 0u64
+                        while pi < js.pieces.len() {
+                            let p = js.pieces[pi]
+                            if p.bb.intersects(chunk_bb) {
+                                rigids.push(crimson.struct_placement.BeardRigid {
+                                    bb: p.bb,
+                                    terrain_adapt: ta,
+                                    ground_level_delta: p.ground_level_delta,
+                                })
+                                let paff = crimson.struct_placement.BoundingBox.new(
+                                    p.bb.min_x - 12, p.bb.min_y - 12, p.bb.min_z - 12,
+                                    p.bb.max_x + 12, p.bb.max_y + 12, p.bb.max_z + 12,
+                                )
+                                if !has_box { aff = paff; has_box = true } else { aff.encapsulate_box(paff) }
+                                let jni: u64 = 0u64
+                                while jni < p.junctions.len() {
+                                    juncs.push(p.junctions[jni])
+                                    jni += 1u64
+                                }
+                            }
+                            pi += 1u64
+                        }
+                    }
+                    ji += 1u64
+                }
+                let ci: u64 = 0u64
+                while ci < cstarts.classic.len() {
+                    let cl = cstarts.classic[ci]
+                    if cl.terrain_adapt != 0 && cl.bb.intersects(chunk_bb) {
+                        rigids.push(crimson.struct_placement.BeardRigid {
+                            bb: cl.bb,
+                            terrain_adapt: cl.terrain_adapt,
+                            ground_level_delta: 0,
+                        })
+                        let caff = crimson.struct_placement.BoundingBox.new(
+                            cl.bb.min_x - 12, cl.bb.min_y - 12, cl.bb.min_z - 12,
+                            cl.bb.max_x + 12, cl.bb.max_y + 12, cl.bb.max_z + 12,
+                        )
+                        if !has_box { aff = caff; has_box = true } else { aff.encapsulate_box(caff) }
+                    }
+                    ci += 1u64
+                }
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+
+    let has_any = rigids.len() > 0u64 || juncs.len() > 0u64
+    let b = crimson.struct_placement.Beardifier.new(move rigids, move juncs, has_box, aff)
+    (has_any, b)
+}
+
+// Stage 1: Generate exact terrain chunk (with Beardifier) for Overworld, Nether, or End
+pub fn WorldgenPipeline.generate_terrain_chunk(
+    mut wp: WorldgenPipeline,
+    g: crimson.worldgen.Generator,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut gc: crimson.worldgen.GenChunk,
+) -> crimson.chunk.Chunk {
+    let (has_beard, beard) = wp.collect_beardifier(dim, cx, cz)
+    if dim == 1 {
+        return g.generate_nether_terrain(cx, cz, has_beard, beard)
+    }
+    if dim == 2 {
+        return g.generate_end_terrain(cx, cz)
+    }
+    g.generate_into_bearded(cx, cz, has_beard, beard, mut gc)
+    crimson.chunk.Chunk.from_gen_undecorated(gc)
+}
+
+// Copy a 3x3 chunk region into StructureWorld (only called when a classic structure intersects chunk)
+priv fn region_to_sworld(
+    reg: crimson.feat_core.Region3x3,
+    tbl: crimson_structures_classic.ClassicStateTables,
+) -> crimson_structures_classic.StructureWorld {
+    let min_x = (reg.ccx << 4) - 1
+    let min_z = (reg.ccz << 4) - 1
+    let max_x = min_x + 17
+    let max_z = min_z + 17
+    let max_y = reg.min_y + reg.height - 1
+    let bb = crimson_structures_classic.bbox_new(min_x, reg.min_y, min_z, max_x, max_y, max_z)
+    let w = crimson_structures_classic.sworld_new(bb, 0u16, reg.min_y)
+    w.sea_level = reg.sea_level
+    w.world_seed = reg.world_seed
+    let y = reg.min_y
+    while y <= max_y {
+        let z = min_z
+        while z <= max_z {
+            let x = min_x
+            while x <= max_x {
+                let st = reg.get_block(x, y, z)
+                if st != 0u16 {
+                    crimson_structures_classic.sworld_set(mut w, x, y, z, st)
+                }
+                x += 1
+            }
+            z += 1
+        }
+        y += 1
+    }
+    crimson_structures_classic.sworld_recompute_heightmaps(mut w, tbl)
+    w
+}
+
+priv fn sworld_back_to_region(
+    w: crimson_structures_classic.StructureWorld,
+    ft: crimson.feat_tables.FeatTables,
+    mut reg: crimson.feat_core.Region3x3,
+) {
+    let min_x = w.bb.min_x
+    let max_x = w.bb.max_x
+    let min_y = w.bb.min_y
+    let max_y = w.bb.max_y
+    let min_z = w.bb.min_z
+    let max_z = w.bb.max_z
+    let y = min_y
+    while y <= max_y {
+        let z = min_z
+        while z <= max_z {
+            let x = min_x
+            while x <= max_x {
+                let st = crimson_structures_classic.sworld_get(w, x, y, z)
+                if st != reg.get_block(x, y, z) {
+                    let _ = reg.set_block(ft, x, y, z, st)
+                }
+                x += 1
+            }
+            z += 1
+        }
+        y += 1
+    }
+}
+
+priv fn place_classic_in_sworld(
+    mut cl: ClassicStart,
+    lib: crimson_structures_classic.TemplateLibrary,
+    tbl: crimson_structures_classic.ClassicStateTables,
+    reg: crimson.feat_core.Region3x3,
+    mut w: crimson_structures_classic.StructureWorld,
+    cbb: crimson_structures_classic.BBox,
+    mut rng: crimson_structures_classic.WgRng,
+    sea_level: i32,
+) {
+    if cl.kind == 1 {
+        let opt = move cl.bt; cl.bt = .None
+        if opt is .Some(p) {
+            crimson_structures_classic.buried_treasure_post_process(mut p, mut w, tbl, cbb, mut rng)
+            cl.bt = .Some(move p)
+        }
+    } else if cl.kind == 2 {
+        let opt = move cl.sh_hut; cl.sh_hut = .None
+        if opt is .Some(p) {
+            crimson_structures_classic.swamp_hut_post_process(mut p, mut w, tbl, cbb)
+            cl.sh_hut = .Some(move p)
+        }
+    } else if cl.kind == 3 {
+        let opt = move cl.dp; cl.dp = .None
+        if opt is .Some(p) {
+            let lvl_r = crimson_structures_classic.rng_new(w.world_seed)
+            crimson_structures_classic.desert_pyramid_post_process(mut p, mut w, tbl, cbb, mut rng, mut lvl_r)
+            crimson_structures_classic.desert_pyramid_after_place(p, mut w, cbb)
+            cl.dp = .Some(move p)
+        }
+    } else if cl.kind == 4 {
+        let opt = move cl.jt; cl.jt = .None
+        if opt is .Some(p) {
+            crimson_structures_classic.jungle_temple_post_process(mut p, mut w, tbl, cbb, mut rng)
+            cl.jt = .Some(move p)
+        }
+    } else if cl.kind == 5 {
+        let i: u64 = 0u64
+        while i < cl.igloos.len() {
+            if crimson_structures_classic.bbox_intersects(cl.igloos[i].bb, cbb) {
+                crimson_structures_classic.igloo_post_process(mut cl.igloos[i], lib, mut w, tbl, cbb, mut rng)
+            }
+            i += 1u64
+        }
+    } else if cl.kind == 6 {
+        let opt = move cl.ship; cl.ship = .None
+        if opt is .Some(p) {
+            crimson_structures_classic.shipwreck_post_process(mut p, lib, mut w, tbl, cbb, mut rng)
+            cl.ship = .Some(move p)
+        }
+    } else if cl.kind == 7 {
+        let i: u64 = 0u64
+        while i < cl.oruins.len() {
+            if crimson_structures_classic.bbox_intersects(cl.oruins[i].bb, cbb) {
+                crimson_structures_classic.ocean_ruin_post_process(mut cl.oruins[i], lib, mut w, tbl, cbb, mut rng)
+            }
+            i += 1u64
+        }
+    } else if cl.kind == 8 {
+        let opt = move cl.rp; cl.rp = .None
+        if opt is .Some(p) {
+            crimson_structures_classic.ruined_portal_post_process(mut p, lib, mut w, tbl, cbb, mut rng)
+            cl.rp = .Some(move p)
+        }
+    } else if cl.kind == 9 {
+        let opt = move cl.nf; cl.nf = .None
+        if opt is .Some(p) {
+            crimson_structures_classic.nether_fossil_post_process(mut p, lib, mut w, tbl, cbb, mut rng)
+            cl.nf = .Some(move p)
+        }
+    } else if cl.kind == 10 {
+        let i: u64 = 0u64
+        while i < cl.end_city.len() {
+            if crimson_structures_classic.bbox_intersects(cl.end_city[i].bb, cbb) {
+                crimson_structures_classic.end_city_post_process_piece(cl.end_city[i], lib, mut w, tbl, cbb, mut rng)
+            }
+            i += 1u64
+        }
+    } else if cl.kind == 11 {
+        let i: u64 = 0u64
+        while i < cl.mansion.len() {
+            if crimson_structures_classic.bbox_intersects(cl.mansion[i].bb, cbb) {
+                crimson_structures_classic.woodland_mansion_post_process_piece(cl.mansion[i], lib, mut w, tbl, cbb, mut rng)
+            }
+            i += 1u64
+        }
+        crimson_structures_classic.woodland_mansion_after_place(cl.mansion, mut w, tbl, cbb)
+    } else if cl.kind == 12 {
+        let opt = move cl.mineshaft; cl.mineshaft = .None
+        if opt is .Some(ms) {
+            let i: u64 = 0u64
+            while i < ms.pieces.len() {
+                let pbb = ms.pieces[i].bb
+                if crimson_structures_classic.bbox_intersects(pbb, cbb) {
+                    // Exact MC 26.4.1 MineshaftPieces.isInInvalidLocation BiomeTags.MINESHAFT_BLOCKING (deep_dark = 11)
+                    let ix0 = if pbb.min_x - 1 > cbb.min_x { pbb.min_x - 1 } else { cbb.min_x }
+                    let iy0 = if pbb.min_y - 1 > cbb.min_y { pbb.min_y - 1 } else { cbb.min_y }
+                    let iz0 = if pbb.min_z - 1 > cbb.min_z { pbb.min_z - 1 } else { cbb.min_z }
+                    let ix1 = if pbb.max_x + 1 < cbb.max_x { pbb.max_x + 1 } else { cbb.max_x }
+                    let iy1 = if pbb.max_y + 1 < cbb.max_y { pbb.max_y + 1 } else { cbb.max_y }
+                    let iz1 = if pbb.max_z + 1 < cbb.max_z { pbb.max_z + 1 } else { cbb.max_z }
+                    let mid_b = reg.get_biome((ix0 + ix1) / 2, (iy0 + iy1) / 2, (iz0 + iz1) / 2)
+                    if mid_b != 11u16 {
+                        crimson_structures_classic.mineshaft_post_process_piece(mut ms.pieces[i], ms.room_entrances, mut w, tbl, cbb, mut rng)
+                    }
+                }
+                i += 1u64
+            }
+            cl.mineshaft = .Some(move ms)
+        }
+    } else if cl.kind == 13 {
+        let i: u64 = 0u64
+        while i < cl.fortress.len() {
+            if crimson_structures_classic.bbox_intersects(cl.fortress[i].bb, cbb) {
+                crimson_structures_classic.nether_fortress_post_process_piece(mut cl.fortress[i], mut w, tbl, cbb, mut rng)
+            }
+            i += 1u64
+        }
+    } else if cl.kind == 14 {
+        let i: u64 = 0u64
+        while i < cl.stronghold.len() {
+            if crimson_structures_classic.bbox_intersects(cl.stronghold[i].bb, cbb) {
+                let updated = crimson_structures_classic.stronghold_post_process_piece(mut cl.stronghold[i], mut w, tbl, mut rng, cbb)
+                cl.stronghold[i] = move updated
+            }
+            i += 1u64
+        }
+    } else if cl.kind == 15 {
+        if cl.monument is .Some(mon) {
+            crimson_structures_classic.ocean_monument_post_process(mon, mut w, tbl, mut rng, cbb, sea_level)
+        }
+    }
+}
+
+// Stage 2 + Stage 3: Ensure 3x3 terrain neighbors exist, decorate chunk (cx, cz) with ALL
+// Vanilla 26.4.1 Structures (Jigsaw + Classic) & ALL 57 Features, propagate BFS Lighting, and cache wire packet!
+pub fn WorldgenPipeline.ensure_chunk_full(
+    mut wp: WorldgenPipeline,
+    g: crimson.worldgen.Generator,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut chunks: Map<i64, crimson.chunk.Chunk>,
+    mut gc: crimson.worldgen.GenChunk,
+    mut light_s: crimson.lighting.Scratch,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> u64 {
+    wp.ensure_chunk_full_ex(g, dim, cx, cz, mut chunks, mut gc, mut light_s, threshold, mut cs, mut cbuf, true)
+}
+
+pub fn WorldgenPipeline.ensure_chunk_full_ex(
+    mut wp: WorldgenPipeline,
+    g: crimson.worldgen.Generator,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut chunks: Map<i64, crimson.chunk.Chunk>,
+    mut gc: crimson.worldgen.GenChunk,
+    mut light_s: crimson.lighting.Scratch,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+    do_light_wire: bool,
+) -> u64 {
+    let generated_cnt: u64 = 0u64
+    let center_key = crimson.chunk.chunk_key(cx, cz)
+    if chunks.get_view(center_key) is .Some(ch) {
+        if ch.decorated {
+            return 0u64
+        }
+    }
+
+    // Fast path for Superflat (features=false, lakes=false per MC 26.4.1 world_preset/flat.json)
+    if dim == 0 && g.level_type == crimson.wg_density.LEVEL_FLAT {
+        let has_c = if chunks.get_view(center_key) is .Some(_) { true } else { false }
+        if !has_c {
+            g.generate_into(cx, cz, mut gc)
+            let ch_f = crimson.chunk.Chunk.from_gen_undecorated(gc)
+            chunks.insert(center_key, move ch_f)
+            generated_cnt += 1u64
+        }
+        if chunks.remove(center_key) is .Some(ch) {
+            ch.decorated = true
+            if do_light_wire {
+                crimson.lighting.propagate_chunk(mut ch, dim, mut light_s)
+                crimson.chunk.Chunk.rebuild_wire(mut ch, threshold, mut cs, mut cbuf)
+            } else {
+                ch.wire_dirty = true
+            }
+            chunks.insert(center_key, move ch)
+        }
+        return generated_cnt
+    }
+
+    // 1. Ensure all 9 chunks in 3x3 neighborhood have Stage 1 Terrain
+    let dx: i32 = -1
+    while dx <= 1 {
+        let dz: i32 = -1
+        while dz <= 1 {
+            let ncx = cx + dx
+            let ncz = cz + dz
+            let nk = crimson.chunk.chunk_key(ncx, ncz)
+            let has_n = if chunks.get_view(nk) is .Some(_) { true } else { false }
+            if !has_n {
+                let ch = wp.generate_terrain_chunk(g, dim, ncx, ncz, mut gc)
+                chunks.insert(nk, move ch)
+                generated_cnt += 1u64
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+
+    // 2. Pack 3x3 blocks and 4x4x4 quart biomes into Region3x3
+    let min_y: i32 = if dim == 0 { -64i32 } else { 0i32 }
+    let height: i32 = if dim == 0 { 384i32 } else if dim == 2 { 256i32 } else { 128i32 }
+    let sea_level: i32 = if dim == 0 { 63i32 } else if dim == 1 { 32i32 } else { 0i32 }
+    let n_secs_reg: u64 = (height / 16).to_u64()
+    let total_blocks: u64 = 9u64 * 16u64 * 16u64 * height.to_u64()
+    let total_biomes: u64 = 9u64 * 4u64 * 4u64 * (height / 4).to_u64()
+    let blocks_buf: Vec<u16> = if wp.reg_blocks.len() == total_blocks {
+        let tmp: Vec<u16> = []
+        let reused = move wp.reg_blocks
+        wp.reg_blocks = move tmp
+        move reused
+    } else {
+        let nb: Vec<u16> = Vec.with_capacity(total_blocks)
+        let i_init: u64 = 0u64
+        while i_init < total_blocks { nb.push(0u16); i_init += 1u64 }
+        move nb
+    }
+    let biomes_buf: Vec<u16> = if wp.reg_biomes.len() == total_biomes {
+        let tmp: Vec<u16> = []
+        let reused = move wp.reg_biomes
+        wp.reg_biomes = move tmp
+        move reused
+    } else {
+        let nb: Vec<u16> = Vec.with_capacity(total_biomes)
+        let bi_init: u64 = 0u64
+        while bi_init < total_biomes { nb.push(0u16); bi_init += 1u64 }
+        move nb
+    }
+    let possible_biomes: Vec<u16> = Vec.new()
+    let h_u = height.to_u64()
+    let qh_u = (height / 4).to_u64()
+    let pre_hmaps: Vec<i32> = if wp.reg_hmaps.len() == 13824u64 {
+        let tmp: Vec<i32> = []
+        let reused = move wp.reg_hmaps
+        wp.reg_hmaps = move tmp
+        let hi_z: u64 = 0u64
+        while hi_z < 13824u64 { reused[hi_z] = min_y; hi_z += 1u64 }
+        move reused
+    } else {
+        let nh: Vec<i32> = Vec.with_capacity(13824u64)
+        let hi_init: u64 = 0u64
+        while hi_init < 13824u64 { nh.push(min_y); hi_init += 1u64 }
+        move nh
+    }
+    let pre_primed: Vec<u8> = if wp.reg_primed.len() == 54u64 {
+        let tmp: Vec<u8> = []
+        let reused = move wp.reg_primed
+        wp.reg_primed = move tmp
+        let pi_z: u64 = 0u64
+        while pi_z < 54u64 { reused[pi_z] = 0u8; pi_z += 1u64 }
+        move reused
+    } else {
+        let np: Vec<u8> = Vec.with_capacity(54u64)
+        let pi_init: u64 = 0u64
+        while pi_init < 54u64 { np.push(0u8); pi_init += 1u64 }
+        move np
+    }
+
+    dx = 0
+    while dx < 3 {
+        let dz: i32 = 0
+        while dz < 3 {
+            let ci = (dx * 3 + dz).to_u64()
+            let nk = crimson.chunk.chunk_key(cx + dx - 1, cz + dz - 1)
+            if chunks.get_view(nk) is .Some(ch) {
+                let si: u64 = 0u64
+                while si < n_secs_reg {
+                    let sec = ch.sections[si]
+                    let y0 = si * 16u64
+                    if sec.uniform >= 0 {
+                        let st = sec.uniform.to_u16()
+                        let lx: u64 = 0u64
+                        while lx < 16u64 {
+                            let lz: u64 = 0u64
+                            while lz < 16u64 {
+                                let col_base = ((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0
+                                let ly: u64 = 0u64
+                                while ly < 16u64 {
+                                    blocks_buf[col_base + ly] = st
+                                    ly += 1u64
+                                }
+                                lz += 1u64
+                            }
+                            lx += 1u64
+                        }
+                    } else if sec.blocks.len() == 4096u64 {
+                        let ly: u64 = 0u64
+                        while ly < 16u64 {
+                            let row = ly * 256u64
+                            let lz: u64 = 0u64
+                            while lz < 16u64 {
+                                let zrow = row + lz * 16u64
+                                let lx: u64 = 0u64
+                                while lx < 16u64 {
+                                    blocks_buf[((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0 + ly] = sec.blocks[zrow + lx]
+                                    lx += 1u64
+                                }
+                                lz += 1u64
+                            }
+                            ly += 1u64
+                        }
+                    }
+                    // Quart biomes
+                    let qy0 = si * 4u64
+                    let qy: u64 = 0u64
+                    while qy < 4u64 {
+                        let qz: u64 = 0u64
+                        while qz < 4u64 {
+                            let qx: u64 = 0u64
+                            while qx < 4u64 {
+                                // Official Vanilla ChunkGenerator.applyBiomeDecoration:
+                                // 1) Read UNZOOMED 4x4x4 ChunkSection quart biomes (not Voronoi-perturbed 16x16x16)
+                                // 2) Collect possible_biomes across ALL 9 chunks in the 3x3 neighborhood!
+                                let bid = if sec.quart_biomes.len() == 64u64 {
+                                    sec.quart_biomes[qy * 16u64 + qz * 4u64 + qx].to_u16()
+                                } else if sec.biomes.len() == 64u64 {
+                                    sec.biomes[qy * 16u64 + qz * 4u64 + qx].to_u16()
+                                } else if sec.biomes.len() == 4096u64 {
+                                    sec.biomes[(qy * 4u64 + 2u64) * 256u64 + (qz * 4u64 + 2u64) * 16u64 + (qx * 4u64 + 2u64)].to_u16()
+                                } else {
+                                    sec.biome.to_u16()
+                                }
+                                biomes_buf[((ci * 4u64 + qx) * 4u64 + qz) * qh_u + qy0 + qy] = bid
+                                let seen = false
+                                let pi: u64 = 0u64
+                                while pi < possible_biomes.len() {
+                                    if possible_biomes[pi] == bid { seen = true; break }
+                                    pi += 1u64
+                                }
+                                if !seen { possible_biomes.push(bid) }
+                                qx += 1u64
+                            }
+                            qz += 1u64
+                        }
+                        qy += 1u64
+                    }
+                    si += 1u64
+                }
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+
+    // Load any preserved ProtoChunk heightmaps so neighbor-written trees never corrupt MOTION_BLOCKING / MOTION_BLOCKING_NO_LEAVES!
+    dx = 0
+    while dx < 3 {
+        let dz: i32 = 0
+        while dz < 3 {
+            let ci_i = dx * 3 + dz
+            let nk = crimson.chunk.chunk_key(cx + dx - 1, cz + dz - 1)
+            if chunks.get_view(nk) is .Some(ch) {
+                if ch.wg_hm_ws.len() == 256u64 && ch.wg_hm_of.len() == 256u64 {
+                    let hbase = (ci_i * 256).to_u64()
+                    let k: u64 = 0u64
+                    while k < 256u64 {
+                        pre_hmaps[hbase + k] = ch.wg_hm_ws[k]
+                        pre_hmaps[4608u64 + hbase + k] = ch.wg_hm_of[k]
+                        k += 1u64
+                    }
+                    pre_primed[(ci_i * 6 + 0).to_u64()] = 1u8
+                    pre_primed[(ci_i * 6 + 2).to_u64()] = 1u8
+                }
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+
+    let reg = crimson.feat_core.Region3x3.from_buffers_with_hmaps(
+        cx, cz, min_y, height, sea_level, wp.seed.to_i64(),
+        move blocks_buf, move biomes_buf, move pre_hmaps, move pre_primed, wp.fctx.ft,
+    )
+
+    // 3. Collect all overlapping structure start chunk keys around (cx, cz)
+    let min_x = cx << 4
+    let min_z = cz << 4
+    let chunk_bb = crimson.struct_placement.BoundingBox.new(min_x, min_y, min_z, min_x + 15, min_y + height - 1, min_z + 15)
+    let classic_cbb = crimson_structures_classic.bbox_new(min_x, min_y, min_z, min_x + 15, min_y + height - 1, min_z + 15)
+    let start_keys: Vec<i64> = Vec.new()
+    let has_classic_hit = false
+    let srad: i32 = 8
+    let sdx: i32 = -srad
+    while sdx <= srad {
+        let sdz: i32 = -srad
+        while sdz <= srad {
+            ensure_chunk_starts(mut wp, dim, cx + sdx, cz + sdz)
+            let sk = crimson.chunk.chunk_key(cx + sdx, cz + sdz)
+            let hit = false
+            let opt = if dim == 0 {
+                wp.ow_starts.get_view(sk)
+            } else if dim == 1 {
+                wp.ne_starts.get_view(sk)
+            } else {
+                wp.en_starts.get_view(sk)
+            }
+            if opt is .Some(cstarts) {
+                let ji: u64 = 0u64
+                while ji < cstarts.jigsaw.len() {
+                    if cstarts.jigsaw[ji].bb.intersects(chunk_bb) { hit = true; break }
+                    ji += 1u64
+                }
+                let ci: u64 = 0u64
+                while ci < cstarts.classic.len() {
+                    if cstarts.classic[ci].bb.intersects(chunk_bb) {
+                        hit = true
+                        has_classic_hit = true
+                        break
+                    }
+                    ci += 1u64
+                }
+            }
+            if hit { start_keys.push(sk) }
+            sdz += 1
+        }
+        sdx += 1
+    }
+
+    // 4. Exact ChunkGenerator.applyBiomeDecoration: 11 Decoration Steps (Structures + Features)
+    let rng = crimson.feat_core.WorldgenRng.new(0u64)
+    let dseed = rng.set_decoration_seed(wp.seed.to_i64(), min_x, min_z)
+    let step: i32 = 0
+    while step < 11 {
+        // 4a. Place structures belonging to this step
+        if start_keys.len() > 0u64 {
+            let s_idx: i32 = 0
+            let ki: u64 = 0u64
+            while ki < start_keys.len() {
+                let sk = start_keys[ki]
+                let opt = if dim == 0 {
+                    wp.ow_starts.remove(sk)
+                } else if dim == 1 {
+                    wp.ne_starts.remove(sk)
+                } else {
+                    wp.en_starts.remove(sk)
+                }
+                if opt is .Some(cstarts) {
+                    let ji: u64 = 0u64
+                    while ji < cstarts.jigsaw.len() {
+                        let js = cstarts.jigsaw[ji]
+                        let jstep = wp.sctx.st.structs[(js.struct_id * 20 + 5).to_u64()]
+                        if jstep == step && js.bb.intersects(chunk_bb) {
+                            let ord_idx: i32 = 0
+                            let osi: i32 = 0
+                            while osi < js.struct_id {
+                                if wp.sctx.st.structs[(osi * 20 + 5).to_u64()] == step { ord_idx += 1 }
+                                osi += 1
+                            }
+                            rng.set_feature_seed(dseed, ord_idx, step)
+                            crimson.struct_jigsaw.place_jigsaw_in_chunk(
+                                wp.sctx.st, wp.fctx, mut reg, js, chunk_bb, mut rng,
+                            )
+                            s_idx += 1
+                        }
+                        ji += 1u64
+                    }
+                    if has_classic_hit {
+                        let any_classic_step = false
+                        let ci: u64 = 0u64
+                        while ci < cstarts.classic.len() {
+                            if cstarts.classic[ci].step == step && cstarts.classic[ci].bb.intersects(chunk_bb) {
+                                any_classic_step = true
+                                break
+                            }
+                            ci += 1u64
+                        }
+                        if any_classic_step {
+                            let sw = region_to_sworld(reg, wp.classic_tbl)
+                            let ci2: u64 = 0u64
+                            while ci2 < cstarts.classic.len() {
+                                if cstarts.classic[ci2].step == step && cstarts.classic[ci2].bb.intersects(chunk_bb) {
+                                    let ord_idx: i32 = 0
+                                    let osi: i32 = 0
+                                    while osi < cstarts.classic[ci2].struct_id {
+                                        if wp.sctx.st.structs[(osi * 20 + 5).to_u64()] == step { ord_idx += 1 }
+                                        osi += 1
+                                    }
+                                    let crng = crimson_structures_classic.rng_new_xoro(dseed + ord_idx.to_i64() + 10000i64 * step.to_i64())
+                                    place_classic_in_sworld(mut cstarts.classic[ci2], wp.classic_lib, wp.classic_tbl, reg, mut sw, classic_cbb, mut crng, sea_level)
+                                    s_idx += 1
+                                }
+                                ci2 += 1u64
+                            }
+                            sworld_back_to_region(sw, wp.fctx.ft, mut reg)
+                        }
+                    }
+                    if dim == 0 {
+                        wp.ow_starts.insert(sk, move cstarts)
+                    } else if dim == 1 {
+                        wp.ne_starts.insert(sk, move cstarts)
+                    } else {
+                        wp.en_starts.insert(sk, move cstarts)
+                    }
+                }
+                ki += 1u64
+            }
+        }
+        // 4b. Run ALL Vanilla MC 26.4.1 Features for this decoration step
+        let _ = crimson.feat_exec.run_decor_step_rng(
+            wp.fctx, mut reg, dim, step, dseed, possible_biomes, mut rng,
+        )
+        step += 1
+    }
+
+    // 4c. Exact Vanilla StructurePiece.SHAPE_CHECK_BLOCKS / LevelChunk.postProcessGeneration
+    // Connects nether_brick_fence, wooden fences, and iron_bars placed by classic structures
+    // (including 1-block neighbor chunk border so cross-chunk connections are order-independent).
+    if has_classic_hit {
+        post_process_classic_shape_checks(wp.fctx.ft, mut reg, min_x, min_z, min_y, height)
+    }
+
+    // 5. Write modified 3x3 blocks back to chunks map
+    dx = 0
+    while dx < 3 {
+        let dz: i32 = 0
+        while dz < 3 {
+            let ci = (dx * 3 + dz).to_u64()
+            let nk = crimson.chunk.chunk_key(cx + dx - 1, cz + dz - 1)
+            let is_center = dx == 1 && dz == 1
+            if chunks.remove(nk) is .Some(ch) {
+                let any_changed = is_center
+                let si: u64 = 0u64
+                while si < n_secs_reg {
+                    let y0 = si * 16u64
+                    // O(1) dirty-section check tracked on every Region3x3.set_block / set_block_raw!
+                    let sec_changed = reg.dirty_sec[ci * 24u64 + si] != 0u8
+                    if sec_changed {
+                        any_changed = true
+                        let blks: Vec<u16> = Vec.with_capacity(4096u64)
+                        let non_empty: i16 = 0i16
+                        let fluids: i16 = 0i16
+                        let first_st: i32 = reg.blocks[((ci * 16u64) * 16u64) * h_u + y0].to_i32()
+                        let single: i32 = first_st
+                        let ly: u64 = 0u64
+                        while ly < 16u64 {
+                            let lz: u64 = 0u64
+                            while lz < 16u64 {
+                                let lx: u64 = 0u64
+                                while lx < 16u64 {
+                                    let st = reg.blocks[((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0 + ly]
+                                    blks.push(st)
+                                    if st.to_i32() != single { single = -1 }
+                                    if st != 0u16 && st != 15029u16 && st != 15030u16 {
+                                        non_empty += 1i16
+                                    }
+                                    if (st >= 89u16 && st <= 120u16) || (st >= 11103u16 && st <= 11118u16) {
+                                        fluids += 1i16
+                                    }
+                                    lx += 1u64
+                                }
+                                lz += 1u64
+                            }
+                            ly += 1u64
+                        }
+                        ch.sections[si].non_empty = non_empty
+                        ch.sections[si].fluids = fluids
+                        if single >= 0 {
+                            ch.sections[si].uniform = single
+                            ch.sections[si].blocks = []
+                        } else {
+                            ch.sections[si].uniform = -1
+                            ch.sections[si].blocks = blks
+                        }
+                    }
+                    si += 1u64
+                }
+                if any_changed {
+                    crimson.chunk.Chunk.recompute_summary(mut ch)
+                    ch.wire_dirty = true
+                }
+                if ch.wg_hm_ws.len() != 256u64 {
+                    let hbase = ci * 256u64
+                    let hm_ws: Vec<i32> = Vec.with_capacity(256u64)
+                    let hm_of: Vec<i32> = Vec.with_capacity(256u64)
+                    let k: u64 = 0u64
+                    while k < 256u64 {
+                        hm_ws.push(reg.hmaps[hbase + k])
+                        hm_of.push(reg.hmaps[4608u64 + hbase + k])
+                        k += 1u64
+                    }
+                    ch.wg_hm_ws = hm_ws
+                    ch.wg_hm_of = hm_of
+                }
+                if is_center {
+                    ch.decorated = true
+                    ch.wg_hm_mb = []
+                    ch.wg_hm_mbnl = []
+                    if do_light_wire {
+                        crimson.lighting.propagate_chunk(mut ch, dim, mut light_s)
+                        crimson.chunk.Chunk.rebuild_wire(mut ch, threshold, mut cs, mut cbuf)
+                    } else {
+                        ch.wire_dirty = true
+                    }
+                }
+                chunks.insert(nk, move ch)
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+    // Return reusable buffers to WorldgenPipeline to avoid 1.8MB heap churn per chunk!
+    wp.reg_blocks = move reg.blocks
+    wp.reg_biomes = move reg.biomes
+    wp.reg_hmaps = move reg.hmaps
+    wp.reg_primed = move reg.hm_primed
+    generated_cnt
+}
+
+// Fast check: does Overworld chunk (cx, cz) have ANY overlapping Jigsaw or Classic structure?
+pub fn WorldgenPipeline.has_ow_structures(mut wp: WorldgenPipeline, cx: i32, cz: i32) -> bool {
+    let min_x = cx << 4
+    let min_z = cz << 4
+    let chunk_bb = crimson.struct_placement.BoundingBox.new(min_x, -64, min_z, min_x + 15, 319, min_z + 15)
+    let sdx: i32 = -8
+    while sdx <= 8 {
+        let sdz: i32 = -8
+        while sdz <= 8 {
+            ensure_chunk_starts(mut wp, 0, cx + sdx, cz + sdz)
+            let sk = crimson.chunk.chunk_key(cx + sdx, cz + sdz)
+            if wp.ow_starts.get_view(sk) is .Some(cstarts) {
+                let ji: u64 = 0u64
+                while ji < cstarts.jigsaw.len() {
+                    if cstarts.jigsaw[ji].bb.intersects(chunk_bb) { return true }
+                    ji += 1u64
+                }
+                let ci: u64 = 0u64
+                while ci < cstarts.classic.len() {
+                    if cstarts.classic[ci].bb.intersects(chunk_bb) { return true }
+                    ci += 1u64
+                }
+            }
+            sdz += 1
+        }
+        sdx += 1
+    }
+    false
+}
+
+// Thread-safe Stage 2 Overworld Feature Decoration for structure-free chunks (bit-exact to ensure_chunk_full_ex!)
+// chunks9 must contain the 9 chunks in row-major order: ci = dx * 3 + dz for dx, dz in 0..3 (center = chunks9[4]).
+
+pub fn WorldgenPipeline.collect_ow_starts_for_chunk(
+    mut wp: WorldgenPipeline,
+    cx: i32,
+    cz: i32,
+) -> (Vec<crimson.struct_jigsaw.JigsawStart>, Vec<ClassicStart>) {
+    let min_x = cx << 4
+    let min_z = cz << 4
+    let chunk_bb = crimson.struct_placement.BoundingBox.new(min_x, -64, min_z, min_x + 15, 319, min_z + 15)
+    let out_jigs: Vec<crimson.struct_jigsaw.JigsawStart> = Vec.new()
+    let out_clas: Vec<ClassicStart> = Vec.new()
+    let sdx: i32 = -8
+    while sdx <= 8 {
+        let sdz: i32 = -8
+        while sdz <= 8 {
+            ensure_chunk_starts(mut wp, 0, cx + sdx, cz + sdz)
+            let sk = crimson.chunk.chunk_key(cx + sdx, cz + sdz)
+            if wp.ow_starts.get_view(sk) is .Some(cstarts) {
+                let ji: u64 = 0u64
+                while ji < cstarts.jigsaw.len() {
+                    if cstarts.jigsaw[ji].bb.intersects(chunk_bb) {
+                        out_jigs.push(cstarts.jigsaw[ji].clone())
+                    }
+                    ji += 1u64
+                }
+                let ci: u64 = 0u64
+                while ci < cstarts.classic.len() {
+                    if cstarts.classic[ci].bb.intersects(chunk_bb) {
+                        out_clas.push(cstarts.classic[ci].clone())
+                    }
+                    ci += 1u64
+                }
+            }
+            sdz += 1
+        }
+        sdx += 1
+    }
+    (out_jigs, out_clas)
+}
+
+pub fn decorate_ow_3x3_with_structs(
+    fctx: crimson.feat_core.FeatCtx,
+    st: crimson.struct_tables.StructTables,
+    classic_tbl: crimson_structures_classic.ClassicStateTables,
+    classic_lib: crimson_structures_classic.TemplateLibrary,
+    seed: u64,
+    cx: i32,
+    cz: i32,
+    mut chunks9: Vec<crimson.chunk.Chunk>,
+    jigs: Vec<crimson.struct_jigsaw.JigsawStart>,
+    mut clas: Vec<ClassicStart>,
+    mut reg_blocks: Vec<u16>,
+    mut reg_biomes: Vec<u16>,
+    mut reg_hmaps: Vec<i32>,
+    mut reg_primed: Vec<u8>,
+) {
+    let min_y: i32 = -64i32
+    let height: i32 = 384i32
+    let sea_level: i32 = 63i32
+    let n_secs_reg: u64 = 24u64
+    let total_blocks: u64 = 9u64 * 16u64 * 16u64 * 384u64
+    let total_biomes: u64 = 9u64 * 4u64 * 4u64 * 96u64
+    let blocks_buf: Vec<u16> = if reg_blocks.len() == total_blocks {
+        let tmp: Vec<u16> = []
+        let reused = move reg_blocks
+        reg_blocks = move tmp
+        move reused
+    } else {
+        let nb: Vec<u16> = Vec.with_capacity(total_blocks)
+        let i_init: u64 = 0u64
+        while i_init < total_blocks { nb.push(0u16); i_init += 1u64 }
+        move nb
+    }
+    let biomes_buf: Vec<u16> = if reg_biomes.len() == total_biomes {
+        let tmp: Vec<u16> = []
+        let reused = move reg_biomes
+        reg_biomes = move tmp
+        move reused
+    } else {
+        let nb: Vec<u16> = Vec.with_capacity(total_biomes)
+        let bi_init: u64 = 0u64
+        while bi_init < total_biomes { nb.push(0u16); bi_init += 1u64 }
+        move nb
+    }
+    let possible_biomes: Vec<u16> = Vec.new()
+    let biome_seen: [u8; 256] = [0u8; 256]
+    let h_u: u64 = 384u64
+    let qh_u: u64 = 96u64
+    let pre_hmaps: Vec<i32> = if reg_hmaps.len() == 13824u64 {
+        let tmp: Vec<i32> = []
+        let reused = move reg_hmaps
+        reg_hmaps = move tmp
+        let hi_z: u64 = 0u64
+        while hi_z < 13824u64 { reused[hi_z] = min_y; hi_z += 1u64 }
+        move reused
+    } else {
+        let nh: Vec<i32> = Vec.with_capacity(13824u64)
+        let hi_init: u64 = 0u64
+        while hi_init < 13824u64 { nh.push(min_y); hi_init += 1u64 }
+        move nh
+    }
+    let pre_primed: Vec<u8> = if reg_primed.len() == 54u64 {
+        let tmp: Vec<u8> = []
+        let reused = move reg_primed
+        reg_primed = move tmp
+        let pi_z: u64 = 0u64
+        while pi_z < 54u64 { reused[pi_z] = 0u8; pi_z += 1u64 }
+        move reused
+    } else {
+        let np: Vec<u8> = Vec.with_capacity(54u64)
+        let pi_init: u64 = 0u64
+        while pi_init < 54u64 { np.push(0u8); pi_init += 1u64 }
+        move np
+    }
+
+    let ci: u64 = 0u64
+    while ci < 9u64 {
+        let si: u64 = 0u64
+        while si < n_secs_reg {
+            let sec = chunks9[ci].sections[si]
+            let y0 = si * 16u64
+            if sec.uniform >= 0 {
+                let st_u = sec.uniform.to_u16()
+                let lx: u64 = 0u64
+                while lx < 16u64 {
+                    let lz: u64 = 0u64
+                    while lz < 16u64 {
+                        let col_base = ((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0
+                        let ly: u64 = 0u64
+                        while ly < 16u64 {
+                            blocks_buf[col_base + ly] = st_u
+                            ly += 1u64
+                        }
+                        lz += 1u64
+                    }
+                    lx += 1u64
+                }
+            } else {
+                let lx: u64 = 0u64
+                while lx < 16u64 {
+                    let lz: u64 = 0u64
+                    while lz < 16u64 {
+                        let dst_base = ((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0
+                        let src_base = lz * 16u64 + lx
+                        let ly: u64 = 0u64
+                        while ly < 16u64 {
+                            blocks_buf[dst_base + ly] = sec.blocks[ly * 256u64 + src_base]
+                            ly += 1u64
+                        }
+                        lz += 1u64
+                    }
+                    lx += 1u64
+                }
+            }
+            let qy0 = si * 4u64
+            let qy: u64 = 0u64
+            while qy < 4u64 {
+                let qz: u64 = 0u64
+                while qz < 4u64 {
+                    let qx: u64 = 0u64
+                    while qx < 4u64 {
+                        let bid = if sec.quart_biomes.len() == 64u64 {
+                            sec.quart_biomes[qy * 16u64 + qz * 4u64 + qx].to_u16()
+                        } else if sec.biomes.len() == 64u64 {
+                            sec.biomes[qy * 16u64 + qz * 4u64 + qx].to_u16()
+                        } else if sec.biomes.len() == 4096u64 {
+                            sec.biomes[(qy * 4u64 + 2u64) * 256u64 + (qz * 4u64 + 2u64) * 16u64 + (qx * 4u64 + 2u64)].to_u16()
+                        } else {
+                            sec.biome.to_u16()
+                        }
+                        biomes_buf[((ci * 4u64 + qx) * 4u64 + qz) * qh_u + qy0 + qy] = bid
+                        let bu = bid.to_u64()
+                        if bu < 256u64 {
+                            if biome_seen[bu] == 0u8 {
+                                biome_seen[bu] = 1u8
+                                possible_biomes.push(bid)
+                            }
+                        } else {
+                            let seen = false
+                            let pi: u64 = 0u64
+                            while pi < possible_biomes.len() {
+                                if possible_biomes[pi] == bid { seen = true; break }
+                                pi += 1u64
+                            }
+                            if !seen { possible_biomes.push(bid) }
+                        }
+                        qx += 1u64
+                    }
+                    qz += 1u64
+                }
+                qy += 1u64
+            }
+            si += 1u64
+        }
+        if chunks9[ci].wg_hm_ws.len() == 256u64 && chunks9[ci].wg_hm_of.len() == 256u64 {
+            let hbase = ci * 256u64
+            let k: u64 = 0u64
+            while k < 256u64 {
+                pre_hmaps[hbase + k] = chunks9[ci].wg_hm_ws[k]
+                pre_hmaps[4608u64 + hbase + k] = chunks9[ci].wg_hm_of[k]
+                k += 1u64
+            }
+            pre_primed[ci * 6u64 + 0u64] = 1u8
+            pre_primed[ci * 6u64 + 2u64] = 1u8
+        }
+        ci += 1u64
+    }
+
+    let reg = crimson.feat_core.Region3x3.from_buffers_with_hmaps(
+        cx, cz, min_y, height, sea_level, seed.to_i64(),
+        move blocks_buf, move biomes_buf, move pre_hmaps, move pre_primed, fctx.ft,
+    )
+
+    let min_x = cx << 4
+    let min_z = cz << 4
+    let chunk_bb = crimson.struct_placement.BoundingBox.new(min_x, min_y, min_z, min_x + 15, min_y + height - 1, min_z + 15)
+    let classic_cbb = crimson_structures_classic.bbox_new(min_x, min_y, min_z, min_x + 15, min_y + height - 1, min_z + 15)
+    let has_classic_hit = clas.len() > 0u64
+
+    let rng = crimson.feat_core.WorldgenRng.new(0u64)
+    let dseed = rng.set_decoration_seed(seed.to_i64(), min_x, min_z)
+    let step: i32 = 0
+    while step < 11 {
+        let ji: u64 = 0u64
+        while ji < jigs.len() {
+            let js = jigs[ji]
+            let jstep = st.structs[(js.struct_id * 20 + 5).to_u64()]
+            if jstep == step && js.bb.intersects(chunk_bb) {
+                let ord_idx: i32 = 0
+                let osi: i32 = 0
+                while osi < js.struct_id {
+                    if st.structs[(osi * 20 + 5).to_u64()] == step { ord_idx += 1 }
+                    osi += 1
+                }
+                rng.set_feature_seed(dseed, ord_idx, step)
+                crimson.struct_jigsaw.place_jigsaw_in_chunk(st, fctx, mut reg, js, chunk_bb, mut rng)
+            }
+            ji += 1u64
+        }
+        if has_classic_hit {
+            let any_classic_step = false
+            let ci_c: u64 = 0u64
+            while ci_c < clas.len() {
+                if clas[ci_c].step == step && clas[ci_c].bb.intersects(chunk_bb) {
+                    any_classic_step = true; break
+                }
+                ci_c += 1u64
+            }
+            if any_classic_step {
+                let sw = region_to_sworld(reg, classic_tbl)
+                let ci2: u64 = 0u64
+                while ci2 < clas.len() {
+                    if clas[ci2].step == step && clas[ci2].bb.intersects(chunk_bb) {
+                        let ord_idx: i32 = 0
+                        let osi: i32 = 0
+                        while osi < clas[ci2].struct_id {
+                            if st.structs[(osi * 20 + 5).to_u64()] == step { ord_idx += 1 }
+                            osi += 1
+                        }
+                        let crng = crimson_structures_classic.rng_new_xoro(dseed + ord_idx.to_i64() + 10000i64 * step.to_i64())
+                        place_classic_in_sworld(mut clas[ci2], classic_lib, classic_tbl, reg, mut sw, classic_cbb, mut crng, sea_level)
+                    }
+                    ci2 += 1u64
+                }
+                sworld_back_to_region(sw, fctx.ft, mut reg)
+            }
+        }
+        let _ = crimson.feat_exec.run_decor_step_rng(
+            fctx, mut reg, 0, step, dseed, possible_biomes, mut rng,
+        )
+        step += 1
+    }
+
+    if has_classic_hit {
+        post_process_classic_shape_checks(fctx.ft, mut reg, min_x, min_z, min_y, height)
+    }
+
+    ci = 0u64
+    while ci < 9u64 {
+        let is_center = ci == 4u64
+        let any_changed = false
+        let si: u64 = 0u64
+        while si < n_secs_reg {
+            let y0 = si * 16u64
+            let dirty = reg.dirty_sec[ci * 24u64 + si] != 0u8
+            if dirty {
+                any_changed = true
+                let blks: Vec<u16> = Vec.with_capacity(4096u64)
+                let non_empty: i16 = 0i16
+                let fluids: i16 = 0i16
+                let first_st: i32 = -1
+                let single: i32 = -1
+                let ly: u64 = 0u64
+                while ly < 16u64 {
+                    let lz: u64 = 0u64
+                    while lz < 16u64 {
+                        let lx: u64 = 0u64
+                        while lx < 16u64 {
+                            let b_st = reg.blocks[((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0 + ly]
+                            blks.push(b_st)
+                            if b_st != 0u16 && b_st != 15029u16 && b_st != 15030u16 {
+                                non_empty += 1i16
+                            }
+                            if (b_st >= 89u16 && b_st <= 120u16) || (b_st >= 11103u16 && b_st <= 11118u16) {
+                                fluids += 1i16
+                            }
+                            if first_st < 0 {
+                                first_st = b_st.to_i32()
+                                single = first_st
+                            } else if single != b_st.to_i32() {
+                                single = -1
+                            }
+                            lx += 1u64
+                        }
+                        lz += 1u64
+                    }
+                    ly += 1u64
+                }
+                chunks9[ci].sections[si].non_empty = non_empty
+                chunks9[ci].sections[si].fluids = fluids
+                if single >= 0 {
+                    chunks9[ci].sections[si].uniform = single
+                    chunks9[ci].sections[si].blocks = []
+                } else {
+                    chunks9[ci].sections[si].uniform = -1
+                    chunks9[ci].sections[si].blocks = blks
+                }
+            }
+            si += 1u64
+        }
+        if any_changed {
+            crimson.chunk.Chunk.recompute_summary(mut chunks9[ci])
+            chunks9[ci].wire_dirty = true
+        }
+        if chunks9[ci].wg_hm_ws.len() != 256u64 {
+            let hbase = ci * 256u64
+            let hm_ws: Vec<i32> = Vec.with_capacity(256u64)
+            let hm_of: Vec<i32> = Vec.with_capacity(256u64)
+            let k: u64 = 0u64
+            while k < 256u64 {
+                hm_ws.push(reg.hmaps[hbase + k])
+                hm_of.push(reg.hmaps[4608u64 + hbase + k])
+                k += 1u64
+            }
+            chunks9[ci].wg_hm_ws = hm_ws
+            chunks9[ci].wg_hm_of = hm_of
+        }
+        if is_center {
+            chunks9[ci].decorated = true
+            chunks9[ci].wg_hm_mb = []
+            chunks9[ci].wg_hm_mbnl = []
+            chunks9[ci].wire_dirty = true
+        }
+        ci += 1u64
+    }
+    reg_blocks = move reg.blocks
+    reg_biomes = move reg.biomes
+    reg_hmaps = move reg.hmaps
+    reg_primed = move reg.hm_primed
+}
+
+pub fn decorate_ow_3x3_nostruct(
+    fctx: crimson.feat_core.FeatCtx,
+    seed: u64,
+    cx: i32,
+    cz: i32,
+    mut chunks9: Vec<crimson.chunk.Chunk>,
+    mut reg_blocks: Vec<u16>,
+    mut reg_biomes: Vec<u16>,
+    mut reg_hmaps: Vec<i32>,
+    mut reg_primed: Vec<u8>,
+) {
+    let min_y: i32 = -64i32
+    let height: i32 = 384i32
+    let sea_level: i32 = 63i32
+    let n_secs_reg: u64 = 24u64
+    let total_blocks: u64 = 9u64 * 16u64 * 16u64 * 384u64
+    let total_biomes: u64 = 9u64 * 4u64 * 4u64 * 96u64
+    let blocks_buf: Vec<u16> = if reg_blocks.len() == total_blocks {
+        let tmp: Vec<u16> = []
+        let reused = move reg_blocks
+        reg_blocks = move tmp
+        move reused
+    } else {
+        let nb: Vec<u16> = Vec.with_capacity(total_blocks)
+        let i_init: u64 = 0u64
+        while i_init < total_blocks { nb.push(0u16); i_init += 1u64 }
+        move nb
+    }
+    let biomes_buf: Vec<u16> = if reg_biomes.len() == total_biomes {
+        let tmp: Vec<u16> = []
+        let reused = move reg_biomes
+        reg_biomes = move tmp
+        move reused
+    } else {
+        let nb: Vec<u16> = Vec.with_capacity(total_biomes)
+        let bi_init: u64 = 0u64
+        while bi_init < total_biomes { nb.push(0u16); bi_init += 1u64 }
+        move nb
+    }
+    let possible_biomes: Vec<u16> = Vec.new()
+    let h_u: u64 = 384u64
+    let qh_u: u64 = 96u64
+    let pre_hmaps: Vec<i32> = if reg_hmaps.len() == 13824u64 {
+        let tmp: Vec<i32> = []
+        let reused = move reg_hmaps
+        reg_hmaps = move tmp
+        let hi_z: u64 = 0u64
+        while hi_z < 13824u64 { reused[hi_z] = min_y; hi_z += 1u64 }
+        move reused
+    } else {
+        let nh: Vec<i32> = Vec.with_capacity(13824u64)
+        let hi_init: u64 = 0u64
+        while hi_init < 13824u64 { nh.push(min_y); hi_init += 1u64 }
+        move nh
+    }
+    let pre_primed: Vec<u8> = if reg_primed.len() == 54u64 {
+        let tmp: Vec<u8> = []
+        let reused = move reg_primed
+        reg_primed = move tmp
+        let pi_z: u64 = 0u64
+        while pi_z < 54u64 { reused[pi_z] = 0u8; pi_z += 1u64 }
+        move reused
+    } else {
+        let np: Vec<u8> = Vec.with_capacity(54u64)
+        let pi_init: u64 = 0u64
+        while pi_init < 54u64 { np.push(0u8); pi_init += 1u64 }
+        move np
+    }
+
+    let ci: u64 = 0u64
+    while ci < 9u64 {
+        let si: u64 = 0u64
+        while si < n_secs_reg {
+            let sec = chunks9[ci].sections[si]
+            let y0 = si * 16u64
+            if sec.uniform >= 0 {
+                let st = sec.uniform.to_u16()
+                let lx: u64 = 0u64
+                while lx < 16u64 {
+                    let lz: u64 = 0u64
+                    while lz < 16u64 {
+                        let col_base = ((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0
+                        let ly: u64 = 0u64
+                        while ly < 16u64 {
+                            blocks_buf[col_base + ly] = st
+                            ly += 1u64
+                        }
+                        lz += 1u64
+                    }
+                    lx += 1u64
+                }
+            } else {
+                let lx: u64 = 0u64
+                while lx < 16u64 {
+                    let lz: u64 = 0u64
+                    while lz < 16u64 {
+                        let dst_base = ((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0
+                        let src_base = lz * 16u64 + lx
+                        let ly: u64 = 0u64
+                        while ly < 16u64 {
+                            blocks_buf[dst_base + ly] = sec.blocks[ly * 256u64 + src_base]
+                            ly += 1u64
+                        }
+                        lz += 1u64
+                    }
+                    lx += 1u64
+                }
+            }
+            let qy0 = si * 4u64
+            let qy: u64 = 0u64
+            while qy < 4u64 {
+                let qz: u64 = 0u64
+                while qz < 4u64 {
+                    let qx: u64 = 0u64
+                    while qx < 4u64 {
+                        let bid = if sec.quart_biomes.len() == 64u64 {
+                            sec.quart_biomes[qy * 16u64 + qz * 4u64 + qx].to_u16()
+                        } else if sec.biomes.len() == 64u64 {
+                            sec.biomes[qy * 16u64 + qz * 4u64 + qx].to_u16()
+                        } else if sec.biomes.len() == 4096u64 {
+                            sec.biomes[(qy * 4u64 + 2u64) * 256u64 + (qz * 4u64 + 2u64) * 16u64 + (qx * 4u64 + 2u64)].to_u16()
+                        } else {
+                            sec.biome.to_u16()
+                        }
+                        biomes_buf[((ci * 4u64 + qx) * 4u64 + qz) * qh_u + qy0 + qy] = bid
+                        let seen = false
+                        let pi: u64 = 0u64
+                        while pi < possible_biomes.len() {
+                            if possible_biomes[pi] == bid { seen = true; break }
+                            pi += 1u64
+                        }
+                        if !seen { possible_biomes.push(bid) }
+                        qx += 1u64
+                    }
+                    qz += 1u64
+                }
+                qy += 1u64
+            }
+            si += 1u64
+        }
+        // Load frozen TERRAIN ProtoChunk WORLD_SURFACE_WG(0) & OCEAN_FLOOR_WG(2)
+        if chunks9[ci].wg_hm_ws.len() == 256u64 && chunks9[ci].wg_hm_of.len() == 256u64 {
+            let hbase = ci * 256u64
+            let k: u64 = 0u64
+            while k < 256u64 {
+                pre_hmaps[hbase + k] = chunks9[ci].wg_hm_ws[k]
+                pre_hmaps[4608u64 + hbase + k] = chunks9[ci].wg_hm_of[k]
+                k += 1u64
+            }
+            pre_primed[ci * 6u64 + 0u64] = 1u8
+            pre_primed[ci * 6u64 + 2u64] = 1u8
+        }
+        ci += 1u64
+    }
+
+    let reg = crimson.feat_core.Region3x3.from_buffers_with_hmaps(
+        cx, cz, min_y, height, sea_level, seed.to_i64(),
+        move blocks_buf, move biomes_buf, move pre_hmaps, move pre_primed, fctx.ft,
+    )
+
+    // Run exact 11 Vanilla decoration steps (structure-free chunk!)
+    let rng = crimson.feat_core.WorldgenRng.new(0u64)
+    let dseed = rng.set_decoration_seed(seed.to_i64(), cx << 4, cz << 4)
+    let step: i32 = 0
+    while step < 11 {
+        let _ = crimson.feat_exec.run_decor_step_rng(
+            fctx, mut reg, 0, step, dseed, possible_biomes, mut rng,
+        )
+        step += 1
+    }
+
+    // Write back ONLY sections marked dirty in reg.dirty_sec!
+    ci = 0u64
+    while ci < 9u64 {
+        let is_center = ci == 4u64
+        let any_changed = false
+        let si: u64 = 0u64
+        while si < n_secs_reg {
+            let y0 = si * 16u64
+            let dirty = reg.dirty_sec[ci * 24u64 + si] != 0u8
+            if dirty {
+                any_changed = true
+                let blks: Vec<u16> = Vec.with_capacity(4096u64)
+                let non_empty: i16 = 0i16
+                let fluids: i16 = 0i16
+                let first_st: i32 = -1
+                let single: i32 = -1
+                let ly: u64 = 0u64
+                while ly < 16u64 {
+                    let lz: u64 = 0u64
+                    while lz < 16u64 {
+                        let lx: u64 = 0u64
+                        while lx < 16u64 {
+                            let st = reg.blocks[((ci * 16u64 + lx) * 16u64 + lz) * h_u + y0 + ly]
+                            blks.push(st)
+                            if st != 0u16 && st != 15029u16 && st != 15030u16 {
+                                non_empty += 1i16
+                            }
+                            if (st >= 89u16 && st <= 120u16) || (st >= 11103u16 && st <= 11118u16) {
+                                fluids += 1i16
+                            }
+                            if first_st < 0 {
+                                first_st = st.to_i32()
+                                single = first_st
+                            } else if single != st.to_i32() {
+                                single = -1
+                            }
+                            lx += 1u64
+                        }
+                        lz += 1u64
+                    }
+                    ly += 1u64
+                }
+                chunks9[ci].sections[si].non_empty = non_empty
+                chunks9[ci].sections[si].fluids = fluids
+                if single >= 0 {
+                    chunks9[ci].sections[si].uniform = single
+                    chunks9[ci].sections[si].blocks = []
+                } else {
+                    chunks9[ci].sections[si].uniform = -1
+                    chunks9[ci].sections[si].blocks = blks
+                }
+            }
+            si += 1u64
+        }
+        if any_changed {
+            crimson.chunk.Chunk.recompute_summary(mut chunks9[ci])
+            chunks9[ci].wire_dirty = true
+        }
+        if chunks9[ci].wg_hm_ws.len() != 256u64 {
+            let hbase = ci * 256u64
+            let hm_ws: Vec<i32> = Vec.with_capacity(256u64)
+            let hm_of: Vec<i32> = Vec.with_capacity(256u64)
+            let k: u64 = 0u64
+            while k < 256u64 {
+                hm_ws.push(reg.hmaps[hbase + k])
+                hm_of.push(reg.hmaps[4608u64 + hbase + k])
+                k += 1u64
+            }
+            chunks9[ci].wg_hm_ws = hm_ws
+            chunks9[ci].wg_hm_of = hm_of
+        }
+        if is_center {
+            chunks9[ci].decorated = true
+            chunks9[ci].wg_hm_mb = []
+            chunks9[ci].wg_hm_mbnl = []
+            chunks9[ci].wire_dirty = true
+        }
+        ci += 1u64
+    }
+
+    reg_blocks = move reg.blocks
+    reg_biomes = move reg.biomes
+    reg_hmaps = move reg.hmaps
+    reg_primed = move reg.hm_primed
+}
+
+test "3-stage vanilla MC 26.4.1 worldgen pipeline OW + Nether + End" {
+    provide { std.sys.Host } {
+        let g = crimson.worldgen.Generator.new(42u64)
+        let wp = WorldgenPipeline.new(42u64)
+        let gc = crimson.worldgen.GenChunk.new()
+        let ls = crimson.lighting.Scratch.new()
+        let cs = std.compress.deflate.CompressScratch.new()
+        let cbuf: Vec<u8> = []
+
+        // Overworld (0,0) with full Features + Structures + BFS Lighting
+        let ow_map: Map<i64, crimson.chunk.Chunk> = Map.new()
+        let _ = wp.ensure_chunk_full(g, 0, 0, 0, mut ow_map, mut gc, mut ls, 256, mut cs, mut cbuf)
+        let k0 = crimson.chunk.chunk_key(0, 0)
+        assert ow_map.get_view(k0) is .Some(_)
+        if ow_map.get_view(k0) is .Some(ch) {
+            assert ch.decorated
+            assert ch.has_light
+            assert ch.wire_cache.len() > 200u64
+            assert crimson.chunk.Chunk.get_block(ch, 0u64, -64, 0u64) == crimson.worldgen.BEDROCK
+        }
+
+        // Nether (0,0) with real 3D Nether terrain + Features + Structures + Lighting
+        let ne_map: Map<i64, crimson.chunk.Chunk> = Map.new()
+        let _ = wp.ensure_chunk_full(g, 1, 0, 0, mut ne_map, mut gc, mut ls, 256, mut cs, mut cbuf)
+        if ne_map.get_view(k0) is .Some(ch) {
+            assert ch.decorated
+            assert ch.has_light
+            assert ch.sections.len() == 16u64
+            assert crimson.chunk.Chunk.get_block(ch, 0u64, 0, 0u64) == crimson.worldgen.BEDROCK
+            assert crimson.chunk.Chunk.get_block(ch, 0u64, 127, 0u64) == crimson.worldgen.BEDROCK
+        }
+
+        // End (0,0) with real 3D End terrain + Features + Lighting
+        let en_map: Map<i64, crimson.chunk.Chunk> = Map.new()
+        let _ = wp.ensure_chunk_full(g, 2, 0, 0, mut en_map, mut gc, mut ls, 256, mut cs, mut cbuf)
+        if en_map.get_view(k0) is .Some(ch) {
+            assert ch.decorated
+            assert ch.has_light
+            assert ch.sections.len() == 16u64
+        }
+    }
+}
+
+// =========================================================================
+// Exact MC 26.4.1 StructurePiece.SHAPE_CHECK_BLOCKS post-processing
+// (FenceBlock.updateShape / IronBarsBlock.updateShape / Block.isExceptionForConnection)
+// =========================================================================
+
+priv fn sc_is_exception_for_connection(ft: crimson.feat_tables.FeatTables, st: u16) -> bool {
+    if (ft.state_flags[st.to_u64()] & crimson.feat_tables.FLAG_LEAVES) != 0u32 { return true }
+    if st >= 14793u16 && st <= 14794u16 { return true } // barrier
+    if st >= 9102u16 && st <= 9109u16 { return true }   // carved_pumpkin, jack_o_lantern
+    if st >= 10479u16 && st <= 10480u16 { return true } // pumpkin, melon
+    if st >= 17674u16 && st <= 17775u16 { return true } // #minecraft:shulker_boxes
+    false
+}
+
+priv fn sc_is_wooden_fence(st: u16) -> bool {
+    (st >= 9048u16 && st <= 9079u16) ||
+    (st >= 16476u16 && st <= 16795u16) ||
+    (st >= 25236u16 && st <= 25299u16)
+}
+
+priv fn sc_is_nether_brick_fence(st: u16) -> bool {
+    st >= 11482u16 && st <= 11513u16
+}
+
+priv fn sc_is_iron_bars_or_pane(st: u16) -> bool {
+    (st >= 10105u16 && st <= 10392u16) ||
+    (st >= 10447u16 && st <= 10478u16) ||
+    (st >= 13640u16 && st <= 14151u16)
+}
+
+priv fn sc_is_wall(st: u16) -> bool {
+    (st >= 8686u16 && st <= 9009u16) ||
+    (st >= 11156u16 && st <= 11479u16) ||
+    (st >= 12136u16 && st <= 12783u16) ||
+    (st >= 15262u16 && st <= 15585u16) ||
+    (st >= 20680u16 && st <= 24891u16) ||
+    (st >= 26098u16 && st <= 26421u16) ||
+    (st >= 26518u16 && st <= 26841u16) ||
+    (st >= 26955u16 && st <= 27278u16) ||
+    (st >= 27737u16 && st <= 28060u16) ||
+    (st >= 28148u16 && st <= 28471u16) ||
+    (st >= 28560u16 && st <= 28883u16) ||
+    (st >= 28977u16 && st <= 29300u16) ||
+    (st >= 29388u16 && st <= 29711u16) ||
+    (st >= 29799u16 && st <= 30122u16) ||
+    (st >= 30211u16 && st <= 30534u16) ||
+    (st >= 30622u16 && st <= 30945u16) ||
+    (st >= 31033u16 && st <= 31356u16) ||
+    (st >= 31448u16 && st <= 31771u16) ||
+    (st >= 31859u16 && st <= 32182u16) ||
+    (st >= 32270u16 && st <= 32593u16) ||
+    (st >= 35980u16 && st <= 36303u16) ||
+    (st >= 36391u16 && st <= 36714u16) ||
+    (st >= 36802u16 && st <= 37125u16) ||
+    (st >= 37213u16 && st <= 37536u16)
+}
+
+priv fn sc_fence_gate_connects(st: u16, dir: i32) -> bool {
+    // FenceGateBlock: 32 states per gate; off 0..15 = facing N/S (connects E/W: dir 4/5),
+    // off 16..31 = facing W/E (connects N/S: dir 2/3).
+    let off: i32 = if st >= 10793u16 && st <= 10824u16 {
+        st.to_i32() - 10793
+    } else if st >= 16156u16 && st <= 16475u16 {
+        (st.to_i32() - 16156) & 31
+    } else if st >= 25428u16 && st <= 25491u16 {
+        (st.to_i32() - 25428) & 31
+    } else {
+        return false
+    }
+    if (off & 16) == 0 {
+        dir == 4 || dir == 5
+    } else {
+        dir == 2 || dir == 3
+    }
+}
+
+priv fn sc_fence_or_bars_connects(ft: crimson.feat_tables.FeatTables, kind: i32, nb: u16, dir: i32, opp: i32) -> bool {
+    if nb == 0u16 || nb == 15029u16 || nb == 15030u16 { return false }
+    if !sc_is_exception_for_connection(ft, nb) && ft.is_sturdy(nb, opp) {
+        return true
+    }
+    if kind == 1 {
+        return sc_is_nether_brick_fence(nb) || sc_fence_gate_connects(nb, dir)
+    }
+    if kind == 2 {
+        return sc_is_wooden_fence(nb) || sc_fence_gate_connects(nb, dir)
+    }
+    // kind == 3: iron_bars
+    sc_is_iron_bars_or_pane(nb) || sc_is_wall(nb)
+}
+
+priv fn post_process_classic_shape_checks(
+    ft: crimson.feat_tables.FeatTables,
+    mut reg: crimson.feat_core.Region3x3,
+    min_x: i32,
+    min_z: i32,
+    min_y: i32,
+    height: i32,
+) {
+    let max_y = min_y + height
+    let x = min_x - 1
+    while x <= min_x + 16 {
+        let z = min_z - 1
+        while z <= min_z + 16 {
+            let y = min_y
+            while y < max_y {
+                let st = reg.get_block(x, y, z)
+                // Fast reject: all SHAPE_CHECK fence/bars states lie in 9048..=16699
+                if st >= 9048u16 && st <= 16699u16 {
+                    let base: i32 = -1
+                    let kind: i32 = 0
+                    if st >= 11482u16 && st <= 11513u16 {
+                        base = 11482; kind = 1 // nether_brick_fence
+                    } else if st >= 10105u16 && st <= 10136u16 {
+                        base = 10105; kind = 3 // iron_bars
+                    } else if st >= 9048u16 && st <= 9079u16 {
+                        base = 9048; kind = 2 // oak_fence
+                    } else if st >= 16476u16 && st <= 16603u16 {
+                        // spruce(16476), birch(16508), jungle(16540), acacia(16572)
+                        base = 16476 + ((st.to_i32() - 16476) & -32)
+                        kind = 2
+                    } else if st >= 16636u16 && st <= 16699u16 {
+                        // dark_oak(16636), pale_oak(16668)
+                        base = 16636 + ((st.to_i32() - 16636) & -32)
+                        kind = 2
+                    }
+                    if kind != 0 {
+                        let wl_bit = (st.to_i32() - base) & 2
+                        let ce = sc_fence_or_bars_connects(ft, kind, reg.get_block(x + 1, y, z), 5, 4)
+                        let cn = sc_fence_or_bars_connects(ft, kind, reg.get_block(x, y, z - 1), 2, 3)
+                        let cs = sc_fence_or_bars_connects(ft, kind, reg.get_block(x, y, z + 1), 3, 2)
+                        let cw = sc_fence_or_bars_connects(ft, kind, reg.get_block(x - 1, y, z), 4, 5)
+                        let off = (if ce { 0 } else { 16 }) +
+                                  (if cn { 0 } else { 8 }) +
+                                  (if cs { 0 } else { 4 }) +
+                                  wl_bit +
+                                  (if cw { 0 } else { 1 })
+                        let new_st = (base + off).to_u16()
+                        if new_st != st {
+                            let _ = reg.set_block(ft, x, y, z, new_st)
+                        }
+                    }
+                }
+                y += 1
+            }
+            z += 1
+        }
+        x += 1
+    }
+}
+
+test "worldgen_pipeline_classic_shape_check_fences" {
+    provide { std.sys.Host } {
+        let ft = crimson.feat_tables.FeatTables.load("data/feat_data.bin")
+        let n_cells = 9u64 * 16u64 * 16u64 * 128u64
+        let reg = crimson.feat_core.Region3x3.from_buffers_with_hmaps(
+            0, 0, 0, 128, 32, 12345i64,
+            Vec.filled(n_cells, 0u16),
+            Vec.filled(9u64 * 64u64 * 8u64, 0u16),
+            Vec.filled(13824u64, 0),
+            Vec.filled(54u64, 0u8),
+            ft,
+        )
+        // Place isolated nether_brick_fence (11513) surrounded by nether_bricks (11481) on E & N, oak_fence (9079) on W
+        let _ = reg.set_block(ft, 8, 50, 8, 11513u16)
+        let _ = reg.set_block(ft, 9, 50, 8, 11481u16) // E: nether_bricks (sturdy)
+        let _ = reg.set_block(ft, 8, 50, 7, 11481u16) // N: nether_bricks (sturdy)
+        let _ = reg.set_block(ft, 7, 50, 8, 9079u16)  // W: oak_fence (must NOT connect to nether_brick_fence!)
+        // Place iron_bars (10136) adjacent to nether_bricks on S
+        let _ = reg.set_block(ft, 4, 50, 4, 10136u16)
+        let _ = reg.set_block(ft, 4, 50, 5, 11481u16) // S: nether_bricks
+        // Place cross-chunk border nether_brick_fence at x=-1 adjacent to nether_brick_fence at x=0
+        let _ = reg.set_block(ft, -1, 50, 2, 11513u16)
+        let _ = reg.set_block(ft, 0, 50, 2, 11513u16)
+        post_process_classic_shape_checks(ft, mut reg, 0, 0, 0, 128)
+        // Expected nether_brick_fence at (8,50,8): east=true(0), north=true(0), south=false(4), wl=false(2), west=false(1) => 11482 + 7 = 11489
+        assert reg.get_block(8, 50, 8) == 11489u16
+        // Expected iron_bars at (4,50,4): east=false(16), north=false(8), south=true(0), wl=false(2), west=false(1) => 10105 + 27 = 10132
+        assert reg.get_block(4, 50, 4) == 10132u16
+        // Expected border fence at (-1,50,2): connects E to (0,50,2) => east=true(0), north=false(8), south=false(4), wl=false(2), west=false(1) => 11482 + 15 = 11497
+        assert reg.get_block(-1, 50, 2) == 11497u16
+        // Expected border fence at (0,50,2): connects W to (-1,50,2) => east=false(16), north=false(8), south=false(4), wl=false(2), west=true(0) => 11482 + 30 = 11512
+        assert reg.get_block(0, 50, 2) == 11512u16
+    }
+}

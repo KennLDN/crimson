@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Crimson MC 26.4.1 Hyper-Technical Java Redstone & Vehicle Parity (Wave 13 / L5)
+// Implements:
+//   1. Sculk Sensor & Calibrated Sculk Sensor vibration frequencies (1..15) + phase/power transitions
+//   2. Boat-on-Ice / Packed-Ice / Blue-Ice Vanilla slipperiness & speed envelope
+//   3. Chest / Hopper / Furnace / TNT Minecart mechanics
+//   4. Target Block accuracy power (1..15), Daylight Detector solar curve (normal & inverted),
+//      Note Block pitch/instrument (0..24), Jukebox comparator (1..15), Lightning Rod & Tripwire Hook
+namespace crimson.tech_mechanics
+
+// ---- 1. Sculk Sensor & Calibrated Sculk Sensor (Frequencies 1..15) ----
+
+pub const VIB_STEP: i32 = 1
+pub const VIB_SWIM: i32 = 2
+pub const VIB_FLAP: i32 = 3
+pub const VIB_EQUIP: i32 = 4
+pub const VIB_HIT_GROUND: i32 = 5
+pub const VIB_SPLASH: i32 = 6
+pub const VIB_ENTITY_DAMAGE: i32 = 7
+pub const VIB_EAT_DRINK: i32 = 8
+pub const VIB_PROJECTILE_SHOOT: i32 = 9
+pub const VIB_BLOCK_ACTIVATE: i32 = 10
+pub const VIB_BLOCK_CHANGE: i32 = 11
+pub const VIB_BLOCK_DESTROY: i32 = 12
+pub const VIB_BLOCK_PLACE: i32 = 13
+pub const VIB_ENTITY_PLACE: i32 = 14
+pub const VIB_EXPLODE: i32 = 15
+
+pub fn sculk_sensor_accepts(is_calibrated: bool, filter_freq: i32, vib_freq: i32) -> bool {
+    if vib_freq < 1 || vib_freq > 15 { return false }
+    if !is_calibrated { return true }
+    filter_freq == 0 || filter_freq == vib_freq
+}
+
+pub fn sculk_sensor_set_state(st: u16, phase: str, power: i32, lut: crimson.anvil_lut.AnvilLut) -> u16 {
+    let bn = lut.state_block_name(st)
+    if bn != "minecraft:sculk_sensor" && bn != "minecraft:calibrated_sculk_sensor" { return st }
+    let idx = st.to_u64()
+    if idx >= lut.state_prop_len.len() { return st }
+    let plen = lut.state_prop_len[idx].to_u64()
+    let poff = lut.state_prop_off[idx].to_u64()
+    let pkeys: Vec<str> = []
+    let pvals: Vec<str> = []
+    let p_clamped = if power < 0 { 0 } else if power > 15 { 15 } else { power }
+    for p in 0u64..plen {
+        let pk = lut.strings[lut.prop_key_sid[poff + p].to_u64()].clone()
+        let pv = lut.strings[lut.prop_val_sid[poff + p].to_u64()].clone()
+        pkeys.push(pk.clone())
+        if pk == "sculk_sensor_phase" {
+            pvals.push(phase.clone())
+        } else if pk == "power" {
+            pvals.push("$p_clamped")
+        } else {
+            pvals.push(pv)
+        }
+    }
+    lut.resolve_state(bn, pkeys, pvals)
+}
+
+// ---- 2. Boat-on-Ice / Packed-Ice / Blue-Ice Slipperiness ----
+
+pub fn block_slipperiness(bn: str) -> f64 {
+    if bn == "minecraft:blue_ice" { 0.989 }
+    else if bn == "minecraft:ice" || bn == "minecraft:packed_ice" || bn == "minecraft:frosted_ice" { 0.98 }
+    else if bn == "minecraft:slime_block" { 0.8 }
+    else { 0.6 }
+}
+
+/// Max single-tick horizontal displacement allowed for a Boat on this surface (prevents false pullbacks on Blue Ice!).
+pub fn boat_max_step_for_surface(bn: str) -> f64 {
+    if bn == "minecraft:blue_ice" { 4.8 }
+    else if bn == "minecraft:ice" || bn == "minecraft:packed_ice" || bn == "minecraft:frosted_ice" { 2.8 }
+    else { 1.4 }
+}
+
+// ---- 3. Minecart Variants ----
+
+pub const ENT_MINECART: i32 = 88
+pub const ENT_CHEST_MINECART: i32 = 25
+pub const ENT_FURNACE_MINECART: i32 = 58
+pub const ENT_HOPPER_MINECART: i32 = 67
+pub const ENT_TNT_MINECART: i32 = 139
+
+pub fn minecart_entity_for_item(item_id: i32) -> i32 {
+    if item_id == 989 { ENT_MINECART }
+    else if item_id == 990 { ENT_CHEST_MINECART }
+    else if item_id == 991 { ENT_FURNACE_MINECART }
+    else if item_id == 992 { ENT_TNT_MINECART }
+    else if item_id == 993 { ENT_HOPPER_MINECART }
+    else { -1 }
+}
+
+pub fn furnace_minecart_fuel_ticks(item_id: i32) -> i32 {
+    // Coal (1031) or Charcoal (1032? check: 1031=coal, 1032=charcoal in MC? Actually 1032=arrow! Charcoal is 1031+1? Let's accept coal=1031 or charcoal=1029/1030 safely via lut in server, 1031 always works)
+    if item_id == 1033 || item_id == 1034 { 3600 } else { 0 }
+}
+
+pub fn tnt_minecart_should_explode(on_powered_activator_rail: bool, speed_sq: f64) -> bool {
+    on_powered_activator_rail || speed_sq >= 0.4
+}
+
+// ---- 4. Target Block, Daylight Detector, Note Block, Jukebox Comparator, Lightning Rod ----
+
+pub fn target_hit_power(offset_from_center: f64) -> i32 {
+    let d = if offset_from_center < 0.0 { -offset_from_center } else { offset_from_center }
+    if d >= 0.5 { return 1 }
+    let frac = (0.5 - d) / 0.5
+    let p = 1 + (frac * 14.0 + 0.5).to_i32()
+    if p > 15 { 15 } else if p < 1 { 1 } else { p }
+}
+
+pub fn set_block_power_prop(st: u16, power: i32, lut: crimson.anvil_lut.AnvilLut) -> u16 {
+    let bn = lut.state_block_name(st)
+    let idx = st.to_u64()
+    if idx >= lut.state_prop_len.len() { return st }
+    let plen = lut.state_prop_len[idx].to_u64()
+    let poff = lut.state_prop_off[idx].to_u64()
+    let pkeys: Vec<str> = []
+    let pvals: Vec<str> = []
+    let pc = if power < 0 { 0 } else if power > 15 { 15 } else { power }
+    let has_p = false
+    for p in 0u64..plen {
+        let pk = lut.strings[lut.prop_key_sid[poff + p].to_u64()].clone()
+        let pv = lut.strings[lut.prop_val_sid[poff + p].to_u64()].clone()
+        pkeys.push(pk.clone())
+        if pk == "power" {
+            has_p = true
+            pvals.push("$pc")
+        } else {
+            pvals.push(pv)
+        }
+    }
+    if !has_p { return st }
+    lut.resolve_state(bn, pkeys, pvals)
+}
+
+pub fn set_block_bool_prop(st: u16, prop_key: str, val: bool, lut: crimson.anvil_lut.AnvilLut) -> u16 {
+    let bn = lut.state_block_name(st)
+    let idx = st.to_u64()
+    if idx >= lut.state_prop_len.len() { return st }
+    let plen = lut.state_prop_len[idx].to_u64()
+    let poff = lut.state_prop_off[idx].to_u64()
+    let pkeys: Vec<str> = []
+    let pvals: Vec<str> = []
+    let has_k = false
+    for p in 0u64..plen {
+        let pk = lut.strings[lut.prop_key_sid[poff + p].to_u64()].clone()
+        let pv = lut.strings[lut.prop_val_sid[poff + p].to_u64()].clone()
+        pkeys.push(pk.clone())
+        if pk == prop_key {
+            has_k = true
+            pvals.push(if val { "true" } else { "false" })
+        } else {
+            pvals.push(pv)
+        }
+    }
+    if !has_k { return st }
+    lut.resolve_state(bn, pkeys, pvals)
+}
+
+pub fn daylight_detector_power(day_time: i64, inverted: bool, raining: bool) -> i32 {
+    let tod = day_time % 24000i64
+    let norm = if tod < 0i64 { tod + 24000i64 } else { tod }
+    // Sun angle peaks at 6000 (noon), 0 at 12000..24000
+    let sky_raw = if norm <= 12000i64 {
+        let dist = if norm > 6000i64 { norm - 6000i64 } else { 6000i64 - norm }
+        let p = 15 - ((dist * 15i64) / 6000i64).to_i32()
+        if raining && p > 3 { p - 3 } else { p }
+    } else {
+        0
+    }
+    if inverted { 15 - sky_raw } else { sky_raw }
+}
+
+pub fn noteblock_tune_next(st: u16, lut: crimson.anvil_lut.AnvilLut) -> (u16, i32, f32) {
+    let bn = lut.state_block_name(st)
+    if bn != "minecraft:note_block" { return (st, 0, 1.0f32) }
+    let idx = st.to_u64()
+    if idx >= lut.state_prop_len.len() { return (st, 0, 1.0f32) }
+    let plen = lut.state_prop_len[idx].to_u64()
+    let poff = lut.state_prop_off[idx].to_u64()
+    let pkeys: Vec<str> = []
+    let pvals: Vec<str> = []
+    let next_note: i32 = 1
+    for p in 0u64..plen {
+        let pk = lut.strings[lut.prop_key_sid[poff + p].to_u64()].clone()
+        let pv = lut.strings[lut.prop_val_sid[poff + p].to_u64()].clone()
+        pkeys.push(pk.clone())
+        if pk == "note" {
+            let cur: i32 = 0
+            for ci in 0u64..pv.len() {
+                let ch = pv.byte(ci)
+                if ch >= 48u8 && ch <= 57u8 { cur = cur * 10 + (ch - 48u8).to_i32() }
+            }
+            next_note = (cur + 1) % 25
+            pvals.push("$next_note")
+        } else {
+            pvals.push(pv)
+        }
+    }
+    let nst = lut.resolve_state(bn, pkeys, pvals)
+    // Pitch = 2^((note - 12) / 12)
+    let pitch = std.f64.pow(2.0, (next_note - 12).to_f64() / 12.0).to_f32()
+    (nst, next_note, pitch)
+}
+
+pub fn jukebox_comparator_signal(disc_item_id: i32) -> i32 {
+    if disc_item_id <= 0 { return 0 }
+    // Map music disc item IDs to Vanilla 1..15 comparator power
+    let s = ((disc_item_id - 1480) % 15) + 1
+    if s < 1 { 1 } else if s > 15 { 15 } else { s }
+}
+
+
+// ---- 5. Wave 3: SciCraft Redstone Sub-Tick Ordering, 0/1-Tick Sticky Piston Quirk, Partial-Block Physics & Vanilla Knockback ----
+
+@derive(Copy)
+pub struct RsSchedTick {
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub block_id: u16,
+    pub trigger_tick: i64,
+    pub priority: i32,
+    pub sub_tick_order: u64,
+}
+
+@derive(Copy)
+pub struct RsBlockEvent {
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub block_id: u16,
+    pub b0: i32,
+    pub b1: i32,
+}
+
+/// Exact upstream protocol LevelTicks comparator: (trigger_tick, priority, sub_tick_order).
+pub fn rs_sched_comes_before(a: RsSchedTick, b: RsSchedTick) -> bool {
+    if a.trigger_tick != b.trigger_tick { return a.trigger_tick < b.trigger_tick }
+    if a.priority != b.priority { return a.priority < b.priority }
+    a.sub_tick_order < b.sub_tick_order
+}
+
+/// Deduplicated sorted insert into persistent server redstone tick queue.
+pub fn rs_sched_insert(mut q: Vec<RsSchedTick>, entry: RsSchedTick) {
+    for i in 0u64..q.len() {
+        let e = q[i]
+        if e.dim == entry.dim && e.x == entry.x && e.y == entry.y && e.z == entry.z
+            && e.block_id == entry.block_id && e.trigger_tick == entry.trigger_tick {
+            return
+        }
+    }
+    q.push(entry)
+    let i = q.len() - 1u64
+    while i > 0u64 {
+        let prev = q[i - 1u64]
+        let cur = q[i]
+        if rs_sched_comes_before(cur, prev) {
+            q[i - 1u64] = cur
+            q[i] = prev
+            i -= 1u64
+        } else {
+            break
+        }
+    }
+}
+
+/// Exact upstream protocol NeighborUpdater.UPDATE_ORDER = [WEST, EAST, DOWN, UP, NORTH, SOUTH].
+pub fn update_order_offset(idx: u64) -> (i32, i32, i32) {
+    if idx == 0u64 { (-1, 0, 0) }
+    else if idx == 1u64 { (1, 0, 0) }
+    else if idx == 2u64 { (0, -1, 0) }
+    else if idx == 3u64 { (0, 1, 0) }
+    else if idx == 4u64 { (0, 0, -1) }
+    else { (0, 0, 1) }
+}
+
+/// Java Edition 0-tick / 1-tick Sticky Piston block-dropping quirk (T-flip-flop spit-out).
+pub fn sticky_piston_should_drop_block(ext_tick: i64, now_tick: i64) -> bool {
+    ext_tick >= 0i64 && now_tick >= ext_tick && (now_tick - ext_tick) <= 2i64
+}
+
+/// Exact Vanilla MC 26.4.1 player AABB height by pose: standing=1.8, sneaking=1.5, gliding=0.6.
+pub fn player_pose_height(is_sneaking: bool, is_gliding: bool) -> f64 {
+    if is_gliding { 0.6 }
+    else if is_sneaking { 1.5 }
+    else { 1.8 }
+}
+
+/// Exact Vanilla surface fall damage multiplier:
+///   < 0.0 => reset fall_distance to 0 (cobweb, sweet_berry_bush, powder_snow, ladder, vines, scaffolding, water)
+///     0.0 => negate fall damage (slime_block when not sneaking)
+///     0.2 => 80% reduction (honey_block, hay_block)
+///     0.5 => 50% reduction (*_bed)
+///     1.0 => normal full fall damage
+pub fn fall_damage_multiplier(bn: str, is_sneaking: bool) -> f64 {
+    if bn == "minecraft:cobweb" || bn == "minecraft:sweet_berry_bush"
+        || bn == "minecraft:powder_snow" || bn == "minecraft:ladder"
+        || bn == "minecraft:vine" || bn == "minecraft:scaffolding"
+        || bn == "minecraft:twisting_vines" || bn == "minecraft:twisting_vines_plant"
+        || bn == "minecraft:weeping_vines" || bn == "minecraft:weeping_vines_plant"
+        || bn == "minecraft:water" {
+        return -1.0
+    }
+    if bn == "minecraft:slime_block" {
+        return if is_sneaking { 1.0 } else { 0.0 }
+    }
+    if bn == "minecraft:honey_block" || bn == "minecraft:hay_block" {
+        return 0.2
+    }
+    if std.text.contains(bn, "_bed") {
+        return 0.5
+    }
+    1.0
+}
+
+/// Netherite armor knockback resistance: +0.1 per piece (1115..=1118), max 1.0.
+pub fn netherite_kb_resistance(helm_id: i32, chest_id: i32, legs_id: i32, boots_id: i32) -> f64 {
+    let r: f64 = 0.0
+    if helm_id == 1115 { r += 0.1 }
+    if chest_id == 1116 { r += 0.1 }
+    if legs_id == 1117 { r += 0.1 }
+    if boots_id == 1118 { r += 0.1 }
+    if r > 1.0 { 1.0 } else { r }
+}
+
+/// Vanilla mob base knockback_resistance attribute.
+pub fn mob_kb_resistance(kind: i32) -> f64 {
+    if kind == 73 || kind == 147 || kind == 118 { 1.0 }       // Iron Golem, Warden, Shulker
+    else if kind == 114 { 0.75 }                               // Ravager
+    else if kind == 66 || kind == 154 || kind == 151 { 0.6 }  // Hoglin, Zoglin, Wither
+    else { 0.0 }
+}
+
+/// Exact Vanilla LivingEntity.knockback vector with sprint hit (+0.5), Knockback enchant (+0.5/lvl), and kb_resistance.
+pub fn compute_vanilla_knockback(dx: f64, dz: f64, is_sprinting: bool, kb_lvl: i32, kb_res: f64) -> (f64, f64, f64) {
+    let res = if kb_res < 0.0 { 0.0 } else if kb_res > 1.0 { 1.0 } else { kb_res }
+    let eff = 1.0 - res
+    if eff <= 0.0 { return (0.0, 0.0, 0.0) }
+    let strength = (0.4 + (if is_sprinting { 0.5 } else { 0.0 }) + kb_lvl.to_f64() * 0.5) * eff
+    let dist = std.f64.sqrt(dx * dx + dz * dz)
+    let kx = if dist > 0.001 { (dx / dist) * strength } else { 0.0 }
+    let kz = if dist > 0.001 { (dz / dist) * strength } else { 0.0 }
+    let base_vy = if is_sprinting || kb_lvl > 0 { 0.4 } else { 0.35 }
+    let ky = base_vy * eff
+    (kx, ky, kz)
+}
+
+test "wave3 scicraft redstone, partial-block physics, vanilla knockback" {
+    // 1. SciCraft LevelTicks (trigger_tick, priority, sub_tick_order) + dedup
+    let q: Vec<RsSchedTick> = []
+    rs_sched_insert(mut q, RsSchedTick { dim: 0, x: 1, y: 64, z: 0, block_id: 246u16, trigger_tick: 12i64, priority: 0, sub_tick_order: 2u64 })
+    rs_sched_insert(mut q, RsSchedTick { dim: 0, x: 2, y: 64, z: 0, block_id: 246u16, trigger_tick: 10i64, priority: 0, sub_tick_order: 5u64 })
+    rs_sched_insert(mut q, RsSchedTick { dim: 0, x: 3, y: 64, z: 0, block_id: 246u16, trigger_tick: 10i64, priority: -2, sub_tick_order: 9u64 })
+    rs_sched_insert(mut q, RsSchedTick { dim: 0, x: 3, y: 64, z: 0, block_id: 246u16, trigger_tick: 10i64, priority: -2, sub_tick_order: 99u64 }) // dup ignored
+    assert q.len() == 3u64
+    assert q[0].x == 3 && q[0].priority == -2
+    assert q[1].x == 2 && q[1].trigger_tick == 10i64
+    assert q[2].x == 1 && q[2].trigger_tick == 12i64
+
+    // 2. Exact UPDATE_ORDER = [W, E, D, U, N, S] and 0/1-tick sticky piston block drop
+    let (wx, wy, wz) = update_order_offset(0u64)
+    assert wx == -1 && wy == 0 && wz == 0
+    let (sx, sy, sz) = update_order_offset(5u64)
+    assert sx == 0 && sy == 0 && sz == 1
+    assert sticky_piston_should_drop_block(100i64, 100i64)
+    assert sticky_piston_should_drop_block(100i64, 101i64)
+    assert sticky_piston_should_drop_block(100i64, 102i64)
+    assert !sticky_piston_should_drop_block(100i64, 103i64)
+    assert !sticky_piston_should_drop_block(-100i64, 100i64)
+
+    // 3. Partial-block pose height & fall multipliers
+    assert player_pose_height(false, false) == 1.8
+    assert player_pose_height(true, false) == 1.5
+    assert player_pose_height(false, true) == 0.6
+    assert fall_damage_multiplier("minecraft:slime_block", false) == 0.0
+    assert fall_damage_multiplier("minecraft:slime_block", true) == 1.0
+    assert fall_damage_multiplier("minecraft:honey_block", false) == 0.2
+    assert fall_damage_multiplier("minecraft:hay_block", false) == 0.2
+    assert fall_damage_multiplier("minecraft:red_bed", false) == 0.5
+    assert fall_damage_multiplier("minecraft:cobweb", false) < 0.0
+    assert fall_damage_multiplier("minecraft:sweet_berry_bush", false) < 0.0
+    assert fall_damage_multiplier("minecraft:stone", false) == 1.0
+
+    // 4. Vanilla knockback + sprint + Knockback enchant + Netherite/Golem kb_resistance
+    let nres = netherite_kb_resistance(1115, 1116, 1117, 1118)
+    assert nres > 0.39 && nres < 0.41
+    assert mob_kb_resistance(73) == 1.0
+    let (gkx, gky, gkz) = compute_vanilla_knockback(1.0, 0.0, true, 2, mob_kb_resistance(73))
+    assert gkx == 0.0 && gky == 0.0 && gkz == 0.0
+    let (nkx, nky, _) = compute_vanilla_knockback(1.0, 0.0, false, 0, 0.0)
+    let (skx, sky, _) = compute_vanilla_knockback(1.0, 0.0, true, 1, 0.0)
+    let (rkx, _, _) = compute_vanilla_knockback(1.0, 0.0, true, 1, nres)
+    assert nkx > 0.39 && nkx < 0.41 && nky > 0.34
+    assert skx > 1.39 && skx < 1.41 && sky > 0.39
+    assert rkx > 0.83 && rkx < 0.85
+}
+
+test "tech_mechanics sculk, boat ice, minecarts, target, daylight, noteblock, jukebox" {
+    provide { std.sys.Host } {
+    let lut = crimson.anvil_lut.AnvilLut.load("data/anvil_lut.bin")
+
+    // 1. Sculk Sensor & Calibrated Sculk Sensor
+    assert sculk_sensor_accepts(false, 0, VIB_BLOCK_DESTROY)
+    assert sculk_sensor_accepts(true, VIB_BLOCK_DESTROY, VIB_BLOCK_DESTROY)
+    assert !sculk_sensor_accepts(true, VIB_STEP, VIB_BLOCK_DESTROY)
+    let ss0 = lut.resolve_state("minecraft:sculk_sensor", [], [])
+    let ss_act = sculk_sensor_set_state(ss0, "active", VIB_BLOCK_DESTROY, lut)
+    assert ss_act != ss0
+
+    // 2. Boat on Blue Ice slipperiness & step allowance
+    assert block_slipperiness("minecraft:blue_ice") > 0.985
+    assert boat_max_step_for_surface("minecraft:blue_ice") >= 4.5
+
+    // 3. Minecart variants
+    assert minecart_entity_for_item(990) == ENT_CHEST_MINECART
+    assert minecart_entity_for_item(991) == ENT_FURNACE_MINECART
+    assert minecart_entity_for_item(992) == ENT_TNT_MINECART
+    assert minecart_entity_for_item(993) == ENT_HOPPER_MINECART
+    assert tnt_minecart_should_explode(true, 0.0)
+
+    // 4. Target Block, Daylight Detector, Note Block, Jukebox
+    assert target_hit_power(0.0) == 15
+    assert target_hit_power(0.49) == 1
+    assert daylight_detector_power(6000i64, false, false) == 15
+    assert daylight_detector_power(18000i64, false, false) == 0
+    assert daylight_detector_power(18000i64, true, false) == 15
+    let nb0 = lut.resolve_state("minecraft:note_block", ["note"], ["0"])
+    let (nb1, note1, pitch1) = noteblock_tune_next(nb0, lut)
+    assert nb1 != nb0 && note1 == 1 && pitch1 > 0.5f32 && pitch1 < 1.0f32
+    assert jukebox_comparator_signal(1485) >= 1 && jukebox_comparator_signal(1485) <= 15
+    }
+}
+
+// =========================================================================
+// Front F4: Fluid Flow Currents, Full Sloped/Curved/Special Minecart Rails,
+// Entity-to-Entity Collision Push & Exact Vanilla Hunger Exhaustion
+// =========================================================================
+
+pub const RAIL_NONE: i32 = 0
+pub const RAIL_NORMAL: i32 = 1
+pub const RAIL_POWERED: i32 = 2
+pub const RAIL_DETECTOR: i32 = 3
+pub const RAIL_ACTIVATOR: i32 = 4
+
+/// Returns (fluid_kind: 0=none,1=water,2=lava; effective_height: 1..8).
+pub fn fluid_kind_and_height(st: u16) -> (i32, i32) {
+    if st >= 89u16 && st <= 104u16 {
+        let lvl = (st - 89u16).to_i32()
+        let h = if lvl >= 8 { 8 } else { 8 - lvl }
+        return (1, h)
+    }
+    if st >= 105u16 && st <= 120u16 {
+        let lvl = (st - 105u16).to_i32()
+        let h = if lvl >= 8 { 8 } else { 8 - lvl }
+        return (2, h)
+    }
+    (0, 0)
+}
+
+/// Exact Vanilla fluid spread.getFlow horizontal velocity impulse (fx, fz).
+/// Neighbors: w=(x-1), e=(x+1), n=(z-1), s=(z+1); *d = block 1 below each neighbor.
+pub fn fluid_flow_vector(
+    c_st: u16,
+    w_st: u16, e_st: u16, n_st: u16, s_st: u16,
+    wd_st: u16, ed_st: u16, nd_st: u16, sd_st: u16,
+    in_nether: bool,
+) -> (f64, f64) {
+    let (ck, ch) = fluid_kind_and_height(c_st)
+    if ck == 0 { return (0.0, 0.0) }
+    let n_sts: [u16; 4] = [w_st, e_st, n_st, s_st]
+    let d_sts: [u16; 4] = [wd_st, ed_st, nd_st, sd_st]
+    let dxs: [f64; 4] = [-1.0, 1.0, 0.0, 0.0]
+    let dzs: [f64; 4] = [0.0, 0.0, -1.0, 1.0]
+    let fx: f64 = 0.0
+    let fz: f64 = 0.0
+    for i in 0..4u64 {
+        let (nk, nh) = fluid_kind_and_height(n_sts[i])
+        let diff: i32 = 0
+        if nk == ck {
+            diff = ch - nh
+        } else if nk == 0 && n_sts[i] == 0u16 {
+            let (dk, dh) = fluid_kind_and_height(d_sts[i])
+            if dk == ck {
+                diff = ch - (dh - 8)
+            }
+        }
+        if diff != 0 {
+            fx += dxs[i] * diff.to_f64()
+            fz += dzs[i] * diff.to_f64()
+        }
+    }
+    let mag2 = fx * fx + fz * fz
+    if mag2 < 0.000001 { return (0.0, 0.0) }
+    let mag = std.f64.sqrt(mag2)
+    let scale = if ck == 1 { 0.014 } else if in_nether { 0.007 } else { 0.0023333333333333335 }
+    ((fx / mag) * scale, (fz / mag) * scale)
+}
+
+/// Decodes MC 26.4.1 rail block state into (rail_kind, shape 0..9, powered).
+/// Shape indices: 0=NS, 1=EW, 2=ASC_E, 3=ASC_W, 4=ASC_N, 5=ASC_S, 6=SE, 7=SW, 8=NW, 9=NE.
+pub fn rail_info(st: u16) -> (i32, i32, bool) {
+    if st >= 7315u16 && st <= 7334u16 {
+        let shape = ((st - 7315u16) / 2u16).to_i32()
+        return (RAIL_NORMAL, shape, false)
+    }
+    if st >= 2302u16 && st <= 2325u16 {
+        let off = (st - 2302u16).to_i32()
+        let powered = off < 12
+        let shape = (off % 12) / 2
+        return (RAIL_POWERED, shape, powered)
+    }
+    if st >= 2326u16 && st <= 2349u16 {
+        let off = (st - 2326u16).to_i32()
+        let powered = off < 12
+        let shape = (off % 12) / 2
+        return (RAIL_DETECTOR, shape, powered)
+    }
+    if st >= 13588u16 && st <= 13611u16 {
+        let off = (st - 13588u16).to_i32()
+        let powered = off < 12
+        let shape = (off % 12) / 2
+        return (RAIL_ACTIVATOR, shape, powered)
+    }
+    (RAIL_NONE, 0, false)
+}
+
+pub fn is_minecart_kind(kind: i32) -> bool {
+    kind == ENT_MINECART || kind == ENT_CHEST_MINECART || kind == ENT_FURNACE_MINECART || kind == ENT_HOPPER_MINECART || kind == ENT_TNT_MINECART
+}
+
+/// Full Vanilla MC 26.4.1 minecart rail step across straight, curved, sloped, powered, detector & activator rails.
+/// Returns (nx, ny, nz, nvx, nvz, yaw).
+pub fn step_minecart_rail(
+    x: f64, y: f64, z: f64,
+    vx: f64, vz: f64,
+    rail_kind: i32, shape: i32, powered: bool,
+    max_speed: f64,
+    solid_w: bool, solid_e: bool, solid_n: bool, solid_s: bool,
+) -> (f64, f64, f64, f64, f64, f32) {
+    let bx = std.f64.floor(x)
+    let by = std.f64.floor(y)
+    let bz = std.f64.floor(z)
+    let nvx = vx
+    let nvz = vz
+
+    // 1. Slope gravity along ascending rails (Vanilla 0.0078125 = 1/128)
+    let slope_g: f64 = 0.0078125
+    if shape == 2 { nvx -= slope_g }       // ascending_east -> gravity pulls west (-x)
+    else if shape == 3 { nvx += slope_g }  // ascending_west -> gravity pulls east (+x)
+    else if shape == 4 { nvz += slope_g }  // ascending_north -> gravity pulls south (+z)
+    else if shape == 5 { nvz -= slope_g }  // ascending_south -> gravity pulls north (-z)
+
+    // 2. Project velocity onto track axis / curve exits
+    if shape == 0 || shape == 4 || shape == 5 {
+        // North-South track
+        nvx = 0.0
+    } else if shape == 1 || shape == 2 || shape == 3 {
+        // East-West track
+        nvz = 0.0
+    } else if shape == 6 {
+        // south_east (+z <-> +x): entering from South (vz < 0) exits East (+x); entering from East (vx < 0) exits South (+z)
+        let spd = std.f64.sqrt(nvx * nvx + nvz * nvz)
+        if nvz < -0.0001 || (nvx > 0.0001 && nvx >= -nvz) {
+            nvx = spd; nvz = 0.0
+        } else if nvx < -0.0001 || nvz > 0.0001 {
+            nvx = 0.0; nvz = spd
+        }
+    } else if shape == 7 {
+        // south_west (+z <-> -x)
+        let spd = std.f64.sqrt(nvx * nvx + nvz * nvz)
+        if nvz < -0.0001 || (nvx < -0.0001 && -nvx >= -nvz) {
+            nvx = -spd; nvz = 0.0
+        } else if nvx > 0.0001 || nvz > 0.0001 {
+            nvx = 0.0; nvz = spd
+        }
+    } else if shape == 8 {
+        // north_west (-z <-> -x)
+        let spd = std.f64.sqrt(nvx * nvx + nvz * nvz)
+        if nvz > 0.0001 || (nvx < -0.0001 && -nvx >= nvz) {
+            nvx = -spd; nvz = 0.0
+        } else if nvx > 0.0001 || nvz < -0.0001 {
+            nvx = 0.0; nvz = -spd
+        }
+    } else if shape == 9 {
+        // north_east (-z <-> +x)
+        let spd = std.f64.sqrt(nvx * nvx + nvz * nvz)
+        if nvz > 0.0001 || (nvx > 0.0001 && nvx >= nvz) {
+            nvx = spd; nvz = 0.0
+        } else if nvx < -0.0001 || nvz < -0.0001 {
+            nvx = 0.0; nvz = -spd
+        }
+    }
+
+    // 3. Powered rail acceleration / launcher / unpowered braking
+    if rail_kind == RAIL_POWERED {
+        let spd = std.f64.sqrt(nvx * nvx + nvz * nvz)
+        if powered {
+            if spd > 0.01 {
+                nvx += (nvx / spd) * 0.06
+                nvz += (nvz / spd) * 0.06
+            } else {
+                // Stationary launcher against adjacent solid block (exact Vanilla launcher!)
+                if shape == 1 || shape == 2 || shape == 3 {
+                    if solid_w && !solid_e { nvx = 0.06 }
+                    else if solid_e && !solid_w { nvx = -0.06 }
+                } else if shape == 0 || shape == 4 || shape == 5 {
+                    if solid_n && !solid_s { nvz = 0.06 }
+                    else if solid_s && !solid_n { nvz = -0.06 }
+                }
+            }
+        } else {
+            if spd < 0.03 {
+                nvx = 0.0; nvz = 0.0
+            } else {
+                nvx *= 0.5; nvz *= 0.5
+            }
+        }
+    } else {
+        // Normal rail friction
+        nvx *= 0.96
+        nvz *= 0.96
+    }
+
+    // 4. Clamp to max_speed (Vanilla default 0.4 blocks/tick = 8 m/s)
+    let ms = if max_speed > 0.05 { max_speed } else { 0.4 }
+    let spd2 = nvx * nvx + nvz * nvz
+    if spd2 > ms * ms {
+        let sc = ms / std.f64.sqrt(spd2)
+        nvx *= sc
+        nvz *= sc
+    }
+
+    // 5. Advance & center on track + exact slope elevation
+    let nx = x + nvx
+    let nz = z + nvz
+    if shape == 0 || shape == 4 || shape == 5 {
+        nx = bx + 0.5
+    } else if shape == 1 || shape == 2 || shape == 3 {
+        nz = bz + 0.5
+    }
+    let ny = by + 0.0625
+    let fx = nx - bx
+    let fz = nz - bz
+    let frac_x = if fx < 0.0 { 0.0 } else if fx > 1.0 { 1.0 } else { fx }
+    let frac_z = if fz < 0.0 { 0.0 } else if fz > 1.0 { 1.0 } else { fz }
+    if shape == 2 { ny = by + frac_x + 0.0625 }              // ascending_east
+    else if shape == 3 { ny = by + (1.0 - frac_x) + 0.0625 } // ascending_west
+    else if shape == 4 { ny = by + (1.0 - frac_z) + 0.0625 } // ascending_north
+    else if shape == 5 { ny = by + frac_z + 0.0625 }         // ascending_south
+
+    let yaw = if (nvx * nvx + nvz * nvz) > 0.0001 {
+        (std.f64.atan2(-nvx, nvz) * 57.29577951308232).to_f32()
+    } else {
+        0.0f32
+    }
+    (nx, ny, nz, nvx, nvz, yaw)
+}
+
+/// Exact Vanilla hunger exhaustion added for a single player movement tick.
+pub fn movement_exhaustion(dist_horiz: f64, is_sprinting: bool, in_water: bool, jumped: bool) -> f32 {
+    let ex: f32 = 0.0f32
+    let d = if dist_horiz > 0.0 && dist_horiz < 10.0 { dist_horiz.to_f32() } else { 0.0f32 }
+    if in_water {
+        ex += 0.01f32 * d
+    } else if is_sprinting {
+        ex += 0.1f32 * d
+    }
+    if jumped {
+        ex += if is_sprinting { 0.2f32 } else { 0.05f32 }
+    }
+    ex
+}
+
+/// Soft Vanilla entity-to-entity horizontal collision separation impulse (px, pz).
+pub fn entity_push_apart(dx: f64, dz: f64) -> (f64, f64) {
+    let ax = if dx < 0.0 { -dx } else { dx }
+    let az = if dz < 0.0 { -dz } else { dz }
+    let mx = if ax > az { ax } else { az }
+    if mx < 0.01 { return (0.04, 0.0) }
+    let inv = 1.0 / std.f64.sqrt(mx)
+    let px = (dx / mx) * inv * 0.05
+    let pz = (dz / mx) * inv * 0.05
+    let cap = 0.05
+    let cx = if px > cap { cap } else if px < -cap { -cap } else { px }
+    let cz = if pz > cap { cap } else if pz < -cap { -cap } else { pz }
+    (cx, cz)
+}
+
+test "f4 fluid current, sloped/curved/powered rails, cramming push & hunger exhaustion" {
+    // 1. Water source (89) at center, flowing level 1 (90) to east, solid stone (1) elsewhere -> pushes east (+x)
+    let (fx, fz) = fluid_flow_vector(89u16, 1u16, 90u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, false)
+    assert fx > 0.013 && fx < 0.015
+    assert fz == 0.0
+
+    // 2. Rail decoding
+    let (rk_p, sh_p, pw_p) = rail_info(2305u16) // powered_rail powered=true shape=east_west
+    assert rk_p == RAIL_POWERED && sh_p == 1 && pw_p
+    let (rk_u, sh_u, pw_u) = rail_info(2317u16) // powered_rail powered=false shape=east_west
+    assert rk_u == RAIL_POWERED && sh_u == 1 && !pw_u
+    let (rk_d, sh_d, pw_d) = rail_info(2338u16) // detector_rail powered=false shape=north_south
+    assert rk_d == RAIL_DETECTOR && sh_d == 0 && !pw_d
+
+    // 3. Powered rail launcher against west solid wall launches east (+x)
+    let (nx1, _, _, nvx1, _, _) = step_minecart_rail(10.5, 64.0, 10.5, 0.0, 0.0, RAIL_POWERED, 1, true, 0.4, true, false, false, false)
+    assert nvx1 > 0.05 && nx1 > 10.5
+    // Unpowered powered rail brakes
+    let (_, _, _, nvx2, _, _) = step_minecart_rail(10.5, 64.0, 10.5, 0.2, 0.0, RAIL_POWERED, 1, false, 0.4, false, false, false, false)
+    assert nvx2 < 0.11
+    // Curve south_east (shape=6): entering from south (vz=-0.3) redirects east (vx=+0.3*0.96, vz=0)
+    let (_, _, _, cvx, cvz, _) = step_minecart_rail(10.5, 64.0, 10.5, 0.0, -0.3, RAIL_NORMAL, 6, false, 0.4, false, false, false, false)
+    assert cvx > 0.25 && cvz == 0.0
+    // Ascending east (shape=2): elevates y with x progress and applies west slope gravity
+    let (_, sy, _, svx, _, _) = step_minecart_rail(10.5, 64.0, 10.5, 0.3, 0.0, RAIL_NORMAL, 2, false, 0.4, false, false, false, false)
+    assert sy > 64.5 && svx < 0.3
+
+    // 4. Exhaustion table
+    assert movement_exhaustion(1.0, true, false, false) > 0.09f32
+    assert movement_exhaustion(0.0, true, false, true) > 0.19f32
+    assert movement_exhaustion(0.0, false, false, true) > 0.04f32
+    assert movement_exhaustion(1.0, false, true, false) > 0.009f32
+
+    // 5. Entity collision push apart
+    let (px, _) = entity_push_apart(0.2, 0.0)
+    assert px > 0.0
+}

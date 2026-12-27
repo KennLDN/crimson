@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson_entities.fluids_fire_tables
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+
+// Runtime binary table loader (data/tables/*.bin, outside git).
+pub const NUM_BLOCKS: u64 = 1311u64
+pub const NUM_STATES: u64 = 37840u64
+pub const AIR_ID: u16 = 0u16
+pub const OBSIDIAN_ID: u16 = 4925u16
+pub const COBBLESTONE_ID: u16 = 14u16
+pub const STONE_ID: u16 = 1u16
+pub const BASALT_ID: u16 = 9084u16
+pub const BRITTLE_ICE_ID: u16 = 17651u16
+
+pub const BFLAG_INFINIBURN_OW: u16 = 1u16
+pub const BFLAG_INFINIBURN_NETHER: u16 = 2u16
+pub const BFLAG_TNT: u16 = 4u16
+pub const BFLAG_ICE: u16 = 8u16
+pub const BFLAG_SOUL_SOIL: u16 = 16u16
+pub const BFLAG_BLUE_ICE: u16 = 32u16
+pub const BFLAG_LIQUID_CONTAINER: u16 = 64u16
+pub const BFLAG_LIQUID_BLOCK: u16 = 128u16
+
+pub const SFLAG_IS_AIR: u8 = 1u8
+pub const SFLAG_IS_SOLID: u8 = 2u8
+pub const SFLAG_STURDY_UP: u8 = 4u8
+pub const SFLAG_WATERLOGGED: u8 = 8u8
+pub const SFLAG_CAN_HOLD_ANY: u8 = 16u8
+pub const SFLAG_CAN_HOLD_WATER: u8 = 32u8
+pub const SFLAG_CAN_HOLD_LAVA: u8 = 64u8
+pub const SFLAG_BLOCKS_FLUID_FLOW: u8 = 128u8
+
+@derive(Copy)
+pub struct BlockFF {
+    pub ignite_odds: u8,
+    pub burn_odds: u8,
+    pub bflags: u16,
+}
+
+@derive(Copy)
+pub struct StateFF {
+    pub block_id: u16,
+    pub fluid_packed: u8,
+    pub sflags: u8,
+    pub waterlog_target: u16,
+}
+
+pub struct FluidsFireTables {
+    pub water_ids: Vec<u16>,
+    pub lava_ids: Vec<u16>,
+    pub fire_ids: Vec<u16>,
+    pub blocks: Vec<BlockFF>,
+    pub states: Vec<StateFF>,
+}
+
+priv fn b64_val(c: u8) -> u32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_u32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 71u8).to_u32() }
+    if c >= 48u8 && c <= 57u8 { return (c + 4u8).to_u32() }
+    if c == 43u8 { return 62u32 }
+    if c == 47u8 { return 63u32 }
+    return 0u32
+}
+
+priv fn b64_decode(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1u64)
+        let c2 = s.byte(i + 2u64)
+        let c3 = s.byte(i + 3u64)
+        let v = (b64_val(c0) << 18u32) | (b64_val(c1) << 12u32) | (b64_val(c2) << 6u32) | b64_val(c3)
+        out.push(((v >> 16u32) & 255u32).to_u8())
+        if c2 != 61u8 { out.push(((v >> 8u32) & 255u32).to_u8()) }
+        if c3 != 61u8 { out.push((v & 255u32).to_u8()) }
+        i = i + 4u64
+    }
+    out
+}
+
+priv fn rd_u16(b: Vec<u8>, off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_i16(b: Vec<u8>, off: u64) -> i32 {
+    let v = rd_u16(b, off).to_i32()
+    if v >= 32768i32 { v - 65536i32 } else { v }
+}
+
+priv fn rd_u32(b: Vec<u8>, off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+
+pub fn load_fluids_fire_tables() -> FluidsFireTables needs { std.sys.Fs } {
+    let blob = read_table_bin("fluids_fire_tables.bin")
+    let off: u64 = 0u64
+    let water_ids: Vec<u16> = Vec.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 { water_ids.push(rd_u16(blob, off)); off = off + 2u64; i = i + 1u64 }
+    let lava_ids: Vec<u16> = Vec.with_capacity(16u64)
+    i = 0u64
+    while i < 16u64 { lava_ids.push(rd_u16(blob, off)); off = off + 2u64; i = i + 1u64 }
+    let fire_ids: Vec<u16> = Vec.with_capacity(512u64)
+    i = 0u64
+    while i < 512u64 { fire_ids.push(rd_u16(blob, off)); off = off + 2u64; i = i + 1u64 }
+    let blocks: Vec<BlockFF> = Vec.with_capacity(NUM_BLOCKS)
+    i = 0u64
+    while i < NUM_BLOCKS {
+        blocks.push(BlockFF { ignite_odds: blob[off], burn_odds: blob[off + 1u64], bflags: rd_u16(blob, off + 2u64) })
+        off = off + 4u64
+        i = i + 1u64
+    }
+    let num_runs = rd_u32(blob, off).to_u64()
+    off = off + 4u64
+    let states: Vec<StateFF> = Vec.with_capacity(NUM_STATES)
+    let ri: u64 = 0u64
+    let sid: i32 = 0i32
+    while ri < num_runs {
+        let bid = rd_u16(blob, off)
+        let fpack = blob[off + 2u64]
+        let sf = blob[off + 3u64]
+        let wl_delta = rd_i16(blob, off + 4u64)
+        let rlen = rd_u16(blob, off + 6u64).to_u64()
+        off = off + 8u64
+        let k: u64 = 0u64
+        while k < rlen {
+            let wt: u16 = if wl_delta == 0i32 { 65535u16 } else { (sid + wl_delta).to_u16() }
+            states.push(StateFF { block_id: bid, fluid_packed: fpack, sflags: sf, waterlog_target: wt })
+            sid = sid + 1i32
+            k = k + 1u64
+        }
+        ri = ri + 1u64
+    }
+    FluidsFireTables { water_ids, lava_ids, fire_ids, blocks, states }
+}

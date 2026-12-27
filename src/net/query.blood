@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.query
+
+// Pure-Blood Minecraft GameSpy4 UDP Query Protocol (enable-query, query.port)
+// Spec:
+//   Magic: 0xFE 0xFD
+//   Type 9 (Handshake): request [0xFE, 0xFD, 0x09, sid(4B)] -> reply [0x09, sid(4B), "<token>\0"]
+//   Type 0 (Basic Stat, len==11): [0xFE, 0xFD, 0x00, sid(4B), token(4B BE)]
+//     -> [0x00, sid(4B), motd\0, "SMP\0", "world\0", "<online>\0", "<max>\0", port_u16_le, "0.0.0.0\0"]
+//   Type 0 (Full Stat, len>=15): [0xFE, 0xFD, 0x00, sid(4B), token(4B BE), 0,0,0,0]
+//     -> [0x00, sid(4B), "splitnum\0\x80\0", KV pairs\0, "\0\x01player_\0\0", names\0, "\0"]
+
+priv fn push_cstr(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.push_byte(0u8)
+}
+
+priv fn push_kv(mut out: std.bytes.Bytes, k: str, v: str) {
+    push_cstr(mut out, k)
+    push_cstr(mut out, v)
+}
+
+pub fn handle_query_packet(
+    req: [u8],
+    challenge: i32,
+    motd: str,
+    world_name: str,
+    online: i32,
+    max_players: i32,
+    host_port: u16,
+    players: Vec<str>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    out.clear()
+    if req.len() < 7u64 { return false }
+    if req[0u64] != 0xFEu8 || req[1u64] != 0xFDu8 { return false }
+    let ptype = req[2u64]
+    let sid0 = req[3u64]
+    let sid1 = req[4u64]
+    let sid2 = req[5u64]
+    let sid3 = req[6u64]
+
+    if ptype == 9u8 {
+        // Handshake -> return challenge token as ASCII decimal + NUL
+        out.push_byte(9u8)
+        out.push_byte(sid0); out.push_byte(sid1); out.push_byte(sid2); out.push_byte(sid3)
+        push_cstr(mut out, "$challenge")
+        return true
+    }
+
+    if ptype == 0u8 && req.len() >= 11u64 {
+        let tok = ((req[7u64].to_u32() << 24u32) | (req[8u64].to_u32() << 16u32) | (req[9u64].to_u32() << 8u32) | req[10u64].to_u32()).to_i32()
+        if tok != challenge { return false }
+        out.push_byte(0u8)
+        out.push_byte(sid0); out.push_byte(sid1); out.push_byte(sid2); out.push_byte(sid3)
+        if req.len() >= 15u64 {
+            // Full Stat
+            push_cstr(mut out, "splitnum")
+            out.push_byte(0x80u8)
+            out.push_byte(0x00u8)
+            push_kv(mut out, "hostname", motd)
+            push_kv(mut out, "gametype", "SMP")
+            push_kv(mut out, "game_id", "MINECRAFT")
+            push_kv(mut out, "version", "26.4.1")
+            push_kv(mut out, "plugins", "")
+            push_kv(mut out, "map", world_name)
+            push_kv(mut out, "numplayers", "$online")
+            push_kv(mut out, "maxplayers", "$max_players")
+            push_kv(mut out, "hostport", "$host_port")
+            push_kv(mut out, "hostip", "0.0.0.0")
+            out.push_byte(0u8)
+            out.push_byte(1u8)
+            push_cstr(mut out, "player_")
+            out.push_byte(0u8)
+            for pi in 0..players.len() {
+                push_cstr(mut out, players[pi])
+            }
+            out.push_byte(0u8)
+            return true
+        }
+        // Basic Stat
+        push_cstr(mut out, motd)
+        push_cstr(mut out, "SMP")
+        push_cstr(mut out, world_name)
+        push_cstr(mut out, "$online")
+        push_cstr(mut out, "$max_players")
+        out.push_byte((host_port & 0xFFu16).to_u8())
+        out.push_byte(((host_port >> 8u16) & 0xFFu16).to_u8())
+        push_cstr(mut out, "0.0.0.0")
+        return true
+    }
+    false
+}
+
+test "gamespy4 udp query handshake basic and full stat" {
+    let tok = 9876543
+    let out = std.bytes.Bytes.new()
+    let hs: Vec<u8> = [0xFEu8, 0xFDu8, 9u8, 1u8, 2u8, 3u8, 4u8]
+    assert handle_query_packet(hs.view_of(), tok, "Crimson", "world", 2, 1000, 25565u16, ["Alice", "Bob"], mut out)
+    assert out.byte(0u64) == 9u8
+    assert out.byte(1u64) == 1u8 && out.byte(4u64) == 4u8
+
+    let bq: Vec<u8> = [
+        0xFEu8, 0xFDu8, 0u8, 1u8, 2u8, 3u8, 4u8,
+        ((tok >> 24) & 0xFF).to_u8(), ((tok >> 16) & 0xFF).to_u8(), ((tok >> 8) & 0xFF).to_u8(), (tok & 0xFF).to_u8(),
+    ]
+    assert handle_query_packet(bq.view_of(), tok, "Crimson", "world", 2, 1000, 25565u16, ["Alice", "Bob"], mut out)
+    assert out.byte(0u64) == 0u8
+    assert out.len() > 20u64
+
+    let fq: Vec<u8> = [
+        0xFEu8, 0xFDu8, 0u8, 1u8, 2u8, 3u8, 4u8,
+        ((tok >> 24) & 0xFF).to_u8(), ((tok >> 16) & 0xFF).to_u8(), ((tok >> 8) & 0xFF).to_u8(), (tok & 0xFF).to_u8(),
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    assert handle_query_packet(fq.view_of(), tok, "Crimson", "world", 2, 1000, 25565u16, ["Alice", "Bob"], mut out)
+    assert out.byte(0u64) == 0u8
+    assert out.len() > 80u64
+}

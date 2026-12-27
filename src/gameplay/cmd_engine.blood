@@ -1,0 +1,1291 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Crimson MC 26.4.1 Brigadier Command Engine:
+// - Full Vanilla Target Selector Parser (@a, @p, @r, @s, @e, @n with [type=,name=,tag=,distance=,x/y/z/dx/dy/dz,gamemode=,limit=,sort=,scores={}])
+// - Relative/Absolute Coordinate Parser (~, ~delta)
+// - Datapack .mcfunction & #minecraft:load / #minecraft:tick Loader
+namespace crimson.cmd_engine
+
+pub struct ScoreCond {
+    pub obj: str,
+    pub min_v: i32,
+    pub max_v: i32,
+    pub has_min: bool,
+    pub has_max: bool,
+}
+
+pub struct SelectorSpec {
+    pub valid: bool,
+    pub kind: u8,         // 1=@a, 2=@p, 3=@r, 4=@s, 5=@e, 6=@n
+    pub has_type: bool,
+    pub type_neg: bool,
+    pub type_name: str,
+    pub has_name: bool,
+    pub name_neg: bool,
+    pub name_val: str,
+    pub req_tags: Vec<str>,
+    pub neg_tags: Vec<str>,
+    pub has_dist_min: bool,
+    pub has_dist_max: bool,
+    pub dist_min: f64,
+    pub dist_max: f64,
+    pub has_x: bool,
+    pub has_y: bool,
+    pub has_z: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub has_box: bool,
+    pub dx: f64,
+    pub dy: f64,
+    pub dz: f64,
+    pub has_gm: bool,
+    pub gm_neg: bool,
+    pub gm: i32,
+    pub has_limit: bool,
+    pub limit: i32,
+    pub sort_mode: u8,    // 0=arbitrary, 1=nearest, 2=furthest, 3=random
+    pub scores: Vec<ScoreCond>,
+    pub has_team: bool,
+    pub team_neg: bool,
+    pub team_val: str,
+    pub has_nbt: bool,
+    pub nbt_neg: bool,
+    pub nbt_str: str,
+    pub adv_keys: Vec<str>,
+    pub adv_vals: Vec<bool>,
+}
+
+pub fn empty_selector() -> SelectorSpec {
+    SelectorSpec {
+        valid: false, kind: 0u8,
+        has_type: false, type_neg: false, type_name: "",
+        has_name: false, name_neg: false, name_val: "",
+        req_tags: [], neg_tags: [],
+        has_dist_min: false, has_dist_max: false, dist_min: 0.0, dist_max: 1.0e9,
+        has_x: false, has_y: false, has_z: false, x: 0.0, y: 0.0, z: 0.0,
+        has_box: false, dx: 0.0, dy: 0.0, dz: 0.0,
+        has_gm: false, gm_neg: false, gm: 0,
+        has_limit: false, limit: 0, sort_mode: 0u8,
+        scores: [],
+        has_team: false, team_neg: false, team_val: "",
+        has_nbt: false, nbt_neg: false, nbt_str: "",
+        adv_keys: [], adv_vals: [],
+    }
+}
+
+pub fn split_cmd_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let depth: i32 = 0i32
+    let in_q: u8 = 0u8
+    let esc = false
+    let n = raw.len()
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if esc {
+            cur.push_byte(b)
+            esc = false
+            continue
+        }
+        if in_q != 0u8 {
+            cur.push_byte(b)
+            if b == 92u8 { esc = true }
+            else if b == in_q { in_q = 0u8 }
+            continue
+        }
+        if (b == 34u8 || b == 39u8) && (depth > 0i32 || cur.len() == 0u64) {
+            in_q = b
+            cur.push_byte(b)
+            continue
+        }
+        if b == 123u8 || b == 91u8 {
+            depth += 1i32
+            cur.push_byte(b)
+            continue
+        }
+        if (b == 125u8 || b == 93u8) && depth > 0i32 {
+            depth -= 1i32
+            cur.push_byte(b)
+            continue
+        }
+        if b == 32u8 && depth == 0i32 {
+            if cur.len() > 0u64 {
+                out.push(std.text.from_utf8_slice(cur.view_of()) ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(std.text.from_utf8_slice(cur.view_of()) ?? "")
+    }
+    out
+}
+
+pub fn parse_coord_f64(tok: str, base: f64) -> f64 {
+    if tok == "~" { return base }
+    let opt_rest: Option<str> = try { .Some(std.text.strip_prefix(tok, "~")?) } catch { _ => .None }
+    if opt_rest is .Some(rest) {
+        let d = try { std.num.parse_f64(rest)? } catch { _ => 0.0 }
+        return base + d
+    }
+    try { std.num.parse_f64(tok)? } catch { _ => base }
+}
+
+pub fn parse_coord_i32(tok: str, base: i32) -> i32 {
+    if tok == "~" { return base }
+    let opt_rest: Option<str> = try { .Some(std.text.strip_prefix(tok, "~")?) } catch { _ => .None }
+    if opt_rest is .Some(rest) {
+        let d = try { std.num.parse_i32(rest)? } catch { _ => 0i32 }
+        return base + d
+    }
+    try { std.num.parse_i32(tok)? } catch { _ => base }
+}
+
+pub fn parse_int_range(s: str) -> (bool, i32, bool, i32) {
+    // Supports "5", "1..5", "..5", "1.."
+    let idx: i64 = -1i64
+    let n = s.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if s.byte(i) == 46u8 && s.byte(i + 1u64) == 46u8 {
+            idx = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if idx < 0i64 {
+        let v = try { std.num.parse_i32(s)? } catch { _ => 0i32 }
+        return (true, v, true, v)
+    }
+    let left_b = std.bytes.Bytes.new()
+    for li in 0u64..idx.to_u64() { left_b.push_byte(s.byte(li)) }
+    let right_b = std.bytes.Bytes.new()
+    for ri in (idx.to_u64() + 2u64)..n { right_b.push_byte(s.byte(ri)) }
+    let ls = std.text.from_utf8_slice(left_b.view_of()) ?? ""
+    let rs = std.text.from_utf8_slice(right_b.view_of()) ?? ""
+    let has_min = ls.len() > 0u64
+    let has_max = rs.len() > 0u64
+    let min_v = if has_min { try { std.num.parse_i32(ls)? } catch { _ => 0i32 } } else { -2147483647i32 }
+    let max_v = if has_max { try { std.num.parse_i32(rs)? } catch { _ => 0i32 } } else { 2147483647i32 }
+    (has_min, min_v, has_max, max_v)
+}
+
+pub fn parse_f64_range(s: str) -> (bool, f64, bool, f64) {
+    let idx: i64 = -1i64
+    let n = s.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if s.byte(i) == 46u8 && s.byte(i + 1u64) == 46u8 {
+            idx = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if idx < 0i64 {
+        let v = try { std.num.parse_f64(s)? } catch { _ => 0.0 }
+        return (true, v, true, v)
+    }
+    let left_b = std.bytes.Bytes.new()
+    for li in 0u64..idx.to_u64() { left_b.push_byte(s.byte(li)) }
+    let right_b = std.bytes.Bytes.new()
+    for ri in (idx.to_u64() + 2u64)..n { right_b.push_byte(s.byte(ri)) }
+    let ls = std.text.from_utf8_slice(left_b.view_of()) ?? ""
+    let rs = std.text.from_utf8_slice(right_b.view_of()) ?? ""
+    let has_min = ls.len() > 0u64
+    let has_max = rs.len() > 0u64
+    let min_v = if has_min { try { std.num.parse_f64(ls)? } catch { _ => 0.0 } } else { 0.0 }
+    let max_v = if has_max { try { std.num.parse_f64(rs)? } catch { _ => 1.0e9 } } else { 1.0e9 }
+    (has_min, min_v, has_max, max_v)
+}
+
+pub fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let depth: i32 = 0i32
+    let in_q: u8 = 0u8
+    let esc = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if esc { cur.push_byte(b); esc = false; continue }
+        if in_q != 0u8 {
+            cur.push_byte(b)
+            if b == 92u8 { esc = true }
+            else if b == in_q { in_q = 0u8 }
+            continue
+        }
+        if b == 34u8 || b == 39u8 { in_q = b; cur.push_byte(b); continue }
+        if b == 123u8 || b == 91u8 { depth += 1i32 }
+        else if (b == 125u8 || b == 93u8) && depth > 0i32 { depth -= 1i32 }
+        if b == sep && depth == 0i32 {
+            out.push(std.text.from_utf8_slice(cur.view_of()) ?? "")
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(std.text.from_utf8_slice(cur.view_of()) ?? "")
+    }
+    out
+}
+
+pub fn parse_gm_str(s: str) -> i32 {
+    if s == "survival" || s == "0" { 0 }
+    else if s == "creative" || s == "1" { 1 }
+    else if s == "adventure" || s == "2" { 2 }
+    else if s == "spectator" || s == "3" { 3 }
+    else { -1 }
+}
+
+pub fn parse_selector(tok: str) -> SelectorSpec {
+    let spec = empty_selector()
+    if tok.len() < 2u64 || tok.byte(0u64) != 64u8 { return spec } // '@'
+    let c1 = tok.byte(1u64)
+    if c1 == 97u8 { spec.kind = 1u8 }       // @a
+    else if c1 == 112u8 { spec.kind = 2u8; spec.has_limit = true; spec.limit = 1; spec.sort_mode = 1u8 } // @p
+    else if c1 == 114u8 { spec.kind = 3u8; spec.has_limit = true; spec.limit = 1; spec.sort_mode = 3u8 } // @r
+    else if c1 == 115u8 { spec.kind = 4u8; spec.has_limit = true; spec.limit = 1 } // @s
+    else if c1 == 101u8 { spec.kind = 5u8 } // @e
+    else if c1 == 110u8 { spec.kind = 6u8; spec.has_limit = true; spec.limit = 1; spec.sort_mode = 1u8 } // @n
+    else { return spec }
+    spec.valid = true
+    if tok.len() == 2u64 { return spec }
+    if tok.byte(2u64) != 91u8 || tok.byte(tok.len() - 1u64) != 93u8 {
+        spec.valid = false
+        return spec
+    }
+    let inner_b = std.bytes.Bytes.new()
+    for i in 3u64..(tok.len() - 1u64) { inner_b.push_byte(tok.byte(i)) }
+    let inner = std.text.from_utf8_slice(inner_b.view_of()) ?? ""
+    let pairs = split_top_level(inner, 44u8) // ','
+    for pi in 0u64..pairs.len() {
+        let kv = pairs[pi].trim()
+        let eq: i64 = -1i64
+        for ki in 0u64..kv.len() {
+            if kv.byte(ki) == 61u8 { eq = ki.to_i64(); break }
+        }
+        if eq <= 0i64 { continue }
+        let kb = std.bytes.Bytes.new()
+        for ki in 0u64..eq.to_u64() { kb.push_byte(kv.byte(ki)) }
+        let vb = std.bytes.Bytes.new()
+        for ki in (eq.to_u64() + 1u64)..kv.len() { vb.push_byte(kv.byte(ki)) }
+        let k = (std.text.from_utf8_slice(kb.view_of()) ?? "").trim()
+        let v = (std.text.from_utf8_slice(vb.view_of()) ?? "").trim()
+        if k == "type" {
+            spec.has_type = true
+            let opt_rest: Option<str> = try { .Some(std.text.strip_prefix(v, "!")?) } catch { _ => .None }
+    if opt_rest is .Some(rest) {
+                spec.type_neg = true
+                spec.type_name = (std.text.strip_prefix(rest, "minecraft:") ?? rest).clone()
+            } else {
+                spec.type_neg = false
+                spec.type_name = (std.text.strip_prefix(v, "minecraft:") ?? v).clone()
+            }
+        } else if k == "name" {
+            spec.has_name = true
+            let opt_rest: Option<str> = try { .Some(std.text.strip_prefix(v, "!")?) } catch { _ => .None }
+            if opt_rest is .Some(rest) {
+                spec.name_neg = true
+                spec.name_val = unquote_snbt(rest)
+            } else {
+                spec.name_neg = false
+                spec.name_val = unquote_snbt(v)
+            }
+        } else if k == "team" {
+            spec.has_team = true
+            let opt_rest: Option<str> = try { .Some(std.text.strip_prefix(v, "!")?) } catch { _ => .None }
+            if opt_rest is .Some(rest) {
+                spec.team_neg = true
+                spec.team_val = rest.clone()
+            } else {
+                spec.team_neg = false
+                spec.team_val = v.clone()
+            }
+        } else if k == "nbt" {
+            spec.has_nbt = true
+            let opt_rest: Option<str> = try { .Some(std.text.strip_prefix(v, "!")?) } catch { _ => .None }
+            if opt_rest is .Some(rest) {
+                spec.nbt_neg = true
+                spec.nbt_str = rest.clone()
+            } else {
+                spec.nbt_neg = false
+                spec.nbt_str = v.clone()
+            }
+        } else if k == "advancements" && v.len() >= 2u64 && v.byte(0u64) == 123u8 && v.byte(v.len() - 1u64) == 125u8 {
+            let ab = std.bytes.Bytes.new()
+            for ai in 1u64..(v.len() - 1u64) { ab.push_byte(v.byte(ai)) }
+            let astr = std.text.from_utf8_slice(ab.view_of()) ?? ""
+            let apairs = split_top_level(astr, 44u8)
+            for ai in 0u64..apairs.len() {
+                let ap = apairs[ai].trim()
+                let aeq: i64 = -1i64
+                for aki in 0u64..ap.len() { if ap.byte(aki) == 61u8 { aeq = aki.to_i64(); break } }
+                if aeq <= 0i64 { continue }
+                let akb = std.bytes.Bytes.new()
+                for aki in 0u64..aeq.to_u64() { akb.push_byte(ap.byte(aki)) }
+                let avb = std.bytes.Bytes.new()
+                for aki in (aeq.to_u64() + 1u64)..ap.len() { avb.push_byte(ap.byte(aki)) }
+                let ak = (std.text.from_utf8_slice(akb.view_of()) ?? "").trim()
+                let av = (std.text.from_utf8_slice(avb.view_of()) ?? "").trim()
+                spec.adv_keys.push(ak)
+                spec.adv_vals.push(av == "true")
+            }
+        } else if k == "tag" {
+            let opt_rest: Option<str> = try { .Some(std.text.strip_prefix(v, "!")?) } catch { _ => .None }
+    if opt_rest is .Some(rest) {
+                spec.neg_tags.push(rest.clone())
+            } else {
+                spec.req_tags.push(v.clone())
+            }
+        } else if k == "distance" {
+            let (hmin, dmin, hmax, dmax) = parse_f64_range(v)
+            spec.has_dist_min = hmin; spec.dist_min = dmin
+            spec.has_dist_max = hmax; spec.dist_max = dmax
+        } else if k == "x" {
+            spec.has_x = true; spec.x = try { std.num.parse_f64(v)? } catch { _ => 0.0 }
+        } else if k == "y" {
+            spec.has_y = true; spec.y = try { std.num.parse_f64(v)? } catch { _ => 0.0 }
+        } else if k == "z" {
+            spec.has_z = true; spec.z = try { std.num.parse_f64(v)? } catch { _ => 0.0 }
+        } else if k == "dx" {
+            spec.has_box = true; spec.dx = try { std.num.parse_f64(v)? } catch { _ => 0.0 }
+        } else if k == "dy" {
+            spec.has_box = true; spec.dy = try { std.num.parse_f64(v)? } catch { _ => 0.0 }
+        } else if k == "dz" {
+            spec.has_box = true; spec.dz = try { std.num.parse_f64(v)? } catch { _ => 0.0 }
+        } else if k == "gamemode" {
+            spec.has_gm = true
+            let opt_rest: Option<str> = try { .Some(std.text.strip_prefix(v, "!")?) } catch { _ => .None }
+    if opt_rest is .Some(rest) {
+                spec.gm_neg = true; spec.gm = parse_gm_str(rest)
+            } else {
+                spec.gm_neg = false; spec.gm = parse_gm_str(v)
+            }
+        } else if k == "limit" || k == "c" {
+            spec.has_limit = true
+            spec.limit = try { std.num.parse_i32(v)? } catch { _ => 1i32 }
+        } else if k == "sort" {
+            if v == "nearest" { spec.sort_mode = 1u8 }
+            else if v == "furthest" { spec.sort_mode = 2u8 }
+            else if v == "random" { spec.sort_mode = 3u8 }
+            else { spec.sort_mode = 0u8 }
+        } else if k == "scores" && v.len() >= 2u64 && v.byte(0u64) == 123u8 && v.byte(v.len() - 1u64) == 125u8 {
+            let sb = std.bytes.Bytes.new()
+            for si in 1u64..(v.len() - 1u64) { sb.push_byte(v.byte(si)) }
+            let sc_str = std.text.from_utf8_slice(sb.view_of()) ?? ""
+            let sc_pairs = split_top_level(sc_str, 44u8)
+            for si in 0u64..sc_pairs.len() {
+                let sp = sc_pairs[si].trim()
+                let seq: i64 = -1i64
+                for ski in 0u64..sp.len() {
+                    if sp.byte(ski) == 61u8 { seq = ski.to_i64(); break }
+                }
+                if seq <= 0i64 { continue }
+                let okb = std.bytes.Bytes.new()
+                for ski in 0u64..seq.to_u64() { okb.push_byte(sp.byte(ski)) }
+                let ovb = std.bytes.Bytes.new()
+                for ski in (seq.to_u64() + 1u64)..sp.len() { ovb.push_byte(sp.byte(ski)) }
+                let obj = (std.text.from_utf8_slice(okb.view_of()) ?? "").trim()
+                let rng = (std.text.from_utf8_slice(ovb.view_of()) ?? "").trim()
+                let (hmin, minv, hmax, maxv) = parse_int_range(rng)
+                spec.scores.push(ScoreCond {
+                    obj: obj, min_v: minv, max_v: maxv, has_min: hmin, has_max: hmax,
+                })
+            }
+        }
+    }
+    spec
+}
+
+pub fn parse_mcfunction_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = raw.split("\n")
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.len() == 0u64 { continue }
+        if ln.byte(0u64) == 35u8 { continue } // '#' comment
+        let clean = std.text.strip_prefix(ln, "/") ?? ln
+        if clean.len() > 0u64 { out.push(clean) }
+    }
+    out
+}
+
+pub fn parse_json_values_array(raw: str) -> Vec<str> {
+    // Extracts string entries inside a Vanilla function tag JSON: {"values": ["ns:fn1", "ns:fn2"]}
+    let out: Vec<str> = []
+    let in_str = false
+    let cur = std.bytes.Bytes.new()
+    let seen_values = false
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 34u8 { // '"'
+            if in_str {
+                let s = std.text.from_utf8_slice(cur.view_of()) ?? ""
+                cur.clear()
+                in_str = false
+                if s == "values" {
+                    seen_values = true
+                } else if seen_values && s != "replace" && s.len() > 0u64 {
+                    out.push(s)
+                }
+            } else {
+                in_str = true
+                cur.clear()
+            }
+        } else if in_str {
+            cur.push_byte(b)
+        }
+    }
+    out
+}
+
+pub struct DatapackLootEntry {
+    pub item_name: str,
+    pub count: u8,
+}
+
+pub struct DatapackRecipe {
+    pub kind: u8, // 0 = crafting_shapeless, 1 = smelting, 2 = crafting_shaped
+    pub ingredients: Vec<str>,
+    pub pattern: Vec<str>,
+    pub key_chars: Vec<u8>,
+    pub key_items: Vec<str>,
+    pub result_item: str,
+    pub result_count: u8,
+}
+
+pub struct DatapackStore {
+    pub fns: Map<str, Vec<str>>,
+    pub load_fns: Vec<str>,
+    pub tick_fns: Vec<str>,
+    pub fn_tags: Map<str, Vec<str>>,
+    pub block_tags: Map<str, Vec<str>>,
+    pub item_tags: Map<str, Vec<str>>,
+    pub entity_tags: Map<str, Vec<str>>,
+    pub loot_overrides: Map<str, Vec<DatapackLootEntry>>,
+    pub recipe_overrides: Vec<DatapackRecipe>,
+    pub custom_advancements: Vec<str>,
+    pub predicates: Map<str, str>,
+}
+
+pub fn datapack_store_new() -> DatapackStore {
+    DatapackStore {
+        fns: Map.new(),
+        load_fns: [],
+        tick_fns: [],
+        fn_tags: Map.new(),
+        block_tags: Map.new(),
+        item_tags: Map.new(),
+        entity_tags: Map.new(),
+        loot_overrides: Map.new(),
+        recipe_overrides: [],
+        custom_advancements: [],
+        predicates: Map.new(),
+    }
+}
+
+priv fn sub_str(s: str, a: u64, b: u64) -> str {
+    let v = std.bytes.Bytes.with_capacity(if b > a { b - a } else { 0u64 })
+    for i in a..b { v.push_byte(s.byte(i)) }
+    std.text.from_utf8_slice(v.view_of()) ?? ""
+}
+
+priv fn json_extract_all_str_after_key(json_txt: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pat = "\"$key\""
+    let n = json_txt.len()
+    let pn = pat.len()
+    let i: u64 = 0u64
+    while i + pn < n {
+        let matched = true
+        for k in 0u64..pn {
+            if json_txt.byte(i + k) != pat.byte(k) { matched = false; break }
+        }
+        if matched {
+            let j = i + pn
+            while j < n && (json_txt.byte(j) == 32u8 || json_txt.byte(j) == 9u8 || json_txt.byte(j) == 10u8 || json_txt.byte(j) == 13u8 || json_txt.byte(j) == 58u8) {
+                j += 1u64
+            }
+            if j < n && json_txt.byte(j) == 34u8 {
+                let s0 = j + 1u64
+                let e = s0
+                while e < n && json_txt.byte(e) != 34u8 { e += 1u64 }
+                if e > s0 {
+                    out.push(sub_str(json_txt, s0, e))
+                }
+                i = e + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn json_extract_int_after_key(json_txt: str, key: str, default_val: i32) -> i32 {
+    let pat = "\"$key\""
+    let n = json_txt.len()
+    let pn = pat.len()
+    let i: u64 = 0u64
+    while i + pn < n {
+        let matched = true
+        for k in 0u64..pn {
+            if json_txt.byte(i + k) != pat.byte(k) { matched = false; break }
+        }
+        if matched {
+            let j = i + pn
+            while j < n && (json_txt.byte(j) == 32u8 || json_txt.byte(j) == 9u8 || json_txt.byte(j) == 10u8 || json_txt.byte(j) == 13u8 || json_txt.byte(j) == 58u8) {
+                j += 1u64
+            }
+            let acc: i32 = 0
+            let any = false
+            while j < n && json_txt.byte(j) >= 48u8 && json_txt.byte(j) <= 57u8 {
+                acc = acc * 10 + (json_txt.byte(j) - 48u8).to_i32()
+                any = true
+                j += 1u64
+            }
+            if any { return acc }
+        }
+        i += 1u64
+    }
+    default_val
+}
+
+pub fn parse_json_loot_table(json_txt: str) -> Vec<DatapackLootEntry> {
+    let out: Vec<DatapackLootEntry> = []
+    let names = json_extract_all_str_after_key(json_txt, "name")
+    let cnt_i = json_extract_int_after_key(json_txt, "count", 1)
+    let cnt: u8 = if cnt_i < 1 { 1u8 } else if cnt_i > 64 { 64u8 } else { cnt_i.to_u8() }
+    for i in 0u64..names.len() {
+        let nm = names[i].clone()
+        if nm.len() > 0u64 {
+            out.push(DatapackLootEntry { item_name: nm, count: cnt })
+        }
+    }
+    out
+}
+
+pub fn parse_json_recipe(json_txt: str) -> Option<DatapackRecipe> {
+    let types = json_extract_all_str_after_key(json_txt, "type")
+    if types.len() == 0u64 { return .None }
+    let rtype = types[0u64].clone()
+    let is_smelt = rtype == "minecraft:smelting" || rtype == "smelting"
+    let is_shapeless = rtype == "minecraft:crafting_shapeless" || rtype == "crafting_shapeless"
+    let is_shaped = rtype == "minecraft:crafting_shaped" || rtype == "crafting_shaped"
+    if !is_smelt && !is_shapeless && !is_shaped { return .None }
+    // Extract result id (MC 1.20.5+/26.4.1 uses "result": {"id": "...", "count": N})
+    let res_ids = json_extract_all_str_after_key(json_txt, "id")
+    if res_ids.len() == 0u64 { return .None }
+    let res_item = res_ids[res_ids.len() - 1u64].clone()
+    let rcnt_i = json_extract_int_after_key(json_txt, "count", 1)
+    let rcnt: u8 = if rcnt_i < 1 { 1u8 } else if rcnt_i > 64 { 64u8 } else { rcnt_i.to_u8() }
+    let ings: Vec<str> = []
+    if is_smelt {
+        let ing_s = json_extract_all_str_after_key(json_txt, "ingredient")
+        if ing_s.len() > 0u64 { ings.push(ing_s[0u64].clone()) }
+        else {
+            let item_s = json_extract_all_str_after_key(json_txt, "item")
+            if item_s.len() > 0u64 { ings.push(item_s[0u64].clone()) }
+        }
+    } else {
+        // Shapeless: extract "item" keys OR plain strings inside "ingredients": [...]
+        let item_s = json_extract_all_str_after_key(json_txt, "item")
+        for i in 0u64..item_s.len() { ings.push(item_s[i].clone()) }
+        if ings.len() == 0u64 {
+            // MC 1.21.2+/26.4.1 allows bare strings inside "ingredients": ["minecraft:dirt", ...]
+            let pat = "\"ingredients\""
+            let n = json_txt.len()
+            let pn = pat.len()
+            let pos: u64 = 0u64
+            while pos + pn < n {
+                let m = true
+                for k in 0u64..pn {
+                    if json_txt.byte(pos + k) != pat.byte(k) { m = false; break }
+                }
+                if m {
+                    let j = pos + pn
+                    while j < n && json_txt.byte(j) != 91u8 { j += 1u64 } // '['
+                    if j < n {
+                        j += 1u64
+                        while j < n && json_txt.byte(j) != 93u8 { // ']'
+                            if json_txt.byte(j) == 34u8 {
+                                let s0 = j + 1u64
+                                let e = s0
+                                while e < n && json_txt.byte(e) != 34u8 { e += 1u64 }
+                                if e > s0 { ings.push(sub_str(json_txt, s0, e)) }
+                                j = e + 1u64
+                            } else {
+                                j += 1u64
+                            }
+                        }
+                    }
+                    break
+                }
+                pos += 1u64
+            }
+        }
+    }
+    if is_shaped {
+        let pat_rows: Vec<str> = []
+        let key_cs: Vec<u8> = []
+        let key_is: Vec<str> = []
+        let n_j = json_txt.len()
+        let ppat = "\"pattern\""
+        let pos_p: u64 = 0u64
+        while pos_p + ppat.len() < n_j {
+            let m = true
+            for k in 0u64..ppat.len() { if json_txt.byte(pos_p + k) != ppat.byte(k) { m = false; break } }
+            if m {
+                let j = pos_p + ppat.len()
+                while j < n_j && json_txt.byte(j) != 91u8 { j += 1u64 }
+                if j < n_j {
+                    j += 1u64
+                    while j < n_j && json_txt.byte(j) != 93u8 {
+                        if json_txt.byte(j) == 34u8 {
+                            let s0 = j + 1u64
+                            let e = s0
+                            while e < n_j && json_txt.byte(e) != 34u8 { e += 1u64 }
+                            if e > s0 { pat_rows.push(sub_str(json_txt, s0, e)) }
+                            j = e + 1u64
+                        } else { j += 1u64 }
+                    }
+                }
+                break
+            }
+            pos_p += 1u64
+        }
+        let kpat = "\"key\""
+        let pos_k: u64 = 0u64
+        while pos_k + kpat.len() < n_j {
+            let m = true
+            for k in 0u64..kpat.len() { if json_txt.byte(pos_k + k) != kpat.byte(k) { m = false; break } }
+            if m {
+                let j = pos_k + kpat.len()
+                while j < n_j && json_txt.byte(j) != 123u8 { j += 1u64 }
+                if j < n_j {
+                    let depth_k: i32 = 1
+                    j += 1u64
+                    while j < n_j && depth_k > 0 {
+                        let ch = json_txt.byte(j)
+                        if ch == 123u8 { depth_k += 1; j += 1u64 }
+                        else if ch == 125u8 { depth_k -= 1; j += 1u64 }
+                        else if depth_k == 1 && ch == 34u8 {
+                            let s0 = j + 1u64
+                            let e = s0
+                            while e < n_j && json_txt.byte(e) != 34u8 { e += 1u64 }
+                            let kstr = sub_str(json_txt, s0, e)
+                            j = e + 1u64
+                            while j < n_j && (json_txt.byte(j) == 32u8 || json_txt.byte(j) == 9u8 || json_txt.byte(j) == 10u8 || json_txt.byte(j) == 13u8 || json_txt.byte(j) == 58u8) { j += 1u64 }
+                            if j < n_j && json_txt.byte(j) == 34u8 {
+                                let v0 = j + 1u64
+                                let ve = v0
+                                while ve < n_j && json_txt.byte(ve) != 34u8 { ve += 1u64 }
+                                if kstr.len() == 1u64 && ve > v0 {
+                                    key_cs.push(kstr.byte(0u64))
+                                    key_is.push(sub_str(json_txt, v0, ve))
+                                }
+                                j = ve + 1u64
+                            } else if j < n_j && json_txt.byte(j) == 123u8 {
+                                let obj_start = j
+                                let d2: i32 = 1
+                                j += 1u64
+                                while j < n_j && d2 > 0 {
+                                    if json_txt.byte(j) == 123u8 { d2 += 1 }
+                                    else if json_txt.byte(j) == 125u8 { d2 -= 1 }
+                                    j += 1u64
+                                }
+                                let sub_obj = sub_str(json_txt, obj_start, j)
+                                let itms = json_extract_all_str_after_key(sub_obj, "item")
+                                if kstr.len() == 1u64 && itms.len() > 0u64 {
+                                    key_cs.push(kstr.byte(0u64))
+                                    key_is.push(itms[0u64].clone())
+                                }
+                            }
+                        } else { j += 1u64 }
+                    }
+                }
+                break
+            }
+            pos_k += 1u64
+        }
+        if pat_rows.len() == 0u64 || key_cs.len() == 0u64 { return .None }
+        return .Some(DatapackRecipe {
+            kind: 2u8,
+            ingredients: [],
+            pattern: pat_rows,
+            key_chars: key_cs,
+            key_items: key_is,
+            result_item: res_item,
+            result_count: rcnt,
+        })
+    }
+    if ings.len() == 0u64 { return .None }
+    .Some(DatapackRecipe {
+        kind: if is_smelt { 1u8 } else { 0u8 },
+        ingredients: ings,
+        pattern: [],
+        key_chars: [],
+        key_items: [],
+        result_item: res_item,
+        result_count: rcnt,
+    })
+}
+
+priv fn load_loot_dir(base_dir: str, ns: str, prefix: str, mut store: DatapackStore) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(base_dir)? } catch { _ => [] }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let full = "$base_dir/$name"
+        let opt_stem: Option<str> = try { .Some(std.text.strip_suffix(name, ".json")?) } catch { _ => .None }
+        if opt_stem is .Some(stem) {
+            let raw_b = std.bytes.Bytes.with_capacity(512)
+            let ok = try { let _ = std.sys.Fs.read_into(full, mut raw_b)?; true } catch { _ => false }
+            if ok {
+                let txt = std.text.from_utf8_slice(raw_b.view_of()) ?? ""
+                let parsed = parse_json_loot_table(txt)
+                if parsed.len() > 0u64 {
+                    let rel = if prefix.len() > 0u64 { "$prefix/$stem" } else { stem }
+                    let ns_key = "$ns:$rel"
+                    let p2: Vec<DatapackLootEntry> = []
+                    for pi in 0u64..parsed.len() {
+                        p2.push(DatapackLootEntry { item_name: parsed[pi].item_name.clone(), count: parsed[pi].count })
+                    }
+                    store.loot_overrides.insert(ns_key, move p2)
+                    store.loot_overrides.insert(rel, move parsed)
+                }
+            }
+        } else {
+            let next_p = if prefix.len() > 0u64 { "$prefix/$name" } else { name }
+            load_loot_dir(full, ns, next_p, mut store)
+        }
+    }
+}
+
+priv fn load_tag_dir(base_dir: str, ns: str, prefix: str, mut out_map: Map<str, Vec<str>>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(base_dir)? } catch { _ => [] }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let full = "$base_dir/$name"
+        let opt_stem: Option<str> = try { .Some(std.text.strip_suffix(name, ".json")?) } catch { _ => .None }
+        if opt_stem is .Some(stem) {
+            let raw_b = std.bytes.Bytes.with_capacity(512)
+            let ok = try { let _ = std.sys.Fs.read_into(full, mut raw_b)?; true } catch { _ => false }
+            if ok {
+                let txt = std.text.from_utf8_slice(raw_b.view_of()) ?? ""
+                let vals = parse_json_values_array(txt)
+                let rel = if prefix.len() > 0u64 { "$prefix/$stem" } else { stem }
+                let key = "$ns:$rel"
+                let merged: Vec<str> = if out_map.remove(key.clone()) is .Some(prev) { prev } else { [] }
+                for vi in 0u64..vals.len() { merged.push(vals[vi].clone()) }
+                out_map.insert(key, move merged)
+            }
+        } else {
+            let next_p = if prefix.len() > 0u64 { "$prefix/$name" } else { name }
+            load_tag_dir(full, ns, next_p, mut out_map)
+        }
+    }
+}
+
+priv fn load_adv_dir(base_dir: str, ns: str, prefix: str, mut out_adv: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(base_dir)? } catch { _ => [] }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let full = "$base_dir/$name"
+        let opt_stem: Option<str> = try { .Some(std.text.strip_suffix(name, ".json")?) } catch { _ => .None }
+        if opt_stem is .Some(stem) {
+            let rel = if prefix.len() > 0u64 { "$prefix/$stem" } else { stem }
+            out_adv.push("$ns:$rel")
+        } else {
+            let next_p = if prefix.len() > 0u64 { "$prefix/$name" } else { name }
+            load_adv_dir(full, ns, next_p, mut out_adv)
+        }
+    }
+}
+
+priv fn load_pred_dir(base_dir: str, ns: str, prefix: str, mut out_map: Map<str, str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(base_dir)? } catch { _ => [] }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let full = "$base_dir/$name"
+        let opt_stem: Option<str> = try { .Some(std.text.strip_suffix(name, ".json")?) } catch { _ => .None }
+        if opt_stem is .Some(stem) {
+            let raw_b = std.bytes.Bytes.with_capacity(512)
+            let ok = try { let _ = std.sys.Fs.read_into(full, mut raw_b)?; true } catch { _ => false }
+            if ok {
+                let txt = std.text.from_utf8_slice(raw_b.view_of()) ?? ""
+                let rel = if prefix.len() > 0u64 { "$prefix/$stem" } else { stem }
+                out_map.insert("$ns:$rel", txt)
+            }
+        } else {
+            let next_p = if prefix.len() > 0u64 { "$prefix/$name" } else { name }
+            load_pred_dir(full, ns, next_p, mut out_map)
+        }
+    }
+}
+
+priv fn load_recipe_dir(base_dir: str, mut store: DatapackStore) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(base_dir)? } catch { _ => [] }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let full = "$base_dir/$name"
+        let opt_stem: Option<str> = try { .Some(std.text.strip_suffix(name, ".json")?) } catch { _ => .None }
+        if opt_stem is .Some(_) {
+            let raw_b = std.bytes.Bytes.with_capacity(512)
+            let ok = try { let _ = std.sys.Fs.read_into(full, mut raw_b)?; true } catch { _ => false }
+            if ok {
+                let txt = std.text.from_utf8_slice(raw_b.view_of()) ?? ""
+                if parse_json_recipe(txt) is .Some(rec) {
+                    store.recipe_overrides.push(move rec)
+                }
+            }
+        } else {
+            load_recipe_dir(full, mut store)
+        }
+    }
+}
+
+priv fn load_fn_dir(base_dir: str, ns: str, sub_prefix: str, mut store: DatapackStore) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(base_dir)? } catch { _ => [] }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let full = "$base_dir/$name"
+        let opt_stem: Option<str> = try { .Some(std.text.strip_suffix(name, ".mcfunction")?) } catch { _ => .None }
+        if opt_stem is .Some(stem) {
+            let raw_b = std.bytes.Bytes.with_capacity(512)
+            let ok = try { let _ = std.sys.Fs.read_into(full, mut raw_b)?; true } catch { _ => false }
+            if ok {
+                let txt = std.text.from_utf8_slice(raw_b.view_of()) ?? ""
+                let fn_id = if sub_prefix.len() > 0u64 { "$ns:$sub_prefix/$stem" } else { "$ns:$stem" }
+                store.fns.insert(fn_id, parse_mcfunction_lines(txt))
+            }
+        } else {
+            let next_sub = if sub_prefix.len() > 0u64 { "$sub_prefix/$name" } else { name }
+            load_fn_dir(full, ns, next_sub, mut store)
+        }
+    }
+}
+
+pub fn load_datapacks(world_dir: str) -> DatapackStore needs { std.sys.Fs } {
+    let store = datapack_store_new()
+    let dp_root = "$world_dir/datapacks"
+    let packs = try { std.sys.Fs.list(dp_root)? } catch { _ => [] }
+    for pi in 0u64..packs.len() {
+        let pack = packs[pi].name
+        let data_dir = "$dp_root/$pack/data"
+        let nss = try { std.sys.Fs.list(data_dir)? } catch { _ => [] }
+        for ni in 0u64..nss.len() {
+            let ns = nss[ni].name
+            // Support both MC 1.21+ "function/" and legacy "functions/"
+            load_fn_dir("$data_dir/$ns/function", ns, "", mut store)
+            load_fn_dir("$data_dir/$ns/functions", ns, "", mut store)
+            // L4: Load custom JSON loot_table/ and recipe/ overrides (both 1.21+ singular & legacy plural)!
+            load_loot_dir("$data_dir/$ns/loot_table", ns, "", mut store)
+            load_loot_dir("$data_dir/$ns/loot_tables", ns, "", mut store)
+            load_recipe_dir("$data_dir/$ns/recipe", mut store)
+            load_recipe_dir("$data_dir/$ns/recipes", mut store)
+            load_tag_dir("$data_dir/$ns/tags/function", ns, "", mut store.fn_tags)
+            load_tag_dir("$data_dir/$ns/tags/functions", ns, "", mut store.fn_tags)
+            load_tag_dir("$data_dir/$ns/tags/block", ns, "", mut store.block_tags)
+            load_tag_dir("$data_dir/$ns/tags/blocks", ns, "", mut store.block_tags)
+            load_tag_dir("$data_dir/$ns/tags/item", ns, "", mut store.item_tags)
+            load_tag_dir("$data_dir/$ns/tags/items", ns, "", mut store.item_tags)
+            load_tag_dir("$data_dir/$ns/tags/entity_type", ns, "", mut store.entity_tags)
+            load_tag_dir("$data_dir/$ns/tags/entity_types", ns, "", mut store.entity_tags)
+            load_adv_dir("$data_dir/$ns/advancement", ns, "", mut store.custom_advancements)
+            load_adv_dir("$data_dir/$ns/advancements", ns, "", mut store.custom_advancements)
+            load_pred_dir("$data_dir/$ns/predicate", ns, "", mut store.predicates)
+            load_pred_dir("$data_dir/$ns/predicates", ns, "", mut store.predicates)
+            if ns == "minecraft" {
+                for tag_kind in 0i32..2i32 {
+                    let tname = if tag_kind == 0i32 { "load.json" } else { "tick.json" }
+                    let p1 = "$data_dir/minecraft/tags/function/$tname"
+                    let p2 = "$data_dir/minecraft/tags/functions/$tname"
+                    let tb = std.bytes.Bytes.with_capacity(256)
+                    let ok = try { let _ = std.sys.Fs.read_into(p1, mut tb)?; true } catch { _ => false }
+                    if !ok {
+                        tb.clear()
+                        ok = try { let _ = std.sys.Fs.read_into(p2, mut tb)?; true } catch { _ => false }
+                    }
+                    if ok {
+                        let txt = std.text.from_utf8_slice(tb.view_of()) ?? ""
+                        let vals = parse_json_values_array(txt)
+                        for vi in 0u64..vals.len() {
+                            if tag_kind == 0i32 { store.load_fns.push(vals[vi].clone()) }
+                            else { store.tick_fns.push(vals[vi].clone()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    store
+}
+
+test "cmd_engine selector parser and mcfunction loader" {
+    let s1 = parse_selector("@e[type=!player,tag=boss,tag=!dead,distance=2..15.5,scores={kills=3..10,pts=..5},limit=2,sort=nearest]")
+    assert s1.valid && s1.kind == 5u8
+    assert s1.has_type && s1.type_neg && s1.type_name == "player"
+    assert s1.req_tags.len() == 1u64 && s1.req_tags[0u64] == "boss"
+    assert s1.neg_tags.len() == 1u64 && s1.neg_tags[0u64] == "dead"
+    assert s1.has_dist_min && s1.dist_min == 2.0 && s1.has_dist_max && s1.dist_max == 15.5
+    assert s1.has_limit && s1.limit == 2 && s1.sort_mode == 1u8
+    assert s1.scores.len() == 2u64
+    assert s1.scores[0u64].obj == "kills" && s1.scores[0u64].min_v == 3 && s1.scores[0u64].max_v == 10
+    assert s1.scores[1u64].obj == "pts" && !s1.scores[1u64].has_min && s1.scores[1u64].max_v == 5
+
+    let lines = parse_mcfunction_lines("# header comment\n\n/scoreboard players add @s pts 1\nsay hello\n")
+    assert lines.len() == 2u64
+    assert lines[0u64] == "scoreboard players add @s pts 1"
+    assert lines[1u64] == "say hello"
+
+    let tag_vals = parse_json_values_array("{\"values\": [\"demo:init\", \"demo:setup\"]}")
+    assert tag_vals.len() == 2u64 && tag_vals[0u64] == "demo:init" && tag_vals[1u64] == "demo:setup"
+}
+
+test "cmd_engine datapack json loot_table and recipe loader" {
+    let lt = parse_json_loot_table("{\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:diamond\"}]}],\"count\":3}")
+    assert lt.len() == 1u64 && lt[0u64].item_name == "minecraft:diamond" && lt[0u64].count == 3u8
+    let r1 = parse_json_recipe("{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:dirt\",\"minecraft:dirt\"],\"result\":{\"id\":\"minecraft:emerald\",\"count\":2}}")
+    assert r1 is .Some(rec) && rec.kind == 0u8 && rec.ingredients.len() == 2u64 && rec.result_item == "minecraft:emerald" && rec.result_count == 2u8
+    let r2 = parse_json_recipe("{\"type\":\"minecraft:smelting\",\"ingredient\":\"minecraft:cobblestone\",\"result\":{\"id\":\"minecraft:diamond\",\"count\":1}}")
+    assert r2 is .Some(srec) && srec.kind == 1u8 && srec.ingredients[0u64] == "minecraft:cobblestone" && srec.result_item == "minecraft:diamond"
+}
+
+// =========================================================================
+// Front F2: Full Vanilla MC 26.4.1 SNBT Component-Bracket & Compound Parser
+// =========================================================================
+pub struct SnbtItemSpec {
+    pub item_name: str,
+    pub comp_keys: Vec<str>,
+    pub comp_vals: Vec<str>,
+}
+
+pub fn str_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let e = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(e - start)
+    for i in start..e { b.push_byte(s.byte(i)) }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn trim_ascii(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && (s.byte(a) == 32u8 || s.byte(a) == 9u8 || s.byte(a) == 10u8 || s.byte(a) == 13u8) { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == 32u8 || s.byte(b - 1u64) == 9u8 || s.byte(b - 1u64) == 10u8 || s.byte(b - 1u64) == 13u8) { b -= 1u64 }
+    str_slice(s, a, b)
+}
+
+pub fn unquote_snbt(raw: str) -> str {
+    let s = trim_ascii(raw)
+    // Strip outer single quotes and/or double quotes (e.g. '"Excalibur"' -> Excalibur)
+    for _ in 0..2u64 {
+        if s.len() >= 2u64 {
+            let f = s.byte(0u64)
+            let l = s.byte(s.len() - 1u64)
+            if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+                s = str_slice(s, 1u64, s.len() - 1u64)
+            }
+        }
+    }
+    s
+}
+
+/// Splits top-level comma-separated entries respecting nested {}, [], "...", '...'.
+pub fn split_snbt_entries(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i32 = 0
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    let start: u64 = 0u64
+    for i in 0..body.len() {
+        let ch = body.byte(i)
+        if esc { esc = false; continue }
+        if ch == 92u8 && (in_dq || in_sq) { esc = true; continue }
+        if ch == 34u8 && !in_sq { in_dq = !in_dq; continue }
+        if ch == 39u8 && !in_dq { in_sq = !in_sq; continue }
+        if !in_dq && !in_sq {
+            if ch == 123u8 || ch == 91u8 { depth += 1 }
+            else if ch == 125u8 || ch == 93u8 { depth -= 1 }
+            else if ch == 44u8 && depth == 0 {
+                let part = trim_ascii(str_slice(body, start, i))
+                if part.len() > 0u64 { out.push(part) }
+                start = i + 1u64
+            }
+        }
+    }
+    let tail = trim_ascii(str_slice(body, start, body.len()))
+    if tail.len() > 0u64 { out.push(tail) }
+    out
+}
+
+/// Parses `{k1:v1, k2:v2}` (or `k1=v1, k2=v2`) into parallel (keys, vals) respecting nesting.
+pub fn parse_snbt_kv(raw: str, sep_ch: u8) -> (Vec<str>, Vec<str>) {
+    let s = trim_ascii(raw)
+    if s.len() >= 2u64 && ((s.byte(0u64) == 123u8 && s.byte(s.len() - 1u64) == 125u8) || (s.byte(0u64) == 91u8 && s.byte(s.len() - 1u64) == 93u8)) {
+        s = str_slice(s, 1u64, s.len() - 1u64)
+    }
+    let parts = split_snbt_entries(s)
+    let ks: Vec<str> = []
+    let vs: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let in_dq = false
+        let in_sq = false
+        let depth: i32 = 0
+        let split_at: i64 = -1i64
+        for j in 0..p.len() {
+            let ch = p.byte(j)
+            if ch == 34u8 && !in_sq { in_dq = !in_dq; continue }
+            if ch == 39u8 && !in_dq { in_sq = !in_sq; continue }
+            if !in_dq && !in_sq {
+                if ch == 123u8 || ch == 91u8 { depth += 1 }
+                else if ch == 125u8 || ch == 93u8 { depth -= 1 }
+                else if ch == sep_ch && depth == 0 {
+                    split_at = j.to_i64()
+                    break
+                }
+            }
+        }
+        if split_at >= 0i64 {
+            let k = unquote_snbt(str_slice(p, 0u64, split_at.to_u64()))
+            let v = trim_ascii(str_slice(p, (split_at + 1i64).to_u64(), p.len()))
+            ks.push(k)
+            vs.push(v)
+        } else if p.len() > 0u64 {
+            ks.push(unquote_snbt(p))
+            vs.push("")
+        }
+    }
+    (ks, vs)
+}
+
+/// Parses `minecraft:diamond_sword[minecraft:unbreakable={},minecraft:custom_name='"Excalibur"',minecraft:enchantments={"minecraft:sharpness":5}]`.
+pub fn parse_snbt_item_spec(arg: str) -> SnbtItemSpec {
+    let br: i64 = -1i64
+    for i in 0..arg.len() {
+        if arg.byte(i) == 91u8 { br = i.to_i64(); break }
+    }
+    if br < 0i64 {
+        return SnbtItemSpec { item_name: arg.clone(), comp_keys: [], comp_vals: [] }
+    }
+    let item_nm = str_slice(arg, 0u64, br.to_u64())
+    let rest = str_slice(arg, br.to_u64(), arg.len())
+    let (ks, vs) = parse_snbt_kv(rest, 61u8) // '='
+    SnbtItemSpec { item_name: item_nm, comp_keys: ks, comp_vals: vs }
+}
+
+/// Strips optional `minecraft:` prefix from any identifier.
+pub fn strip_ns(s: str) -> str {
+    if std.text.starts_with(s, "minecraft:") {
+        return str_slice(s, 10u64, s.len())
+    }
+    s.clone()
+}
+
+test "f2 snbt item bracket parser" {
+    let sp = parse_snbt_item_spec("minecraft:diamond_sword[minecraft:unbreakable={},minecraft:max_stack_size=16,minecraft:custom_name='Excalibur',minecraft:enchantments={sharpness:5,unbreaking:3}]")
+    assert sp.item_name == "minecraft:diamond_sword"
+    assert sp.comp_keys.len() == 4u64
+    assert strip_ns(sp.comp_keys[0]) == "unbreakable"
+    assert strip_ns(sp.comp_keys[1]) == "max_stack_size" && sp.comp_vals[1] == "16"
+    assert unquote_snbt(sp.comp_vals[2]) == "Excalibur"
+    let (eks, evs) = parse_snbt_kv(sp.comp_vals[3], 58u8) // ':'
+    assert eks.len() == 2u64
+    assert strip_ns(eks[0]) == "sharpness" && evs[0] == "5"
+    assert strip_ns(eks[1]) == "unbreaking" && evs[1] == "3"
+}
+
+
+// =============================================================================
+// Full MC 26.4.1 Command Helpers (94/94 Vanilla Commands)
+// =============================================================================
+
+pub struct ScheduledFn {
+    pub fn_id: str,
+    pub exec_tick: i64,
+}
+
+pub struct StopwatchEntry {
+    pub id: str,
+    pub start_tick: i64,
+}
+
+pub struct WaypointEntry {
+    pub owner: str,
+    pub color: i32,
+    pub style: str,
+    pub dim: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Parse Vanilla time specification (e.g. `20`, `20t`, `5s`, `0.5s`, `1d`) into ticks.
+pub fn parse_time_ticks(raw: str) -> i64 {
+    let n = raw.len()
+    if n == 0u64 { return 0i64 }
+    let last = raw.byte(n - 1u64)
+    let mult: f64 = if last == 115u8 { 20.0 }
+        else if last == 100u8 { 24000.0 }
+        else if last == 116u8 { 1.0 }
+        else { 0.0 }
+    let num_s = if mult > 0.0 { str_slice(raw, 0u64, n - 1u64) } else { raw.clone() }
+    let eff_mult = if mult > 0.0 { mult } else { 1.0 }
+    let v = try { std.num.parse_f64(num_s)? } catch { _ => 0.0 }
+    let ticks = (v * eff_mult).to_i64()
+    if ticks < 0i64 { 0i64 } else { ticks }
+}
+
+/// Parse Vanilla IntRange (`5`, `1..6`, `..10`, `1..`) -> (min_v, max_v, valid).
+pub fn parse_int_range_bounds(raw: str) -> (i32, i32, bool) {
+    let n = raw.len()
+    if n == 0u64 { return (0, 0, false) }
+    let dot_pos: i64 = -1i64
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if raw.byte(i) == 46u8 && raw.byte(i + 1u64) == 46u8 {
+            dot_pos = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if dot_pos < 0i64 {
+        let v = try { std.num.parse_i64(raw)?.to_i32() } catch { _ => return (0, 0, false) }
+        return (v, v, true)
+    }
+    let dp = dot_pos.to_u64()
+    let left_s = str_slice(raw, 0u64, dp)
+    let right_s = str_slice(raw, dp + 2u64, n)
+    let lo = if left_s.len() > 0u64 {
+        try { std.num.parse_i64(left_s)?.to_i32() } catch { _ => return (0, 0, false) }
+    } else { -2147483647 }
+    let hi = if right_s.len() > 0u64 {
+        try { std.num.parse_i64(right_s)?.to_i32() } catch { _ => return (0, 0, false) }
+    } else { 2147483647 }
+    if lo > hi { (hi, lo, true) } else { (lo, hi, true) }
+}
+
+/// Deterministic SplitMix64 draw for Vanilla `/random` named sequences.
+@overflow(wrap)
+pub fn draw_random_seq(seed: u64, min_v: i32, max_v: i32) -> (i32, u64) {
+    let x = seed + 0x9E37_79B9_7F4A_7C15u64
+    let z = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    let out = z2 ^ (z2 >> 31u64)
+    if min_v >= max_v { return (min_v, x) }
+    let span: u64 = (max_v.to_i64() - min_v.to_i64() + 1i64).to_u64()
+    let picked = min_v + (out % span).to_i32()
+    (picked, x)
+}
+
+pub fn parse_gamemode_id(name: str) -> i32 {
+    if name == "survival" || name == "s" || name == "0" { 0 }
+    else if name == "creative" || name == "c" || name == "1" { 1 }
+    else if name == "adventure" || name == "a" || name == "2" { 2 }
+    else if name == "spectator" || name == "sp" || name == "3" { 3 }
+    else { -1 }
+}
+
+pub fn gamemode_name(gm: i32) -> str {
+    if gm == 1 { "creative" }
+    else if gm == 2 { "adventure" }
+    else if gm == 3 { "spectator" }
+    else { "survival" }
+}
+
+/// Complete list of all 94 official MC 26.4.1 Brigadier root commands.
+pub fn all_94_vanilla_commands() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("advancement"); v.push("attribute"); v.push("ban"); v.push("ban-ip"); v.push("banlist")
+    v.push("bossbar"); v.push("clear"); v.push("clone"); v.push("compute"); v.push("damage")
+    v.push("data"); v.push("datapack"); v.push("debug"); v.push("defaultgamemode"); v.push("deop")
+    v.push("dialog"); v.push("difficulty"); v.push("effect"); v.push("enchant"); v.push("execute")
+    v.push("experience"); v.push("fetchprofile"); v.push("fill"); v.push("fillbiome"); v.push("forceload")
+    v.push("function"); v.push("gamemode"); v.push("gamerule"); v.push("give"); v.push("help")
+    v.push("item"); v.push("jfr"); v.push("kick"); v.push("kill"); v.push("list")
+    v.push("locate"); v.push("loot"); v.push("me"); v.push("msg"); v.push("op")
+    v.push("pardon"); v.push("pardon-ip"); v.push("particle"); v.push("perf"); v.push("place")
+    v.push("playsound"); v.push("posteffect"); v.push("publish"); v.push("random"); v.push("recipe")
+    v.push("reload"); v.push("return"); v.push("ride"); v.push("rotate"); v.push("save-all")
+    v.push("save-off"); v.push("save-on"); v.push("say"); v.push("schedule"); v.push("scoreboard")
+    v.push("seed"); v.push("setblock"); v.push("setidletimeout"); v.push("setworldspawn"); v.push("spawnpoint")
+    v.push("spectate"); v.push("spreadplayers"); v.push("stop"); v.push("stopsound"); v.push("stopwatch")
+    v.push("summon"); v.push("swing"); v.push("tag"); v.push("team"); v.push("teammsg")
+    v.push("teleport"); v.push("tell"); v.push("tellraw"); v.push("test"); v.push("tick")
+    v.push("time"); v.push("title"); v.push("tm"); v.push("tp"); v.push("transfer")
+    v.push("trigger"); v.push("unpublish"); v.push("version"); v.push("w"); v.push("waypoint")
+    v.push("weather"); v.push("whitelist"); v.push("worldborder"); v.push("xp")
+    v
+}
+
+pub fn vanilla_command_help(cmd: str) -> str {
+    if cmd == "help" { "/help [<command>]" }
+    else if cmd == "gamemode" { "/gamemode <survival|creative|adventure|spectator> [<targets>]" }
+    else if cmd == "defaultgamemode" { "/defaultgamemode <survival|creative|adventure|spectator>" }
+    else if cmd == "give" { "/give <targets> <item> [<count>]" }
+    else if cmd == "tp" || cmd == "teleport" { "/tp [<targets>] (<destination>|<location>)" }
+    else if cmd == "setblock" { "/setblock <pos> <block> [destroy|keep|replace]" }
+    else if cmd == "fill" { "/fill <from> <to> <block> [destroy|hollow|keep|outline|replace]" }
+    else if cmd == "fillbiome" { "/fillbiome <from> <to> <biome> [replace <filter>]" }
+    else if cmd == "clone" { "/clone <begin> <end> <destination> [replace|masked|filtered]" }
+    else if cmd == "data" { "/data (get|merge|modify|remove) (block|entity|storage) ..." }
+    else if cmd == "execute" { "/execute (as|at|in|positioned|if|unless|store|run) ..." }
+    else if cmd == "random" { "/random (value|roll) <range> [<sequence>] | /random reset (<sequence>|*)" }
+    else if cmd == "schedule" { "/schedule function <function> <time> [append|replace] | /schedule clear <function>" }
+    else if cmd == "return" { "/return (<value>|fail|run <command>)" }
+    else if cmd == "stopwatch" { "/stopwatch (create|query|restart|remove) <id>" }
+    else if cmd == "waypoint" { "/waypoint (list|modify <target> ...)" }
+    else if cmd == "spawnpoint" { "/spawnpoint [<targets> [<pos> [<angle>]]]" }
+    else if cmd == "setworldspawn" { "/setworldspawn [<pos> [<angle>]]" }
+    else if cmd == "spectate" { "/spectate [<target> [<player>]]" }
+    else if cmd == "rotate" { "/rotate <target> (<yRot> <xRot>|facing <pos|entity>)" }
+    else if cmd == "swing" { "/swing <targets> [mainhand|offhand]" }
+    else if cmd == "recipe" { "/recipe (give|take) <targets> (<recipe>|*)" }
+    else if cmd == "trigger" { "/trigger <objective> [add|set <value>]" }
+    else if cmd == "teammsg" || cmd == "tm" { "/teammsg <message>" }
+    else if cmd == "stopsound" { "/stopsound <targets> [<source> [<sound>]]" }
+    else if cmd == "transfer" { "/transfer <hostname> [<port> [<players>]]" }
+    else if cmd == "place" { "/place (feature|jigsaw|structure|template) <id> [<pos>]" }
+    else if cmd == "datapack" { "/datapack (list|enable|disable|create) ..." }
+    else if cmd == "ban-ip" { "/ban-ip <target> [<reason>]" }
+    else if cmd == "pardon-ip" { "/pardon-ip <target>" }
+    else if cmd == "banlist" { "/banlist [ips|players]" }
+    else if cmd == "setidletimeout" { "/setidletimeout <minutes>" }
+    else if cmd == "save-off" { "/save-off" }
+    else if cmd == "save-on" { "/save-on" }
+    else if cmd == "version" { "/version" }
+    else if cmd == "debug" { "/debug (start|stop|function <name>)" }
+    else if cmd == "perf" { "/perf (start|stop)" }
+    else if cmd == "jfr" { "/jfr (start|stop)" }
+    else if cmd == "dialog" { "/dialog (show|clear) <targets> ..." }
+    else if cmd == "fetchprofile" { "/fetchprofile (name|id|entity) <target>" }
+    else if cmd == "posteffect" { "/posteffect (add|remove|clear|list) ..." }
+    else if cmd == "compute" { "/compute (default|entity|block) ..." }
+    else if cmd == "test" { "/test (run|runall|clearall|pos|locate) ..." }
+    else { "/$cmd ..." }
+}
+
+test "all 94 vanilla 26.4.1 command helpers" {
+    let cmds = all_94_vanilla_commands()
+    assert cmds.len() == 94u64
+    assert parse_time_ticks("20") == 20i64
+    assert parse_time_ticks("20t") == 20i64
+    assert parse_time_ticks("5s") == 100i64
+    assert parse_time_ticks("0.5s") == 10i64
+    assert parse_time_ticks("1d") == 24000i64
+    let (a1, b1, ok1) = parse_int_range_bounds("1..6")
+    assert ok1 && a1 == 1 && b1 == 6
+    let (a2, b2, ok2) = parse_int_range_bounds("42")
+    assert ok2 && a2 == 42 && b2 == 42
+    let (r1, ns1) = draw_random_seq(12345u64, 1, 6)
+    assert r1 >= 1 && r1 <= 6 && ns1 != 12345u64
+    let (r1b, _) = draw_random_seq(12345u64, 1, 6)
+    assert r1 == r1b
+    assert parse_gamemode_id("creative") == 1 && gamemode_name(3) == "spectator"
+    assert vanilla_command_help("stopwatch") == "/stopwatch (create|query|restart|remove) <id>"
+}

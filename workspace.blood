@@ -1,0 +1,10 @@
+Workspace {
+    members: [
+        "."
+        "pkgs/crimson-gameplay"
+        "pkgs/crimson-entities"
+        "pkgs/crimson-mobs"
+        "pkgs/crimson-server-core"
+        "pkgs/crimson-structures-classic"
+    ]
+}

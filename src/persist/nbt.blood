@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.nbt
+
+pub const TAG_END: u8 = 0u8
+pub const TAG_BYTE: u8 = 1u8
+pub const TAG_SHORT: u8 = 2u8
+pub const TAG_INT: u8 = 3u8
+pub const TAG_LONG: u8 = 4u8
+pub const TAG_FLOAT: u8 = 5u8
+pub const TAG_DOUBLE: u8 = 6u8
+pub const TAG_BYTE_ARRAY: u8 = 7u8
+pub const TAG_STRING: u8 = 8u8
+pub const TAG_LIST: u8 = 9u8
+pub const TAG_COMPOUND: u8 = 10u8
+pub const TAG_INT_ARRAY: u8 = 11u8
+pub const TAG_LONG_ARRAY: u8 = 12u8
+
+pub fn push_nbt_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+pub fn begin_root(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(TAG_COMPOUND)
+    push_nbt_str(mut out, name)
+}
+
+pub fn begin_network_root(mut out: std.bytes.Bytes) {
+    out.push_byte(TAG_COMPOUND)
+}
+
+pub fn put_byte(mut out: std.bytes.Bytes, name: str, v: i8) {
+    out.push_byte(TAG_BYTE)
+    push_nbt_str(mut out, name)
+    out.push_byte(v.to_u8())
+}
+
+pub fn put_short(mut out: std.bytes.Bytes, name: str, v: i16) {
+    out.push_byte(TAG_SHORT)
+    push_nbt_str(mut out, name)
+    crimson.proto.push_i16_be(mut out, v)
+}
+
+pub fn put_int(mut out: std.bytes.Bytes, name: str, v: i32) {
+    out.push_byte(TAG_INT)
+    push_nbt_str(mut out, name)
+    crimson.proto.push_i32_be(mut out, v)
+}
+
+pub fn put_long(mut out: std.bytes.Bytes, name: str, v: i64) {
+    out.push_byte(TAG_LONG)
+    push_nbt_str(mut out, name)
+    crimson.proto.push_i64_be(mut out, v)
+}
+
+pub fn put_float(mut out: std.bytes.Bytes, name: str, v: f32) {
+    out.push_byte(TAG_FLOAT)
+    push_nbt_str(mut out, name)
+    crimson.proto.push_f32_be(mut out, v)
+}
+
+pub fn put_double(mut out: std.bytes.Bytes, name: str, v: f64) {
+    out.push_byte(TAG_DOUBLE)
+    push_nbt_str(mut out, name)
+    crimson.proto.push_f64_be(mut out, v)
+}
+
+pub fn put_string(mut out: std.bytes.Bytes, name: str, v: str) {
+    out.push_byte(TAG_STRING)
+    push_nbt_str(mut out, name)
+    push_nbt_str(mut out, v)
+}
+
+pub fn begin_compound(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(TAG_COMPOUND)
+    push_nbt_str(mut out, name)
+}
+
+pub fn end_compound(mut out: std.bytes.Bytes) {
+    out.push_byte(TAG_END)
+}
+
+pub fn begin_list(mut out: std.bytes.Bytes, name: str, elem_tag: u8, len: i32) {
+    out.push_byte(TAG_LIST)
+    push_nbt_str(mut out, name)
+    out.push_byte(elem_tag)
+    crimson.proto.push_i32_be(mut out, len)
+}
+
+pub fn put_long_array(mut out: std.bytes.Bytes, name: str, vals: [i64]) {
+    out.push_byte(TAG_LONG_ARRAY)
+    push_nbt_str(mut out, name)
+    crimson.proto.push_i32_be(mut out, vals.len().to_i32())
+    for i in 0..vals.len() {
+        crimson.proto.push_i64_be(mut out, vals[i])
+    }
+}
+
+pub fn put_int_array(mut out: std.bytes.Bytes, name: str, vals: [i32]) {
+    out.push_byte(TAG_INT_ARRAY)
+    push_nbt_str(mut out, name)
+    crimson.proto.push_i32_be(mut out, vals.len().to_i32())
+    for i in 0..vals.len() {
+        crimson.proto.push_i32_be(mut out, vals[i])
+    }
+}
+
+pub fn put_byte_array(mut out: std.bytes.Bytes, name: str, vals: [u8]) {
+    out.push_byte(TAG_BYTE_ARRAY)
+    push_nbt_str(mut out, name)
+    crimson.proto.push_i32_be(mut out, vals.len().to_i32())
+    out.push_bytes(vals)
+}
+
+// ---- Streaming NBT reader helpers ----
+
+pub fn read_nbt_str(data: [u8], mut r: crimson.proto.Reader) -> str fails { crimson.proto.DecodeErr } {
+    let n = crimson.proto.read_u16_be(data, mut r)?.to_u64()
+    if r.pos + n > data.len() {
+        fail .Truncated
+    }
+    let slice = data[r.pos..(r.pos + n)]
+    r.pos += n
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+}
+
+pub fn read_root_compound(data: [u8], mut r: crimson.proto.Reader) -> bool fails { crimson.proto.DecodeErr } {
+    let tag = crimson.proto.read_u8(data, mut r)?
+    if tag != TAG_COMPOUND {
+        return false
+    }
+    let _ = read_nbt_str(data, mut r)?
+    true
+}
+
+pub fn read_entry_header(data: [u8], mut r: crimson.proto.Reader) -> (u8, str) fails { crimson.proto.DecodeErr } {
+    let tag = crimson.proto.read_u8(data, mut r)?
+    if tag == TAG_END {
+        return (TAG_END, "")
+    }
+    let name = read_nbt_str(data, mut r)?
+    (tag, name)
+}
+
+pub fn read_list_header(data: [u8], mut r: crimson.proto.Reader) -> (u8, i32) fails { crimson.proto.DecodeErr } {
+    let elem = crimson.proto.read_u8(data, mut r)?
+    let len = crimson.proto.read_i32_be(data, mut r)?
+    (elem, len)
+}
+
+pub fn skip_payload(data: [u8], mut r: crimson.proto.Reader, tag: u8) fails { crimson.proto.DecodeErr } {
+    if tag == TAG_END {
+        return
+    } else if tag == TAG_BYTE {
+        let _ = crimson.proto.read_u8(data, mut r)?
+    } else if tag == TAG_SHORT {
+        let _ = crimson.proto.read_u16_be(data, mut r)?
+    } else if tag == TAG_INT || tag == TAG_FLOAT {
+        let _ = crimson.proto.read_u32_be(data, mut r)?
+    } else if tag == TAG_LONG || tag == TAG_DOUBLE {
+        let _ = crimson.proto.read_u64_be(data, mut r)?
+    } else if tag == TAG_BYTE_ARRAY {
+        let n = crimson.proto.read_i32_be(data, mut r)?
+        if n < 0 || r.pos + n.to_u64() > data.len() { fail .Truncated }
+        r.pos += n.to_u64()
+    } else if tag == TAG_STRING {
+        let n = crimson.proto.read_u16_be(data, mut r)?.to_u64()
+        if r.pos + n > data.len() { fail .Truncated }
+        r.pos += n
+    } else if tag == TAG_LIST {
+        let elem = crimson.proto.read_u8(data, mut r)?
+        let n = crimson.proto.read_i32_be(data, mut r)?
+        if n < 0 { fail .Truncated }
+        for _ in 0..n.to_u64() {
+            skip_payload(data, mut r, elem)?
+        }
+    } else if tag == TAG_COMPOUND {
+        loop {
+            let sub = crimson.proto.read_u8(data, mut r)?
+            if sub == TAG_END { break }
+            let nlen = crimson.proto.read_u16_be(data, mut r)?.to_u64()
+            if r.pos + nlen > data.len() { fail .Truncated }
+            r.pos += nlen
+            skip_payload(data, mut r, sub)?
+        }
+    } else if tag == TAG_INT_ARRAY {
+        let n = crimson.proto.read_i32_be(data, mut r)?
+        if n < 0 || r.pos + n.to_u64() * 4 > data.len() { fail .Truncated }
+        r.pos += n.to_u64() * 4
+    } else if tag == TAG_LONG_ARRAY {
+        let n = crimson.proto.read_i32_be(data, mut r)?
+        if n < 0 || r.pos + n.to_u64() * 8 > data.len() { fail .Truncated }
+        r.pos += n.to_u64() * 8
+    } else {
+        fail .TooBig
+    }
+}
+
+test "nbt write and read roundtrip" {
+    let b = std.bytes.Bytes.new()
+    begin_root(mut b, "")
+    put_int(mut b, "DataVersion", 5141)
+    put_string(mut b, "Status", "minecraft:full")
+    begin_compound(mut b, "nested")
+    put_long(mut b, "seed", 12345i64)
+    end_compound(mut b)
+    end_compound(mut b)
+
+    let r = crimson.proto.Reader.new()
+    assert read_root_compound(b, mut r)?
+    let dv = 0
+    let st = ""
+    let seed = 0i64
+    loop {
+        let (tag, name) = read_entry_header(b, mut r)?
+        if tag == TAG_END { break }
+        if name == "DataVersion" && tag == TAG_INT {
+            dv = crimson.proto.read_i32_be(b, mut r)?
+        } else if name == "Status" && tag == TAG_STRING {
+            st = read_nbt_str(b, mut r)?
+        } else if name == "nested" && tag == TAG_COMPOUND {
+            loop {
+                let (t2, n2) = read_entry_header(b, mut r)?
+                if t2 == TAG_END { break }
+                if n2 == "seed" && t2 == TAG_LONG {
+                    seed = crimson.proto.read_i64_be(b, mut r)?
+                } else {
+                    skip_payload(b, mut r, t2)?
+                }
+            }
+        } else {
+            skip_payload(b, mut r, tag)?
+        }
+    }
+    assert dv == 5141
+    assert st == "minecraft:full"
+    assert seed == 12345i64
+    assert r.pos == b.len()
+}

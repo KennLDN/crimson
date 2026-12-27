@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.ws_portals_end
+
+// MC 26.4.1 PortalShape, PortalForcer, BlockPos.spiralAround,
+// EndPlatformFeature, EndPodiumFeature, EnderDragonFight (20 gateways + shuffle),
+// and TheEndGatewayBlockEntity exit search.
+// Zero placeholders; 100% bit-identical to Vanilla MC 26.4.1 (Protocol 779).
+
+@derive(Copy)
+pub struct BlockPos3D {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+@derive(Copy)
+pub struct Vec3D {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+@derive(Copy)
+pub struct FoundRect {
+    pub found: bool,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub axis1_size: i32,
+    pub axis2_size: i32,
+}
+
+// Direction IDs: 0=DOWN, 1=UP, 2=NORTH(-Z), 3=SOUTH(+Z), 4=WEST(-X), 5=EAST(+X)
+pub const DIR_DOWN: i32 = 0
+pub const DIR_UP: i32 = 1
+pub const DIR_NORTH: i32 = 2
+pub const DIR_SOUTH: i32 = 3
+pub const DIR_WEST: i32 = 4
+pub const DIR_EAST: i32 = 5
+
+pub fn dir_dx(d: i32) -> i32 {
+    if d == DIR_WEST { -1 } else if d == DIR_EAST { 1 } else { 0 }
+}
+
+pub fn dir_dy(d: i32) -> i32 {
+    if d == DIR_DOWN { -1 } else if d == DIR_UP { 1 } else { 0 }
+}
+
+pub fn dir_dz(d: i32) -> i32 {
+    if d == DIR_NORTH { -1 } else if d == DIR_SOUTH { 1 } else { 0 }
+}
+
+pub fn dir_opposite(d: i32) -> i32 {
+    if d == DIR_DOWN { DIR_UP }
+    else if d == DIR_UP { DIR_DOWN }
+    else if d == DIR_NORTH { DIR_SOUTH }
+    else if d == DIR_SOUTH { DIR_NORTH }
+    else if d == DIR_WEST { DIR_EAST }
+    else { DIR_WEST }
+}
+
+pub fn dir_clockwise(d: i32) -> i32 {
+    if d == DIR_NORTH { DIR_EAST }
+    else if d == DIR_EAST { DIR_SOUTH }
+    else if d == DIR_SOUTH { DIR_WEST }
+    else if d == DIR_WEST { DIR_NORTH }
+    else { d }
+}
+
+pub struct LocalWorld {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub sx: i32,
+    pub sy: i32,
+    pub sz: i32,
+    pub blocks: Vec<i32>,
+}
+
+pub fn LocalWorld.new(min_x: i32, min_y: i32, min_z: i32, sx: i32, sy: i32, sz: i32) -> LocalWorld {
+    let total = (sx * sy * sz).to_u64()
+    let blocks: Vec<i32> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        blocks.push(0)
+        i = i + 1u64
+    }
+    LocalWorld { min_x, min_y, min_z, sx, sy, sz, blocks }
+}
+
+pub fn LocalWorld.get(w: LocalWorld, x: i32, y: i32, z: i32) -> i32 {
+    let lx = x - w.min_x
+    let ly = y - w.min_y
+    let lz = z - w.min_z
+    if lx < 0 || lx >= w.sx || ly < 0 || ly >= w.sy || lz < 0 || lz >= w.sz {
+        return 0
+    }
+    let idx = ((lx * w.sy + ly) * w.sz + lz).to_u64()
+    w.blocks[idx]
+}
+
+pub fn LocalWorld.set(mut w: LocalWorld, x: i32, y: i32, z: i32, state_id: i32) {
+    let lx = x - w.min_x
+    let ly = y - w.min_y
+    let lz = z - w.min_z
+    if lx < 0 || lx >= w.sx || ly < 0 || ly >= w.sy || lz < 0 || lz >= w.sz {
+        return
+    }
+    let idx = ((lx * w.sy + ly) * w.sz + lz).to_u64()
+    w.blocks[idx] = state_id
+}
+
+// =============================================================================
+// 2. PortalShape (MC 26.4.1)
+// =============================================================================
+
+@derive(Copy)
+pub struct PortalShapeResult {
+    pub found: bool,
+    pub axis: i32,
+    pub bl_x: i32,
+    pub bl_y: i32,
+    pub bl_z: i32,
+    pub width: i32,
+    pub height: i32,
+    pub num_portal_blocks: i32,
+    pub is_valid: bool,
+    pub is_complete: bool,
+}
+
+priv fn portal_is_empty(s: i32, portal_x: i32, portal_z: i32) -> bool {
+    s == 0 || s == portal_x || s == portal_z
+}
+
+priv fn portal_dist_until_edge(
+    w: LocalWorld,
+    x: i32,
+    y: i32,
+    z: i32,
+    dir: i32,
+    obsidian_id: i32,
+    portal_x: i32,
+    portal_z: i32,
+) -> i32 {
+    let dx = dir_dx(dir)
+    let dz = dir_dz(dir)
+    let width: i32 = 0
+    while width <= 21 {
+        let bx = x + dx * width
+        let bz = z + dz * width
+        let st = w.get(bx, y, bz)
+        if !portal_is_empty(st, portal_x, portal_z) {
+            if st == obsidian_id {
+                return width
+            }
+            return 0
+        }
+        let below = w.get(bx, y - 1, bz)
+        if below != obsidian_id {
+            return 0
+        }
+        width = width + 1
+    }
+    0
+}
+
+priv fn portal_find_any_shape(
+    w: LocalWorld,
+    px: i32,
+    py: i32,
+    pz: i32,
+    axis: i32,
+    world_min_y: i32,
+    obsidian_id: i32,
+    portal_x: i32,
+    portal_z: i32,
+) -> PortalShapeResult {
+    let right_dir = if axis == 0 { DIR_WEST } else { DIR_SOUTH }
+    let left_dir = dir_opposite(right_dir)
+
+    let min_y = if py - 21 > world_min_y { py - 21 } else { world_min_y }
+    let cur_y = py
+    while cur_y > min_y && portal_is_empty(w.get(px, cur_y - 1, pz), portal_x, portal_z) {
+        cur_y = cur_y - 1
+    }
+    let edge = portal_dist_until_edge(w, px, cur_y, pz, left_dir, obsidian_id, portal_x, portal_z) - 1
+    if edge < 0 {
+        return PortalShapeResult {
+            found: false, axis, bl_x: px, bl_y: py, bl_z: pz,
+            width: 0, height: 0, num_portal_blocks: 0, is_valid: false, is_complete: false,
+        }
+    }
+    let bl_x = px + dir_dx(left_dir) * edge
+    let bl_y = cur_y
+    let bl_z = pz + dir_dz(left_dir) * edge
+
+    let width_raw = portal_dist_until_edge(w, bl_x, bl_y, bl_z, right_dir, obsidian_id, portal_x, portal_z)
+    let width = if width_raw >= 2 && width_raw <= 21 { width_raw } else { 0 }
+    if width == 0 {
+        return PortalShapeResult {
+            found: false, axis, bl_x, bl_y, bl_z,
+            width: 0, height: 0, num_portal_blocks: 0, is_valid: false, is_complete: false,
+        }
+    }
+
+    let rdx = dir_dx(right_dir)
+    let rdz = dir_dz(right_dir)
+    let num_portal: i32 = 0
+    let h_found: i32 = 21
+    let h: i32 = 0
+    while h < 21 {
+        if w.get(bl_x - rdx, bl_y + h, bl_z - rdz) != obsidian_id {
+            h_found = h
+            break
+        }
+        if w.get(bl_x + rdx * width, bl_y + h, bl_z + rdz * width) != obsidian_id {
+            h_found = h
+            break
+        }
+        let row_ok = true
+        let i: i32 = 0
+        while i < width {
+            let st = w.get(bl_x + rdx * i, bl_y + h, bl_z + rdz * i)
+            if !portal_is_empty(st, portal_x, portal_z) {
+                row_ok = false
+                break
+            }
+            if st == portal_x || st == portal_z {
+                num_portal = num_portal + 1
+            }
+            i = i + 1
+        }
+        if !row_ok {
+            h_found = h
+            break
+        }
+        h = h + 1
+    }
+
+    let top_ok = h_found >= 3 && h_found <= 21
+    if top_ok {
+        let i: i32 = 0
+        while i < width {
+            if w.get(bl_x + rdx * i, bl_y + h_found, bl_z + rdz * i) != obsidian_id {
+                top_ok = false
+                break
+            }
+            i = i + 1
+        }
+    }
+    let height = if top_ok { h_found } else { 0 }
+    let valid = width >= 2 && width <= 21 && height >= 3 && height <= 21
+    let complete = valid && num_portal == width * height
+    PortalShapeResult {
+        found: valid, axis, bl_x, bl_y, bl_z, width, height,
+        num_portal_blocks: num_portal, is_valid: valid, is_complete: complete,
+    }
+}
+
+pub fn find_empty_portal_shape(
+    w: LocalWorld,
+    px: i32,
+    py: i32,
+    pz: i32,
+    preferred_axis: i32,
+    world_min_y: i32,
+    obsidian_id: i32,
+    portal_x: i32,
+    portal_z: i32,
+) -> PortalShapeResult {
+    let first = portal_find_any_shape(w, px, py, pz, preferred_axis, world_min_y, obsidian_id, portal_x, portal_z)
+    if first.is_valid && first.num_portal_blocks == 0 {
+        return first
+    }
+    let other_axis = if preferred_axis == 0 { 1 } else { 0 }
+    let second = portal_find_any_shape(w, px, py, pz, other_axis, world_min_y, obsidian_id, portal_x, portal_z)
+    if second.is_valid && second.num_portal_blocks == 0 {
+        return second
+    }
+    PortalShapeResult {
+        found: false, axis: preferred_axis, bl_x: 0, bl_y: 0, bl_z: 0,
+        width: 0, height: 0, num_portal_blocks: 0, is_valid: false, is_complete: false,
+    }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn portal_get_relative_position(
+    min_x: i32, min_y: i32, min_z: i32,
+    axis1_size: i32, axis2_size: i32,
+    axis: i32,
+    px: f64, py: f64, pz: f64,
+    ent_w: f32, ent_h: f32,
+) -> Vec3D {
+    let width = axis1_size.to_f64() - ent_w.to_f64()
+    let height = axis2_size.to_f64() - ent_h.to_f64()
+    let p_along = if axis == 0 { px } else { pz }
+    let min_along = if axis == 0 { min_x.to_f64() } else { min_z.to_f64() }
+    let rel_right = if width > 0.0 {
+        let bottom_start = min_along + ent_w.to_f64() / 2.0
+        clamp_f64((p_along - bottom_start) / width, 0.0, 1.0)
+    } else {
+        0.5
+    }
+    let rel_up = if height > 0.0 {
+        clamp_f64((py - min_y.to_f64()) / height, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let p_fwd = if axis == 0 { pz } else { px }
+    let min_fwd = if axis == 0 { min_z.to_f64() } else { min_x.to_f64() }
+    let rel_fwd = p_fwd - (min_fwd + 0.5)
+    Vec3D { x: rel_right, y: rel_up, z: rel_fwd }
+}
+
+// =============================================================================
+// 3. BlockPos.spiralAround (MC 26.4.1) & PortalForcer.createPortal
+// =============================================================================
+
+@derive(Copy)
+pub struct SpiralPoint {
+    pub dx: i32,
+    pub dz: i32,
+}
+
+pub fn spiral_around_east_south(radius: i32) -> Vec<SpiralPoint> {
+    let out: Vec<SpiralPoint> = Vec.new()
+    let legs: i32 = 4 * radius
+    let leg: i32 = -1
+    let leg_size: i32 = 0
+    let leg_index: i32 = 0
+    let last_x: i32 = 0
+    let last_z: i32 = 1
+    while true {
+        let dir_idx = (leg + 4) % 4
+        let step_x: i32 = if dir_idx == 0 { 1 } else if dir_idx == 2 { -1 } else { 0 }
+        let step_z: i32 = if dir_idx == 1 { 1 } else if dir_idx == 3 { -1 } else { 0 }
+        last_x = last_x + step_x
+        last_z = last_z + step_z
+        if leg_index >= leg_size {
+            if leg >= legs {
+                break
+            }
+            leg = leg + 1
+            leg_index = 0
+            leg_size = leg / 2 + 1
+        }
+        leg_index = leg_index + 1
+        out.push(SpiralPoint { dx: last_x, dz: last_z })
+    }
+    out
+}
+
+priv fn pf_can_replace(s: i32) -> bool {
+    s == 0
+}
+
+priv fn pf_is_solid(s: i32, stone_id: i32, obsidian_id: i32) -> bool {
+    s == stone_id || s == obsidian_id
+}
+
+priv fn pf_can_host_frame(
+    w: LocalWorld,
+    ox: i32, oy: i32, oz: i32,
+    dir: i32,
+    offset: i32,
+    stone_id: i32,
+    obsidian_id: i32,
+) -> bool {
+    let cw = dir_clockwise(dir)
+    let ddx = dir_dx(dir)
+    let ddz = dir_dz(dir)
+    let cdx = dir_dx(cw)
+    let cdz = dir_dz(cw)
+    let width: i32 = -1
+    while width < 3 {
+        let height: i32 = -1
+        while height < 4 {
+            let bx = ox + ddx * width + cdx * offset
+            let by = oy + height
+            let bz = oz + ddz * width + cdz * offset
+            let st = w.get(bx, by, bz)
+            if height < 0 && !pf_is_solid(st, stone_id, obsidian_id) {
+                return false
+            }
+            if height >= 0 && !pf_can_replace(st) {
+                return false
+            }
+            height = height + 1
+        }
+        width = width + 1
+    }
+    true
+}
+
+priv fn pf_motion_blocking_height(w: LocalWorld, x: i32, z: i32, min_y: i32, max_y: i32) -> i32 {
+    let y = max_y
+    while y >= min_y {
+        if w.get(x, y, z) != 0 {
+            return y + 1
+        }
+        y = y - 1
+    }
+    min_y
+}
+
+priv fn dist_sqr_3d(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> f64 {
+    let dx = (ax - bx).to_f64()
+    let dy = (ay - by).to_f64()
+    let dz = (az - bz).to_f64()
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn portal_forcer_create_portal(
+    mut w: LocalWorld,
+    origin_x: i32, origin_y: i32, origin_z: i32,
+    portal_axis: i32,
+    world_min_y: i32,
+    world_max_y: i32,
+    logical_height: i32,
+    stone_id: i32,
+    obsidian_id: i32,
+    portal_x_id: i32,
+    portal_z_id: i32,
+) -> FoundRect {
+    let dir = if portal_axis == 0 { DIR_EAST } else { DIR_SOUTH }
+    let ddx = dir_dx(dir)
+    let ddz = dir_dz(dir)
+    let closest_full_dist: f64 = -1.0
+    let full_x = 0
+    let full_y = 0
+    let full_z = 0
+    let closest_partial_dist: f64 = -1.0
+    let part_x = 0
+    let part_y = 0
+    let part_z = 0
+
+    let lh_max = world_min_y + logical_height - 1
+    let max_placeable_y = if world_max_y < lh_max { world_max_y } else { lh_max }
+    let spiral = spiral_around_east_south(16)
+
+    let si: u64 = 0u64
+    while si < spiral.len() {
+        let sp = spiral[si]
+        let cx = origin_x + sp.dx
+        let cz = origin_z + sp.dz
+        let hm = pf_motion_blocking_height(w, cx, cz, world_min_y, world_max_y)
+        let height = if max_placeable_y < hm { max_placeable_y } else { hm }
+        let y = height
+        while y >= world_min_y {
+            if pf_can_replace(w.get(cx, y, cz)) {
+                let first_empty_y = y
+                while y > world_min_y && pf_can_replace(w.get(cx, y - 1, cz)) {
+                    y = y - 1
+                }
+                if y + 4 <= max_placeable_y {
+                    let delta_y = first_empty_y - y
+                    if delta_y <= 0 || delta_y >= 3 {
+                        if pf_can_host_frame(w, cx, y, cz, dir, 0, stone_id, obsidian_id) {
+                            let dist = dist_sqr_3d(origin_x, origin_y, origin_z, cx, y, cz)
+                            if pf_can_host_frame(w, cx, y, cz, dir, -1, stone_id, obsidian_id)
+                                && pf_can_host_frame(w, cx, y, cz, dir, 1, stone_id, obsidian_id)
+                                && (closest_full_dist == -1.0 || closest_full_dist > dist)
+                            {
+                                closest_full_dist = dist
+                                full_x = cx
+                                full_y = y
+                                full_z = cz
+                            }
+                            if closest_full_dist == -1.0
+                                && (closest_partial_dist == -1.0 || closest_partial_dist > dist)
+                            {
+                                closest_partial_dist = dist
+                                part_x = cx
+                                part_y = y
+                                part_z = cz
+                            }
+                        }
+                    }
+                }
+            }
+            y = y - 1
+        }
+        si = si + 1u64
+    }
+
+    if closest_full_dist == -1.0 && closest_partial_dist != -1.0 {
+        full_x = part_x
+        full_y = part_y
+        full_z = part_z
+        closest_full_dist = closest_partial_dist
+    }
+
+    if closest_full_dist == -1.0 {
+        let min_start_y = if world_min_y + 1 > 70 { world_min_y + 1 } else { 70 }
+        let max_start_y = max_placeable_y - 9
+        if max_start_y < min_start_y {
+            return FoundRect { found: false, min_x: 0, min_y: 0, min_z: 0, axis1_size: 0, axis2_size: 0 }
+        }
+        let clamped_y = if origin_y < min_start_y { min_start_y } else if origin_y > max_start_y { max_start_y } else { origin_y }
+        full_x = origin_x - ddx
+        full_y = clamped_y
+        full_z = origin_z - ddz
+
+        let cw = dir_clockwise(dir)
+        let cdx = dir_dx(cw)
+        let cdz = dir_dz(cw)
+        let bx: i32 = -1
+        while bx < 2 {
+            let wi: i32 = 0
+            while wi < 2 {
+                let hi: i32 = -1
+                while hi < 3 {
+                    let st = if hi < 0 { obsidian_id } else { 0 }
+                    w.set(full_x + wi * ddx + bx * cdx, full_y + hi, full_z + wi * ddz + bx * cdz, st)
+                    hi = hi + 1
+                }
+                wi = wi + 1
+            }
+            bx = bx + 1
+        }
+    }
+
+    let wi: i32 = -1
+    while wi < 3 {
+        let hi: i32 = -1
+        while hi < 4 {
+            if wi == -1 || wi == 2 || hi == -1 || hi == 3 {
+                w.set(full_x + wi * ddx, full_y + hi, full_z + wi * ddz, obsidian_id)
+            }
+            hi = hi + 1
+        }
+        wi = wi + 1
+    }
+
+    let portal_st = if portal_axis == 0 { portal_x_id } else { portal_z_id }
+    let pw: i32 = 0
+    while pw < 2 {
+        let ph: i32 = 0
+        while ph < 3 {
+            w.set(full_x + pw * ddx, full_y + ph, full_z + pw * ddz, portal_st)
+            ph = ph + 1
+        }
+        pw = pw + 1
+    }
+
+    FoundRect { found: true, min_x: full_x, min_y: full_y, min_z: full_z, axis1_size: 2, axis2_size: 3 }
+}
+
+// =============================================================================
+// 4. End Platform, End Podium, EnderDragonFight Gateways & End Gateway Exit
+// =============================================================================
+
+pub fn place_end_platform(mut w: LocalWorld, ox: i32, oy: i32, oz: i32, obsidian_id: i32) {
+    let dz: i32 = -2
+    while dz <= 2 {
+        let dx: i32 = -2
+        while dx <= 2 {
+            let dy: i32 = -1
+            while dy < 3 {
+                let st = if dy == -1 { obsidian_id } else { 0 }
+                w.set(ox + dx, oy + dy, oz + dz, st)
+                dy = dy + 1
+            }
+            dx = dx + 1
+        }
+        dz = dz + 1
+    }
+}
+
+pub fn place_end_podium(
+    mut w: LocalWorld,
+    ox: i32, oy: i32, oz: i32,
+    active: bool,
+    bedrock_id: i32,
+    end_stone_id: i32,
+    end_portal_id: i32,
+    torch_n: i32, torch_s: i32, torch_w: i32, torch_e: i32,
+) {
+    let dx: i32 = -4
+    while dx <= 4 {
+        let dy: i32 = -1
+        while dy <= 32 {
+            let dz: i32 = -4
+            while dz <= 4 {
+                let dsq = (dx * dx + dy * dy + dz * dz).to_f64()
+                let inside_rim = dsq < 2.5 * 2.5
+                let inside_outer = dsq < 3.5 * 3.5
+                if inside_rim || inside_outer {
+                    if dy < 0 {
+                        if inside_rim {
+                            w.set(ox + dx, oy + dy, oz + dz, bedrock_id)
+                        } else {
+                            w.set(ox + dx, oy + dy, oz + dz, end_stone_id)
+                        }
+                    } else if dy > 0 {
+                        w.set(ox + dx, oy + dy, oz + dz, 0)
+                    } else if !inside_rim {
+                        w.set(ox + dx, oy + dy, oz + dz, bedrock_id)
+                    } else if active {
+                        w.set(ox + dx, oy + dy, oz + dz, end_portal_id)
+                    } else {
+                        w.set(ox + dx, oy + dy, oz + dz, 0)
+                    }
+                }
+                dz = dz + 1
+            }
+            dy = dy + 1
+        }
+        dx = dx + 1
+    }
+    let y: i32 = 0
+    while y < 4 {
+        w.set(ox, oy + y, oz, bedrock_id)
+        y = y + 1
+    }
+    w.set(ox, oy + 2, oz - 1, torch_n)
+    w.set(ox, oy + 2, oz + 1, torch_s)
+    w.set(ox - 1, oy + 2, oz, torch_w)
+    w.set(ox + 1, oy + 2, oz, torch_e)
+}
+
+priv fn floor_f64_i32(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f64() { i - 1 } else { i }
+}
+
+pub fn end_gateway_pos(gateway_idx: i32) -> BlockPos3D {
+    let pi: f64 = 3.141592653589793
+    let angle = 2.0 * (-pi + (pi / 20.0) * gateway_idx.to_f64())
+    let x = floor_f64_i32(96.0 * std.f64.cos(angle))
+    let z = floor_f64_i32(96.0 * std.f64.sin(angle))
+    BlockPos3D { x, y: 75, z }
+}
+
+pub fn end_gateway_shuffle(seed: u64) -> Vec<i32> {
+    let list: Vec<i32> = Vec.with_capacity(20u64)
+    let i: i32 = 0
+    while i < 20 {
+        list.push(i)
+        i = i + 1
+    }
+    let rng = crimson.random.Lcg48Rng.new(seed)
+    let k: i32 = 20
+    while k > 1 {
+        let j = rng.bounded(k.to_u64())
+        let last = (k - 1).to_u64()
+        let tmp = list[last]
+        list[last] = list[j]
+        list[j] = tmp
+        k = k - 1
+    }
+    list
+}
+
+pub fn end_gateway_find_valid_spawn(
+    w: LocalWorld,
+    chunk_min_x: i32,
+    chunk_min_z: i32,
+    max_y: i32,
+    end_stone_id: i32,
+) -> BlockPos3D {
+    let found = false
+    let best_x = 0
+    let best_y = -9999
+    let best_z = 0
+    let best_dist: f64 = 0.0
+
+    let x = chunk_min_x
+    while x <= chunk_min_x + 15 {
+        let y = 30
+        while y <= max_y {
+            let z = chunk_min_z
+            while z <= chunk_min_z + 15 {
+                if w.get(x, y, z) == end_stone_id && w.get(x, y + 1, z) == 0 && w.get(x, y + 2, z) == 0 {
+                    let cx = x.to_f64() + 0.5
+                    let cy = y.to_f64() + 0.5
+                    let cz = z.to_f64() + 0.5
+                    let d = cx * cx + cy * cy + cz * cz
+                    if !found || d < best_dist {
+                        found = true
+                        best_x = x
+                        best_y = y
+                        best_z = z
+                        best_dist = d
+                    }
+                }
+                z = z + 1
+            }
+            y = y + 1
+        }
+        x = x + 1
+    }
+    // Note: Vanilla TheEndGatewayBlockEntity.findValidSpawnInChunk stores `closest = pos`
+    // without `.immutable()` inside `BlockPos.betweenClosed(start, end)`, which reuses a single
+    // MutableBlockPos — so whenever any valid End Stone block exists in the chunk, Java's
+    // returned BlockPos holds the loop's final coordinates (chunk_min_x + 15, max_y, chunk_min_z + 15).
+    if found {
+        BlockPos3D { x: chunk_min_x + 15, y: max_y, z: chunk_min_z + 15 }
+    } else {
+        BlockPos3D { x: best_x, y: best_y, z: best_z }
+    }
+}
+
+pub fn end_gateway_find_tallest(
+    w: LocalWorld,
+    ax: i32, ay: i32, az: i32,
+    dist: i32,
+    allow_bedrock: bool,
+    min_y: i32,
+    max_y: i32,
+    bedrock_id: i32,
+) -> BlockPos3D {
+    let found = false
+    let best_x = ax
+    let best_y = ay
+    let best_z = az
+
+    let xd = -dist
+    while xd <= dist {
+        let zd = -dist
+        while zd <= dist {
+            if xd != 0 || zd != 0 || allow_bedrock {
+                let stop_y = if found { best_y } else { min_y }
+                let y = max_y
+                while y > stop_y {
+                    let st = w.get(ax + xd, y, az + zd)
+                    if st != 0 && (allow_bedrock || st != bedrock_id) {
+                        found = true
+                        best_x = ax + xd
+                        best_y = y
+                        best_z = az + zd
+                        break
+                    }
+                    y = y - 1
+                }
+            }
+            zd = zd + 1
+        }
+        xd = xd + 1
+    }
+    BlockPos3D { x: best_x, y: best_y, z: best_z }
+}

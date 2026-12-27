@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.wg_carver
+
+// Exact MC 26.4.1 trig lookup table 65536-entry lookup table + tunnel cave carver + ravine carver + CarvingMask
+
+pub struct MthTables {
+    pub sin_tbl: Vec<f32>,
+}
+
+pub fn MthTables.new() -> MthTables {
+    let tbl: Vec<f32> = Vec.new()
+    let i: i32 = 0
+    while i < 65536 {
+        let v = std.f64.sin(i.to_f64() / 10430.378350470453).to_f32()
+        tbl.push(v)
+        i += 1
+    }
+    tbl[0u64] = 0.0f32
+    tbl[16384u64] = 1.0f32
+    tbl[32768u64] = 0.0f32
+    tbl[49152u64] = -1.0f32
+    MthTables { sin_tbl: tbl }
+}
+
+pub fn MthTables.sin(t: MthTables, x: f64) -> f32 {
+    if x >= 0.0 {
+        let idx = ((x * 10430.378350470453 + 0.5).to_i64() & 65535i64).to_u64()
+        t.sin_tbl[idx]
+    } else {
+        let idx = ((-x * 10430.378350470453 + 0.5).to_i64() & 65535i64).to_u64()
+        -t.sin_tbl[idx]
+    }
+}
+
+pub fn MthTables.cos(t: MthTables, x: f64) -> f32 {
+    if x >= 0.0 {
+        let idx = ((x * 10430.378350470453 + 16384.0 + 0.5).to_i64() & 65535i64).to_u64()
+        t.sin_tbl[idx]
+    } else {
+        let idx = ((-x * 10430.378350470453 + 16384.0 + 0.5).to_i64() & 65535i64).to_u64()
+        t.sin_tbl[idx]
+    }
+}
+
+pub struct CarvingMask {
+    pub min_y: i32,
+    pub max_y: i32,
+    pub sy: i32,
+    pub empty: bool,
+    pub bits: Vec<u8>, // (lx * 16 + lz) * sy + (y - min_y)
+}
+
+pub fn CarvingMask.new(min_y: i32, max_y: i32) -> CarvingMask {
+    let sy = max_y - min_y + 1
+    let bits: Vec<u8> = Vec.new()
+    let total = (16 * 16 * sy).to_u64()
+    for _ in 0..total { bits.push(0u8) }
+    CarvingMask { min_y: min_y, max_y: max_y, sy: sy, empty: true, bits: bits }
+}
+
+pub fn CarvingMask.carve(mut m: CarvingMask, lx: i32, y: i32, lz: i32) {
+    if y >= m.min_y && y <= m.max_y {
+        m.bits[(((lx * 16 + lz) * m.sy) + (y - m.min_y)).to_u64()] = 1u8
+        m.empty = false
+    }
+}
+
+priv fn can_reach(cx: i32, cz: i32, x: f64, z: f64, current_step: i32, total_steps: i32, thickness: f32) -> bool {
+    let x_mid = ((cx << 4) + 8).to_f64()
+    let z_mid = ((cz << 4) + 8).to_f64()
+    let xd = x - x_mid
+    let zd = z - z_mid
+    let remaining = (total_steps - current_step).to_f64()
+    let rr = (thickness + 2.0f32 + 16.0f32).to_f64()
+    xd * xd + zd * zd - remaining * remaining <= rr * rr
+}
+
+priv fn rand_between_f32(mut r: crimson.random.Lcg48Rng, lo: f32, hi: f32) -> f32 {
+    r.next_float() * (hi - lo) + lo
+}
+
+priv fn trapezoid_f32(mut r: crimson.random.Lcg48Rng, mn: f32, mx: f32, plateau: f32) -> f32 {
+    let range = mx - mn
+    let ph = (range - plateau) / 2.0f32
+    let span = range - ph
+    mn + r.next_float() * span + r.next_float() * ph
+}
+
+priv fn very_biased_to_bottom_int(mut r: crimson.random.Lcg48Rng, mn: i32, mx: i32) -> i32 {
+    let a = r.bounded((mx - mn + 1).to_u64()).to_i32()
+    let b = r.bounded((a + 1).to_u64()).to_i32()
+    let c = r.bounded((b + 1).to_u64()).to_i32()
+    mn + c
+}
+
+priv fn uniform_height(mut r: crimson.random.Lcg48Rng, mn: i32, mx: i32) -> i32 {
+    mn + r.bounded((mx - mn + 1).to_u64()).to_i32()
+}
+
+priv fn abs_f64(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+priv fn abs_f32(x: f32) -> f32 { if x < 0.0f32 { -x } else { x } }
+
+priv fn cave_carve_ellipsoid(
+    cx: i32, cz: i32,
+    x: f64, y: f64, z: f64,
+    h_rad: f64, v_rad: f64,
+    floor_level: f64,
+    mut out: CarvingMask,
+) {
+    let center_x = ((cx << 4) + 8).to_f64()
+    let center_z = ((cz << 4) + 8).to_f64()
+    let max_delta = 16.0 + h_rad * 2.0
+    if abs_f64(x - center_x) > max_delta || abs_f64(z - center_z) > max_delta { return }
+
+    let cmin_x = cx << 4
+    let cmin_z = cz << 4
+    let min_xi = { let v = crimson.wg_noise.floor_f64(x - h_rad) - cmin_x - 1; if v > 0 { v } else { 0 } }
+    let max_xi = { let v = crimson.wg_noise.floor_f64(x + h_rad) - cmin_x; if v < 15 { v } else { 15 } }
+    let min_y = { let v = crimson.wg_noise.floor_f64(y - v_rad) - 1; if v > out.min_y { v } else { out.min_y } }
+    let max_y = { let v = crimson.wg_noise.floor_f64(y + v_rad) + 1; if v < out.max_y { v } else { out.max_y } }
+    let min_zi = { let v = crimson.wg_noise.floor_f64(z - h_rad) - cmin_z - 1; if v > 0 { v } else { 0 } }
+    let max_zi = { let v = crimson.wg_noise.floor_f64(z + h_rad) - cmin_z; if v < 15 { v } else { 15 } }
+
+    let xi = min_xi
+    while xi <= max_xi {
+        let wx = cmin_x + xi
+        let xd = (wx.to_f64() + 0.5 - x) / h_rad
+        let zi = min_zi
+        while zi <= max_zi {
+            let wz = cmin_z + zi
+            let zd = (wz.to_f64() + 0.5 - z) / h_rad
+            if xd * xd + zd * zd < 1.0 {
+                let wy = max_y
+                while wy > min_y {
+                    let yd = (wy.to_f64() - 0.5 - y) / v_rad
+                    if !(yd <= floor_level || xd * xd + yd * yd + zd * zd >= 1.0) {
+                        out.carve(xi, wy, zi)
+                    }
+                    wy -= 1
+                }
+            }
+            zi += 1
+        }
+        xi += 1
+    }
+}
+
+priv fn cave_create_tunnel(
+    mth: MthTables,
+    cx: i32, cz: i32,
+    tunnel_seed: u64,
+    x_in: f64, y_in: f64, z_in: f64,
+    h_mult: f64, v_mult: f64,
+    thickness: f32,
+    h_rot_in: f32, v_rot_in: f32,
+    step: i32, dist: i32,
+    y_scale: f64,
+    floor_level: f64,
+    mut out: CarvingMask,
+) {
+    let r = crimson.random.Lcg48Rng.new(tunnel_seed)
+    let split_point = r.bounded((dist / 2).to_u64()).to_i32() + dist / 4
+    let steep = r.bounded(6).to_i32() == 0
+    let y_rota: f32 = 0.0f32
+    let x_rota: f32 = 0.0f32
+    let x = x_in
+    let y = y_in
+    let z = z_in
+    let h_rot = h_rot_in
+    let v_rot = v_rot_in
+
+    let cur = step
+    while cur < dist {
+        let h_rad = 1.5 + (mth.sin(((3.1415927f32 * cur.to_f32()) / dist.to_f32()).to_f64()) * thickness).to_f64()
+        let v_rad = h_rad * y_scale
+        let cos_x = mth.cos(v_rot.to_f64())
+        x += (mth.cos(h_rot.to_f64()) * cos_x).to_f64()
+        y += mth.sin(v_rot.to_f64()).to_f64()
+        z += (mth.sin(h_rot.to_f64()) * cos_x).to_f64()
+        v_rot *= if steep { 0.92f32 } else { 0.7f32 }
+        v_rot += x_rota * 0.1f32
+        h_rot += y_rota * 0.1f32
+        x_rota *= 0.9f32
+        y_rota *= 0.75f32
+        let f1 = r.next_float()
+        let f2 = r.next_float()
+        let f3 = r.next_float()
+        x_rota += (f1 - f2) * f3 * 2.0f32
+        let f4 = r.next_float()
+        let f5 = r.next_float()
+        let f6 = r.next_float()
+        y_rota += (f4 - f5) * f6 * 4.0f32
+        if cur == split_point && thickness > 1.0f32 {
+            let s1 = r.next_long()
+            let t1 = r.next_float() * 0.5f32 + 0.5f32
+            cave_create_tunnel(mth, cx, cz, s1, x, y, z, h_mult, v_mult, t1, h_rot - 1.5707964f32, v_rot / 3.0f32, cur, dist, 1.0, floor_level, mut out)
+            let s2 = r.next_long()
+            let t2 = r.next_float() * 0.5f32 + 0.5f32
+            cave_create_tunnel(mth, cx, cz, s2, x, y, z, h_mult, v_mult, t2, h_rot + 1.5707964f32, v_rot / 3.0f32, cur, dist, 1.0, floor_level, mut out)
+            return
+        }
+        if r.bounded(4).to_i32() != 0 {
+            if !can_reach(cx, cz, x, z, cur, dist, thickness) { return }
+            cave_carve_ellipsoid(cx, cz, x, y, z, h_rad * h_mult, v_rad * v_mult, floor_level, mut out)
+        }
+        cur += 1
+    }
+}
+
+// Carver IDs:
+// 0 = minecraft:cave (overworld)
+// 1 = minecraft:cave_extra_underground (overworld)
+// 2 = minecraft:canyon (overworld)
+// 3 = minecraft:nether_cave (nether)
+
+priv fn run_cave_carver(
+    mth: MthTables,
+    carver_id: u8,
+    mut r: crimson.random.Lcg48Rng,
+    cx: i32, cz: i32,
+    sx: i32, sz: i32,
+    ctx_min_y: i32, ctx_height: i32,
+    mut out: CarvingMask,
+) {
+    let prob = if carver_id == 0u8 { 0.15f32 } else if carver_id == 1u8 { 0.07f32 } else { 0.2f32 }
+    if r.next_float() > prob { return }
+
+    let max_dist: i32 = 112 // (4 * 2 - 1) * 16
+    let count_max = if carver_id == 3u8 { 9 } else { 14 }
+    let cave_count = very_biased_to_bottom_int(mut r, 0, count_max)
+    let y_min = if carver_id == 3u8 { 0 } else { ctx_min_y + 8 }
+    let y_max = if carver_id == 0u8 { 180 } else if carver_id == 1u8 { 47 } else { ctx_min_y + ctx_height - 2 }
+
+    let ci: i32 = 0
+    while ci < cave_count {
+        let x = ((sx << 4) + r.bounded(16).to_i32()).to_f64()
+        let y = uniform_height(mut r, y_min, y_max).to_f64()
+        let z = ((sz << 4) + r.bounded(16).to_i32()).to_f64()
+        let h_mult = if carver_id == 3u8 { 1.0 } else { rand_between_f32(mut r, 0.7f32, 1.4f32).to_f64() }
+        let v_mult = if carver_id == 3u8 { 1.0 } else { rand_between_f32(mut r, 0.8f32, 1.3f32).to_f64() }
+        let start_v_mult = if carver_id == 3u8 { 5.0 } else { 1.0 }
+        let floor_level = if carver_id == 3u8 { -0.7 } else { rand_between_f32(mut r, -1.0f32, -0.4f32).to_f64() }
+
+        let tunnels: i32 = 1
+        if r.bounded(4).to_i32() == 0 {
+            let room_ys = if carver_id == 3u8 { 0.5 } else { rand_between_f32(mut r, 0.1f32, 0.9f32).to_f64() }
+            let room_th = 1.0f32 + r.next_float() * 6.0f32
+            let h_rad = 1.5 + (mth.sin(1.5707964f32.to_f64()) * room_th).to_f64()
+            let v_rad = h_rad * room_ys
+            cave_carve_ellipsoid(cx, cz, x + 1.0, y, z, h_rad, v_rad, floor_level, mut out)
+            tunnels += r.bounded(4).to_i32()
+        }
+
+        let ti: i32 = 0
+        while ti < tunnels {
+            let h_rot = r.next_float() * 6.2831855f32
+            let v_rot = (r.next_float() - 0.5f32) / 4.0f32
+            let th = if carver_id == 3u8 {
+                trapezoid_f32(mut r, 0.0f32, 6.0f32, 2.0f32)
+            } else {
+                let t0 = trapezoid_f32(mut r, 0.0f32, 3.0f32, 1.0f32)
+                if r.bounded(10).to_i32() == 0 {
+                    let a = r.next_float()
+                    let b = r.next_float()
+                    t0 * (a * b * 3.0f32 + 1.0f32)
+                } else { t0 }
+            }
+            let dist = max_dist - r.bounded((max_dist / 4).to_u64()).to_i32()
+            let tseed = r.next_long()
+            cave_create_tunnel(mth, cx, cz, tseed, x, y, z, h_mult, v_mult, th, h_rot, v_rot, 0, dist, start_v_mult, floor_level, mut out)
+            ti += 1
+        }
+        ci += 1
+    }
+}
+
+priv fn canyon_carve_ellipsoid(
+    cx: i32, cz: i32,
+    x: f64, y: f64, z: f64,
+    h_rad: f64, v_rad: f64,
+    ctx_min_y: i32,
+    width_factors: Vec<f32>,
+    mut out: CarvingMask,
+) {
+    let center_x = ((cx << 4) + 8).to_f64()
+    let center_z = ((cz << 4) + 8).to_f64()
+    let max_delta = 16.0 + h_rad * 2.0
+    if abs_f64(x - center_x) > max_delta || abs_f64(z - center_z) > max_delta { return }
+
+    let cmin_x = cx << 4
+    let cmin_z = cz << 4
+    let min_xi = { let v = crimson.wg_noise.floor_f64(x - h_rad) - cmin_x - 1; if v > 0 { v } else { 0 } }
+    let max_xi = { let v = crimson.wg_noise.floor_f64(x + h_rad) - cmin_x; if v < 15 { v } else { 15 } }
+    let min_y = { let v = crimson.wg_noise.floor_f64(y - v_rad) - 1; if v > out.min_y { v } else { out.min_y } }
+    let max_y = { let v = crimson.wg_noise.floor_f64(y + v_rad) + 1; if v < out.max_y { v } else { out.max_y } }
+    let min_zi = { let v = crimson.wg_noise.floor_f64(z - h_rad) - cmin_z - 1; if v > 0 { v } else { 0 } }
+    let max_zi = { let v = crimson.wg_noise.floor_f64(z + h_rad) - cmin_z; if v < 15 { v } else { 15 } }
+
+    let xi = min_xi
+    while xi <= max_xi {
+        let wx = cmin_x + xi
+        let xd = (wx.to_f64() + 0.5 - x) / h_rad
+        let zi = min_zi
+        while zi <= max_zi {
+            let wz = cmin_z + zi
+            let zd = (wz.to_f64() + 0.5 - z) / h_rad
+            if xd * xd + zd * zd < 1.0 {
+                let wy = max_y
+                while wy > min_y {
+                    let yd = (wy.to_f64() - 0.5 - y) / v_rad
+                    let y_idx = wy - ctx_min_y
+                    let wf = width_factors[(y_idx - 1).to_u64()].to_f64()
+                    if !((xd * xd + zd * zd) * wf + yd * yd / 6.0 >= 1.0) {
+                        out.carve(xi, wy, zi)
+                    }
+                    wy -= 1
+                }
+            }
+            zi += 1
+        }
+        xi += 1
+    }
+}
+
+priv fn run_canyon_carver(
+    mth: MthTables,
+    mut r: crimson.random.Lcg48Rng,
+    cx: i32, cz: i32,
+    sx: i32, sz: i32,
+    ctx_min_y: i32, ctx_height: i32,
+    mut out: CarvingMask,
+) {
+    if r.next_float() > 0.01f32 { return }
+
+    let max_dist: i32 = 112
+    let x = ((sx << 4) + r.bounded(16).to_i32()).to_f64()
+    let y = uniform_height(mut r, 10, 67).to_f64()
+    let z = ((sz << 4) + r.bounded(16).to_i32()).to_f64()
+    let h_rot = r.next_float() * 6.2831855f32
+    let v_rot = rand_between_f32(mut r, -0.125f32, 0.125f32)
+    let y_scale: f64 = 3.0
+    let th = trapezoid_f32(mut r, 0.0f32, 6.0f32, 2.0f32)
+    let dist = (max_dist.to_f32() * rand_between_f32(mut r, 0.75f32, 1.0f32)).to_i32()
+    let tseed = r.next_long()
+
+    let tr = crimson.random.Lcg48Rng.new(tseed)
+    let wf: Vec<f32> = Vec.new()
+    let cur_wf: f32 = 1.0f32
+    let yi: i32 = 0
+    while yi < ctx_height {
+        if yi == 0 || tr.bounded(3).to_i32() == 0 {
+            let a = tr.next_float()
+            let b = tr.next_float()
+            cur_wf = 1.0f32 + a * b
+        }
+        wf.push(cur_wf * cur_wf)
+        yi += 1
+    }
+
+    let y_rota: f32 = 0.0f32
+    let x_rota: f32 = 0.0f32
+    let cur: i32 = 0
+    while cur < dist {
+        let h_rad = 1.5 + (mth.sin(((cur.to_f32() * 3.1415927f32) / dist.to_f32()).to_f64()) * th).to_f64()
+        let v_rad = h_rad * y_scale
+        h_rad *= rand_between_f32(mut tr, 0.75f32, 1.0f32).to_f64()
+        let v_mult = 1.0f32 - abs_f32(0.5f32 - cur.to_f32() / dist.to_f32()) * 2.0f32
+        let factor = 1.0f32 + 0.0f32 * v_mult
+        v_rad = factor.to_f64() * v_rad * rand_between_f32(mut tr, 0.75f32, 1.0f32).to_f64()
+
+        let xc = mth.cos(v_rot.to_f64())
+        let xs = mth.sin(v_rot.to_f64())
+        x += (mth.cos(h_rot.to_f64()) * xc).to_f64()
+        y += xs.to_f64()
+        z += (mth.sin(h_rot.to_f64()) * xc).to_f64()
+        v_rot *= 0.7f32
+        v_rot += x_rota * 0.05f32
+        h_rot += y_rota * 0.05f32
+        x_rota *= 0.8f32
+        y_rota *= 0.5f32
+        let f1 = tr.next_float()
+        let f2 = tr.next_float()
+        let f3 = tr.next_float()
+        x_rota += (f1 - f2) * f3 * 2.0f32
+        let f4 = tr.next_float()
+        let f5 = tr.next_float()
+        let f6 = tr.next_float()
+        y_rota += (f4 - f5) * f6 * 4.0f32
+        if tr.bounded(4).to_i32() != 0 {
+            if !can_reach(cx, cz, x, z, cur, dist, th) { return }
+            canyon_carve_ellipsoid(cx, cz, x, y, z, h_rad, v_rad, ctx_min_y, wf, mut out)
+        }
+        cur += 1
+    }
+}
+
+pub fn generate_overworld_carving_mask(
+    mth: MthTables,
+    ds: crimson.wg_density.OverworldState,
+    mut dc: crimson.wg_density.OverworldCache,
+    bt: crimson.wg_biomes.BiomeTables,
+    seed: u64,
+    cx: i32, cz: i32,
+) -> CarvingMask {
+    let mask = CarvingMask.new(-63, 312)
+    let r = crimson.random.Lcg48Rng.new(0u64)
+    let last_leaf: i32 = -1
+    let dx: i32 = -8
+    while dx <= 8 {
+        let sx = cx + dx
+        let qx = sx << 2
+        let bx = qx << 2
+        let dz: i32 = -8
+        while dz <= 8 {
+            let sz = cz + dz
+            let qz = sz << 2
+            let bz = qz << 2
+            let t = crimson.wg_density.overworld_temperature_val(ds, mut dc, bx, 0, bz)
+            let v = crimson.wg_density.overworld_vegetation_val(ds, mut dc, bx, 0, bz)
+            let c = crimson.wg_density.overworld_continents_val(ds, mut dc, bx, 0, bz)
+            let e = crimson.wg_density.overworld_erosion_val(ds, mut dc, bx, 0, bz)
+            let d = crimson.wg_density.overworld_depth_val(ds, mut dc, bx, 0, bz)
+            let w = crimson.wg_density.overworld_ridges_val(ds, mut dc, bx, 0, bz)
+            let bid = bt.ow.search(t, v, c, e, d, w, mut last_leaf)
+            let cnt = crimson.wg_biomes.BIOME_CARVER_COUNT[bid.to_u64()].to_i32()
+            let idx: i32 = 0
+            while idx < cnt {
+                let cid = crimson.wg_biomes.BIOME_CARVERS[(bid.to_u64() * 3 + idx.to_u64())]
+                r.set_large_feature_seed(seed + idx.to_u64(), sx, sz)
+                if cid == 2u8 {
+                    run_canyon_carver(mth, mut r, cx, cz, sx, sz, -64, 384, mut mask)
+                } else {
+                    run_cave_carver(mth, cid, mut r, cx, cz, sx, sz, -64, 384, mut mask)
+                }
+                idx += 1
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+    mask
+}
+
+pub fn generate_nether_carving_mask(
+    mth: MthTables,
+    ds: crimson.wg_density.NetherState,
+    mut dc: crimson.wg_density.NetherCache,
+    bt: crimson.wg_biomes.BiomeTables,
+    seed: u64,
+    cx: i32, cz: i32,
+) -> CarvingMask {
+    let mask = CarvingMask.new(1, 120)
+    let r = crimson.random.Lcg48Rng.new(0u64)
+    let last_leaf: i32 = -1
+    let dx: i32 = -8
+    while dx <= 8 {
+        let sx = cx + dx
+        let qx = sx << 2
+        let bx = qx << 2
+        let dz: i32 = -8
+        while dz <= 8 {
+            let sz = cz + dz
+            let qz = sz << 2
+            let bz = qz << 2
+            let t = crimson.wg_density.nether_temperature_val(ds, mut dc, bx, 0, bz)
+            let v = crimson.wg_density.nether_vegetation_val(ds, mut dc, bx, 0, bz)
+            let c = crimson.wg_density.nether_continents_val(ds, mut dc, bx, 0, bz)
+            let e = crimson.wg_density.nether_erosion_val(ds, mut dc, bx, 0, bz)
+            let d = crimson.wg_density.nether_depth_val(ds, mut dc, bx, 0, bz)
+            let w = crimson.wg_density.nether_ridges_val(ds, mut dc, bx, 0, bz)
+            let bid = bt.ne.search(t, v, c, e, d, w, mut last_leaf)
+            let cnt = crimson.wg_biomes.BIOME_CARVER_COUNT[bid.to_u64()].to_i32()
+            let idx: i32 = 0
+            while idx < cnt {
+                let cid = crimson.wg_biomes.BIOME_CARVERS[(bid.to_u64() * 3 + idx.to_u64())]
+                r.set_large_feature_seed(seed + idx.to_u64(), sx, sz)
+                run_cave_carver(mth, cid, mut r, cx, cz, sx, sz, 0, 128, mut mask)
+                idx += 1
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+    mask
+}

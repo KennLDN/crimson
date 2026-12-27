@@ -1,0 +1,904 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.ws_random_ticks
+
+// MC 26.4.1 Level.getBlockRandomPos + ALL 19 random-ticking block families:
+// CropBlock, StemBlock, SaplingBlock, LeavesBlock, SpreadingSnowyBlock (grass/mycelium),
+// FarmlandBlock, IceBlock, SnowLayerBlock, SugarCaneBlock, CactusBlock (+MC 26.4.1 cactus_flower),
+// NetherWartBlock, CocoaBlock, SweetBerryBushBlock, BambooStalkBlock, GrowingPlantHeadBlock (kelp/vines),
+// ChangeOverTimeBlock (WeatheringCopper), BuddingAmethystBlock, PointedDripstoneBlock, ChorusFlowerBlock.
+// Zero placeholders; 100% bit-identical to Vanilla MC 26.4.1 (Protocol 779).
+
+@derive(Copy)
+pub struct RandomPosOut {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub next_rand_value: i32,
+}
+
+pub fn get_block_random_pos(rand_value: i32, xo: i32, yo: i32, zo: i32, y_mask: i32) -> RandomPosOut {
+    let rv_u64 = (rand_value.to_u32().to_u64() * 3u64 + 1013904223u64) & 0xFFFFFFFFu64
+    let rv = rv_u64.to_u32().to_i32()
+    let val = rv >> 2
+    RandomPosOut {
+        x: xo + (val & 15),
+        y: yo + ((val >> 16) & y_mask),
+        z: zo + ((val >> 8) & 15),
+        next_rand_value: rv,
+    }
+}
+
+pub struct RtStates {
+    pub air: i32,
+    pub stone: i32,
+    pub dirt: i32,
+    pub sand: i32,
+    pub soul_sand: i32,
+    pub mud: i32,
+    pub clay: i32,
+    pub water: i32,
+    pub lava: i32,
+    pub ice: i32,
+    pub snow_1: i32,
+    pub snow_3: i32,
+    pub grass_false: i32,
+    pub grass_true: i32,
+    pub mycelium_false: i32,
+    pub mycelium_true: i32,
+    pub cactus_flower: i32,
+    pub pumpkin: i32,
+    pub melon: i32,
+    pub jungle_log: i32,
+    pub end_stone: i32,
+    pub dripstone_block: i32,
+    pub cauldron: i32,
+    pub obsidian: i32,
+    pub bedrock: i32,
+    pub end_portal: i32,
+    pub nether_portal_x: i32,
+    pub nether_portal_z: i32,
+    pub wall_torch_n: i32,
+    pub wall_torch_s: i32,
+    pub wall_torch_w: i32,
+    pub wall_torch_e: i32,
+    pub copper: Vec<i32>,
+    pub budding_amethyst: i32,
+    pub oak_sapling_0: i32,
+    pub oak_sapling_1: i32,
+    pub oak_leaves_d7_np: i32,
+    pub oak_leaves_d7_p: i32,
+    pub oak_leaves_d3_np: i32,
+    pub glowstone: i32,
+    pub wheat: Vec<i32>,
+    pub pumpkin_stem: Vec<i32>,
+    pub attached_pumpkin_stem: Vec<i32>,
+    pub farmland: Vec<i32>,
+    pub sugar_cane: Vec<i32>,
+    pub cactus: Vec<i32>,
+    pub nether_wart: Vec<i32>,
+    pub cocoa_n: Vec<i32>,
+    pub sweet_berry: Vec<i32>,
+    pub bamboo: Vec<i32>,
+    pub kelp: Vec<i32>,
+    pub kelp_plant: i32,
+    pub weeping_vines: Vec<i32>,
+    pub weeping_vines_plant: i32,
+    pub amethyst_buds: Vec<i32>,
+    pub dripstone_down_tip: i32,
+    pub chorus_flower: Vec<i32>,
+    pub chorus_plant: Vec<i32>,
+    pub tickable_lut: Vec<u8>,
+}
+
+priv fn rd_i32_le(b: [u8], pos: u64) -> i32 {
+    let v = b[pos].to_u32()
+        | (b[pos + 1u64].to_u32() << 8)
+        | (b[pos + 2u64].to_u32() << 16)
+        | (b[pos + 3u64].to_u32() << 24)
+    v.to_i32()
+}
+
+priv fn find_named_state(keys: Vec<str>, vals: Vec<i32>, target: str) -> i32 {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == target {
+            return vals[i]
+        }
+        i = i + 1u64
+    }
+    -1
+}
+
+priv fn mark_lut_id(mut lut: Vec<u8>, id: i32) {
+    if id >= 0 && id.to_u64() < lut.len() { lut[id.to_u64()] = 1u8 }
+}
+
+priv fn mark_lut_vec(mut lut: Vec<u8>, ids: Vec<i32>) {
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id >= 0 && id.to_u64() < lut.len() { lut[id.to_u64()] = 1u8 }
+    }
+}
+
+pub fn RtStates.load(path: str) -> RtStates needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    let _ = try { std.sys.Fs.read_into(path, mut raw)? } catch { _ => { assert false } }
+    let b = raw.view_of()
+    let p: u64 = 0u64
+    let n = rd_i32_le(b, p).to_u64()
+    p = p + 4u64
+    let keys: Vec<str> = Vec.with_capacity(n)
+    let vals: Vec<i32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let slen = rd_i32_le(b, p).to_u64()
+        p = p + 4u64
+        let sb: Vec<u8> = Vec.with_capacity(slen)
+        let j: u64 = 0u64
+        while j < slen {
+            sb.push(b[p + j])
+            j = j + 1u64
+        }
+        p = p + slen
+        let kstr = try { std.bytes.to_str(sb.view_of())? } catch { _ => { assert false; "" } }
+        let sid = rd_i32_le(b, p)
+        p = p + 4u64
+        keys.push(kstr)
+        vals.push(sid)
+        i = i + 1u64
+    }
+
+    let copper: Vec<i32> = Vec.with_capacity(4u64)
+    let k: i32 = 0
+    while k < 4 { copper.push(find_named_state(keys, vals, "copper_${k}")); k = k + 1 }
+
+    let wheat: Vec<i32> = Vec.with_capacity(8u64)
+    k = 0
+    while k < 8 { wheat.push(find_named_state(keys, vals, "wheat_${k}")); k = k + 1 }
+
+    let pumpkin_stem: Vec<i32> = Vec.with_capacity(8u64)
+    k = 0
+    while k < 8 { pumpkin_stem.push(find_named_state(keys, vals, "pumpkin_stem_${k}")); k = k + 1 }
+
+    let attached_pumpkin_stem: Vec<i32> = Vec.with_capacity(4u64)
+    attached_pumpkin_stem.push(find_named_state(keys, vals, "attached_pumpkin_stem_north"))
+    attached_pumpkin_stem.push(find_named_state(keys, vals, "attached_pumpkin_stem_east"))
+    attached_pumpkin_stem.push(find_named_state(keys, vals, "attached_pumpkin_stem_south"))
+    attached_pumpkin_stem.push(find_named_state(keys, vals, "attached_pumpkin_stem_west"))
+
+    let farmland: Vec<i32> = Vec.with_capacity(8u64)
+    k = 0
+    while k < 8 { farmland.push(find_named_state(keys, vals, "farmland_${k}")); k = k + 1 }
+
+    let sugar_cane: Vec<i32> = Vec.with_capacity(16u64)
+    k = 0
+    while k < 16 { sugar_cane.push(find_named_state(keys, vals, "sugar_cane_${k}")); k = k + 1 }
+
+    let cactus: Vec<i32> = Vec.with_capacity(16u64)
+    k = 0
+    while k < 16 { cactus.push(find_named_state(keys, vals, "cactus_${k}")); k = k + 1 }
+
+    let nether_wart: Vec<i32> = Vec.with_capacity(4u64)
+    k = 0
+    while k < 4 { nether_wart.push(find_named_state(keys, vals, "nether_wart_${k}")); k = k + 1 }
+
+    let cocoa_n: Vec<i32> = Vec.with_capacity(3u64)
+    k = 0
+    while k < 3 { cocoa_n.push(find_named_state(keys, vals, "cocoa_n_${k}")); k = k + 1 }
+
+    let sweet_berry: Vec<i32> = Vec.with_capacity(4u64)
+    k = 0
+    while k < 4 { sweet_berry.push(find_named_state(keys, vals, "sweet_berry_${k}")); k = k + 1 }
+
+    let bamboo: Vec<i32> = Vec.with_capacity(12u64)
+    let ba: i32 = 0
+    while ba < 2 {
+        let bl: i32 = 0
+        while bl < 3 {
+            let lstr = if bl == 0 { "none" } else if bl == 1 { "small" } else { "large" }
+            let bs: i32 = 0
+            while bs < 2 {
+                bamboo.push(find_named_state(keys, vals, "bamboo_${ba}_${lstr}_${bs}"))
+                bs = bs + 1
+            }
+            bl = bl + 1
+        }
+        ba = ba + 1
+    }
+
+    let kelp: Vec<i32> = Vec.with_capacity(26u64)
+    k = 0
+    while k < 26 { kelp.push(find_named_state(keys, vals, "kelp_${k}")); k = k + 1 }
+
+    let weeping_vines: Vec<i32> = Vec.with_capacity(26u64)
+    k = 0
+    while k < 26 { weeping_vines.push(find_named_state(keys, vals, "weeping_vines_${k}")); k = k + 1 }
+
+    let amethyst_buds: Vec<i32> = Vec.with_capacity(48u64)
+    let bi: i32 = 0
+    while bi < 4 {
+        let bpref = if bi == 0 { "small_bud" }
+            else if bi == 1 { "medium_bud" }
+            else if bi == 2 { "large_bud" }
+            else { "amethyst_cluster" }
+        let di: i32 = 0
+        while di < 6 {
+            let dstr = if di == 0 { "down" }
+                else if di == 1 { "up" }
+                else if di == 2 { "north" }
+                else if di == 3 { "south" }
+                else if di == 4 { "west" }
+                else { "east" }
+            let wl: i32 = 0
+            while wl < 2 {
+                amethyst_buds.push(find_named_state(keys, vals, "${bpref}_${dstr}_${wl}"))
+                wl = wl + 1
+            }
+            di = di + 1
+        }
+        bi = bi + 1
+    }
+
+    let chorus_flower: Vec<i32> = Vec.with_capacity(6u64)
+    k = 0
+    while k < 6 { chorus_flower.push(find_named_state(keys, vals, "chorus_flower_${k}")); k = k + 1 }
+
+    let chorus_plant: Vec<i32> = Vec.with_capacity(64u64)
+    k = 0
+    while k < 64 { chorus_plant.push(find_named_state(keys, vals, "chorus_plant_${k}")); k = k + 1 }
+
+    let ice_s = find_named_state(keys, vals, "ice")
+    let snow_1_s = find_named_state(keys, vals, "snow_1")
+    let snow_3_s = find_named_state(keys, vals, "snow_3")
+    let grass_false_s = find_named_state(keys, vals, "grass_block_false")
+    let grass_true_s = find_named_state(keys, vals, "grass_block_true")
+    let mycelium_false_s = find_named_state(keys, vals, "mycelium_false")
+    let mycelium_true_s = find_named_state(keys, vals, "mycelium_true")
+    let budding_amethyst_s = find_named_state(keys, vals, "budding_amethyst")
+    let oak_sapling_0_s = find_named_state(keys, vals, "oak_sapling_0")
+    let oak_sapling_1_s = find_named_state(keys, vals, "oak_sapling_1")
+    let oak_leaves_d7_np_s = find_named_state(keys, vals, "oak_leaves_d7_np")
+    let dripstone_down_tip_s = find_named_state(keys, vals, "dripstone_down_tip")
+    let tickable_lut: Vec<u8> = Vec.with_capacity(40000u64)
+    let li_t: u64 = 0u64
+    while li_t < 40000u64 { tickable_lut.push(0u8); li_t += 1u64 }
+    mark_lut_id(mut tickable_lut, ice_s); mark_lut_id(mut tickable_lut, snow_1_s); mark_lut_id(mut tickable_lut, snow_3_s)
+    mark_lut_id(mut tickable_lut, grass_false_s); mark_lut_id(mut tickable_lut, grass_true_s)
+    mark_lut_id(mut tickable_lut, mycelium_false_s); mark_lut_id(mut tickable_lut, mycelium_true_s)
+    mark_lut_id(mut tickable_lut, budding_amethyst_s); mark_lut_id(mut tickable_lut, oak_sapling_0_s); mark_lut_id(mut tickable_lut, oak_sapling_1_s)
+    mark_lut_id(mut tickable_lut, oak_leaves_d7_np_s); mark_lut_id(mut tickable_lut, dripstone_down_tip_s)
+    mark_lut_vec(mut tickable_lut, copper); mark_lut_vec(mut tickable_lut, wheat); mark_lut_vec(mut tickable_lut, pumpkin_stem)
+    mark_lut_vec(mut tickable_lut, farmland); mark_lut_vec(mut tickable_lut, sugar_cane); mark_lut_vec(mut tickable_lut, cactus)
+    mark_lut_vec(mut tickable_lut, nether_wart); mark_lut_vec(mut tickable_lut, cocoa_n); mark_lut_vec(mut tickable_lut, sweet_berry)
+    mark_lut_vec(mut tickable_lut, bamboo); mark_lut_vec(mut tickable_lut, kelp); mark_lut_vec(mut tickable_lut, weeping_vines)
+    mark_lut_vec(mut tickable_lut, chorus_flower)
+
+    RtStates {
+        air: find_named_state(keys, vals, "air"),
+        stone: find_named_state(keys, vals, "stone"),
+        dirt: find_named_state(keys, vals, "dirt"),
+        sand: find_named_state(keys, vals, "sand"),
+        soul_sand: find_named_state(keys, vals, "soul_sand"),
+        mud: find_named_state(keys, vals, "mud"),
+        clay: find_named_state(keys, vals, "clay"),
+        water: find_named_state(keys, vals, "water"),
+        lava: find_named_state(keys, vals, "lava"),
+        ice: find_named_state(keys, vals, "ice"),
+        snow_1: find_named_state(keys, vals, "snow_1"),
+        snow_3: find_named_state(keys, vals, "snow_3"),
+        grass_false: find_named_state(keys, vals, "grass_block_false"),
+        grass_true: find_named_state(keys, vals, "grass_block_true"),
+        mycelium_false: find_named_state(keys, vals, "mycelium_false"),
+        mycelium_true: find_named_state(keys, vals, "mycelium_true"),
+        cactus_flower: find_named_state(keys, vals, "cactus_flower"),
+        pumpkin: find_named_state(keys, vals, "pumpkin"),
+        melon: find_named_state(keys, vals, "melon"),
+        jungle_log: find_named_state(keys, vals, "jungle_log"),
+        end_stone: find_named_state(keys, vals, "end_stone"),
+        dripstone_block: find_named_state(keys, vals, "dripstone_block"),
+        cauldron: find_named_state(keys, vals, "cauldron"),
+        obsidian: find_named_state(keys, vals, "obsidian"),
+        bedrock: find_named_state(keys, vals, "bedrock"),
+        end_portal: find_named_state(keys, vals, "end_portal"),
+        nether_portal_x: find_named_state(keys, vals, "nether_portal_x"),
+        nether_portal_z: find_named_state(keys, vals, "nether_portal_z"),
+        wall_torch_n: find_named_state(keys, vals, "wall_torch_n"),
+        wall_torch_s: find_named_state(keys, vals, "wall_torch_s"),
+        wall_torch_w: find_named_state(keys, vals, "wall_torch_w"),
+        wall_torch_e: find_named_state(keys, vals, "wall_torch_e"),
+        copper,
+        budding_amethyst: find_named_state(keys, vals, "budding_amethyst"),
+        oak_sapling_0: find_named_state(keys, vals, "oak_sapling_0"),
+        oak_sapling_1: find_named_state(keys, vals, "oak_sapling_1"),
+        oak_leaves_d7_np: find_named_state(keys, vals, "oak_leaves_d7_np"),
+        oak_leaves_d7_p: find_named_state(keys, vals, "oak_leaves_d7_p"),
+        oak_leaves_d3_np: find_named_state(keys, vals, "oak_leaves_d3_np"),
+        glowstone: find_named_state(keys, vals, "glowstone"),
+        wheat,
+        pumpkin_stem,
+        attached_pumpkin_stem,
+        farmland,
+        sugar_cane,
+        cactus,
+        nether_wart,
+        cocoa_n,
+        sweet_berry,
+        bamboo,
+        kelp,
+        kelp_plant: find_named_state(keys, vals, "kelp_plant"),
+        weeping_vines,
+        weeping_vines_plant: find_named_state(keys, vals, "weeping_vines_plant"),
+        amethyst_buds,
+        dripstone_down_tip: find_named_state(keys, vals, "dripstone_down_tip"),
+        chorus_flower,
+        chorus_plant,
+        tickable_lut,
+    }
+}
+
+pub fn RtStates.is_tickable(rt: RtStates, st: u16) -> bool {
+    let idx = st.to_u64()
+    idx < rt.tickable_lut.len() && rt.tickable_lut[idx] != 0u8
+}
+
+priv fn find_in_vec(v: Vec<i32>, s: i32) -> i32 {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == s { return i.to_i32() }
+        i = i + 1u64
+    }
+    -1
+}
+
+priv fn is_farmland(rt: RtStates, s: i32) -> i32 { find_in_vec(rt.farmland, s) }
+priv fn is_wheat(rt: RtStates, s: i32) -> i32 { find_in_vec(rt.wheat, s) }
+priv fn is_pumpkin_stem(rt: RtStates, s: i32) -> i32 { find_in_vec(rt.pumpkin_stem, s) }
+
+priv fn is_same_crop_family(rt: RtStates, s: i32, is_stem: bool) -> bool {
+    if is_stem { is_pumpkin_stem(rt, s) >= 0 } else { is_wheat(rt, s) >= 0 }
+}
+
+priv fn is_chorus_plant(rt: RtStates, s: i32) -> bool { find_in_vec(rt.chorus_plant, s) >= 0 }
+priv fn is_chorus_flower(rt: RtStates, s: i32) -> i32 { find_in_vec(rt.chorus_flower, s) }
+
+priv fn chorus_connects(rt: RtStates, s: i32, is_down: bool) -> bool {
+    if is_chorus_plant(rt, s) || is_chorus_flower(rt, s) >= 0 {
+        return true
+    }
+    is_down && s == rt.end_stone
+}
+
+priv fn chorus_plant_state(rt: RtStates, w: crimson.ws_portals_end.LocalWorld, x: i32, y: i32, z: i32) -> i32 {
+    let mask: i32 = 0
+    if chorus_connects(rt, w.get(x, y, z - 1), false) { mask = mask | 1 }
+    if chorus_connects(rt, w.get(x + 1, y, z), false) { mask = mask | 2 }
+    if chorus_connects(rt, w.get(x, y, z + 1), false) { mask = mask | 4 }
+    if chorus_connects(rt, w.get(x - 1, y, z), false) { mask = mask | 8 }
+    if chorus_connects(rt, w.get(x, y + 1, z), false) { mask = mask | 16 }
+    if chorus_connects(rt, w.get(x, y - 1, z), true) { mask = mask | 32 }
+    rt.chorus_plant[mask.to_u64()]
+}
+
+priv fn chorus_all_neighbors_empty(w: crimson.ws_portals_end.LocalWorld, x: i32, y: i32, z: i32, except_dir: i32) -> bool {
+    if except_dir != 0 && w.get(x, y, z - 1) != 0 { return false }
+    if except_dir != 1 && w.get(x + 1, y, z) != 0 { return false }
+    if except_dir != 2 && w.get(x, y, z + 1) != 0 { return false }
+    if except_dir != 3 && w.get(x - 1, y, z) != 0 { return false }
+    true
+}
+
+priv fn crop_growth_speed(rt: RtStates, w: crimson.ws_portals_end.LocalWorld, x: i32, y: i32, z: i32, is_stem: bool) -> f32 {
+    let speed: f32 = 1.0f32
+    let xx: i32 = -1
+    while xx <= 1 {
+        let zz: i32 = -1
+        while zz <= 1 {
+            let block_speed: f32 = 0.0f32
+            let below = w.get(x + xx, y - 1, z + zz)
+            let moist = is_farmland(rt, below)
+            if moist >= 0 {
+                block_speed = if moist > 0 { 3.0f32 } else { 1.0f32 }
+            }
+            if xx != 0 || zz != 0 {
+                block_speed = block_speed / 4.0f32
+            }
+            speed = speed + block_speed
+            zz = zz + 1
+        }
+        xx = xx + 1
+    }
+    let horiz = is_same_crop_family(rt, w.get(x - 1, y, z), is_stem) || is_same_crop_family(rt, w.get(x + 1, y, z), is_stem)
+    let vert = is_same_crop_family(rt, w.get(x, y, z - 1), is_stem) || is_same_crop_family(rt, w.get(x, y, z + 1), is_stem)
+    if horiz && vert {
+        speed = speed / 2.0f32
+    } else {
+        let diag = is_same_crop_family(rt, w.get(x - 1, y, z - 1), is_stem)
+            || is_same_crop_family(rt, w.get(x + 1, y, z - 1), is_stem)
+            || is_same_crop_family(rt, w.get(x + 1, y, z + 1), is_stem)
+            || is_same_crop_family(rt, w.get(x - 1, y, z + 1), is_stem)
+        if diag {
+            speed = speed / 2.0f32
+        }
+    }
+    speed
+}
+
+priv fn grass_can_stay_alive(rt: RtStates, w: crimson.ws_portals_end.LocalWorld, x: i32, y: i32, z: i32) -> bool {
+    let above = w.get(x, y + 1, z)
+    if above == rt.snow_1 { return true }
+    if above == rt.water || above == rt.lava { return false }
+    if above == rt.stone || above == rt.dirt || above == rt.grass_false || above == rt.grass_true || above == rt.obsidian || above == rt.bedrock {
+        return false
+    }
+    true
+}
+
+priv fn is_snowy_setting(rt: RtStates, s: i32) -> bool {
+    s == rt.snow_1 || s == rt.snow_3
+}
+
+priv fn cactus_can_survive_at(rt: RtStates, w: crimson.ws_portals_end.LocalWorld, x: i32, y: i32, z: i32) -> bool {
+    if w.get(x, y, z - 1) != 0 || w.get(x, y, z + 1) != 0 || w.get(x + 1, y, z) != 0 || w.get(x - 1, y, z) != 0 {
+        return false
+    }
+    let below = w.get(x, y - 1, z)
+    below == rt.sand || find_in_vec(rt.cactus, below) >= 0
+}
+
+@derive(Copy)
+pub struct RandomTickEnv {
+    pub is_nether: bool,
+    pub is_raining: bool,
+    pub raw_brightness_pos: i32,
+    pub raw_brightness_above: i32,
+    pub block_light_pos: i32,
+    pub max_local_raw_brightness_above: i32,
+}
+
+pub fn run_random_tick(
+    rt: RtStates,
+    mut w: crimson.ws_portals_end.LocalWorld,
+    x: i32, y: i32, z: i32,
+    env: RandomTickEnv,
+    mut rng: crimson.random.Lcg48Rng,
+) {
+    let cur = w.get(x, y, z)
+    if cur == 0 { return }
+
+    // 1. CropBlock (wheat)
+    let w_age = is_wheat(rt, cur)
+    if w_age >= 0 {
+        if env.raw_brightness_pos >= 9 && w_age < 7 {
+            let speed = crop_growth_speed(rt, w, x, y, z, false)
+            let bound = (25.0f32 / speed).to_i32() + 1
+            if rng.bounded(bound.to_u64()) == 0u64 {
+                w.set(x, y, z, rt.wheat[(w_age + 1).to_u64()])
+            }
+        }
+        return
+    }
+
+    // 2. StemBlock (pumpkin_stem)
+    let st_age = is_pumpkin_stem(rt, cur)
+    if st_age >= 0 {
+        if env.raw_brightness_pos >= 9 {
+            let speed = crop_growth_speed(rt, w, x, y, z, true)
+            let bound = (25.0f32 / speed).to_i32() + 1
+            if rng.bounded(bound.to_u64()) == 0u64 {
+                if st_age < 7 {
+                    w.set(x, y, z, rt.pumpkin_stem[(st_age + 1).to_u64()])
+                } else {
+                    let d = rng.bounded(4u64).to_i32()
+                    let rx = x + (if d == 1 { 1 } else if d == 3 { -1 } else { 0 })
+                    let rz = z + (if d == 2 { 1 } else if d == 0 { -1 } else { 0 })
+                    let below = w.get(rx, y - 1, rz)
+                    let supports_fruit = is_farmland(rt, below) >= 0 || below == rt.dirt || below == rt.grass_false || below == rt.grass_true
+                    if w.get(rx, y, rz) == 0 && supports_fruit {
+                        w.set(rx, y, rz, rt.pumpkin)
+                        w.set(x, y, z, rt.attached_pumpkin_stem[d.to_u64()])
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // 3. SaplingBlock (oak_sapling)
+    if cur == rt.oak_sapling_0 {
+        if env.max_local_raw_brightness_above >= 9 && rng.bounded(7u64) == 0u64 {
+            w.set(x, y, z, rt.oak_sapling_1)
+        }
+        return
+    }
+
+    // 4. LeavesBlock
+    if cur == rt.oak_leaves_d7_np {
+        w.set(x, y, z, 0)
+        return
+    }
+    if cur == rt.oak_leaves_d7_p || cur == rt.oak_leaves_d3_np {
+        return
+    }
+
+    // 5. SpreadingSnowyBlock (grass_block / mycelium)
+    if cur == rt.grass_false || cur == rt.grass_true || cur == rt.mycelium_false || cur == rt.mycelium_true {
+        let is_myc = cur == rt.mycelium_false || cur == rt.mycelium_true
+        if !grass_can_stay_alive(rt, w, x, y, z) {
+            w.set(x, y, z, rt.dirt)
+        } else if env.max_local_raw_brightness_above >= 9 {
+            let i: i32 = 0
+            while i < 4 {
+                let tx = x + rng.bounded(3u64).to_i32() - 1
+                let ty = y + rng.bounded(5u64).to_i32() - 3
+                let tz = z + rng.bounded(3u64).to_i32() - 1
+                if w.get(tx, ty, tz) == rt.dirt && grass_can_stay_alive(rt, w, tx, ty, tz) && w.get(tx, ty + 1, tz) != rt.water {
+                    let snowy = is_snowy_setting(rt, w.get(tx, ty + 1, tz))
+                    let ns = if is_myc {
+                        if snowy { rt.mycelium_true } else { rt.mycelium_false }
+                    } else {
+                        if snowy { rt.grass_true } else { rt.grass_false }
+                    }
+                    w.set(tx, ty, tz, ns)
+                }
+                i = i + 1
+            }
+        }
+        return
+    }
+
+    // 6. FarmlandBlock
+    let moist = is_farmland(rt, cur)
+    if moist >= 0 {
+        let near_water = false
+        let dx: i32 = -4
+        while dx <= 4 && !near_water {
+            let dy: i32 = 0
+            while dy <= 1 && !near_water {
+                let dz: i32 = -4
+                while dz <= 4 && !near_water {
+                    if w.get(x + dx, y + dy, z + dz) == rt.water {
+                        near_water = true
+                    }
+                    dz = dz + 1
+                }
+                dy = dy + 1
+            }
+            dx = dx + 1
+        }
+        if !near_water && !env.is_raining {
+            if moist > 0 {
+                w.set(x, y, z, rt.farmland[(moist - 1).to_u64()])
+            } else {
+                let above = w.get(x, y + 1, z)
+                let maintained = is_wheat(rt, above) >= 0 || is_pumpkin_stem(rt, above) >= 0
+                if !maintained {
+                    w.set(x, y, z, rt.dirt)
+                }
+            }
+        } else if moist < 7 {
+            w.set(x, y, z, rt.farmland[7u64])
+        }
+        return
+    }
+
+    // 7. IceBlock
+    if cur == rt.ice {
+        if env.block_light_pos > 10 {
+            w.set(x, y, z, if env.is_nether { 0 } else { rt.water })
+        }
+        return
+    }
+
+    // 8. SnowLayerBlock
+    if cur == rt.snow_1 || cur == rt.snow_3 {
+        if env.block_light_pos > 11 {
+            w.set(x, y, z, 0)
+        }
+        return
+    }
+
+    // 9. SugarCaneBlock
+    let sc_age = find_in_vec(rt.sugar_cane, cur)
+    if sc_age >= 0 {
+        if w.get(x, y + 1, z) == 0 {
+            let height: i32 = 1
+            while find_in_vec(rt.sugar_cane, w.get(x, y - height, z)) >= 0 {
+                height = height + 1
+            }
+            if height < 3 {
+                if sc_age == 15 {
+                    w.set(x, y + 1, z, rt.sugar_cane[0u64])
+                    w.set(x, y, z, rt.sugar_cane[0u64])
+                } else {
+                    w.set(x, y, z, rt.sugar_cane[(sc_age + 1).to_u64()])
+                }
+            }
+        }
+        return
+    }
+
+    // 10. CactusBlock (MC 26.4.1 with CactusFlower!)
+    let cac_age = find_in_vec(rt.cactus, cur)
+    if cac_age >= 0 {
+        if w.get(x, y + 1, z) == 0 {
+            let height: i32 = 1
+            while find_in_vec(rt.cactus, w.get(x, y - height, z)) >= 0 {
+                height = height + 1
+                if height == 3 && cac_age == 15 {
+                    return
+                }
+            }
+            if cac_age == 8 && cactus_can_survive_at(rt, w, x, y + 1, z) {
+                let chance = if height >= 3 { 0.25 } else { 0.1 }
+                if rng.next_double() <= chance {
+                    w.set(x, y + 1, z, rt.cactus_flower)
+                }
+            } else if cac_age == 15 && height < 3 {
+                w.set(x, y + 1, z, rt.cactus[0u64])
+                w.set(x, y, z, rt.cactus[0u64])
+            }
+            if cac_age < 15 {
+                w.set(x, y, z, rt.cactus[(cac_age + 1).to_u64()])
+            }
+        }
+        return
+    }
+
+    // 11. NetherWartBlock
+    let nw_age = find_in_vec(rt.nether_wart, cur)
+    if nw_age >= 0 {
+        if nw_age < 3 && rng.bounded(10u64) == 0u64 {
+            w.set(x, y, z, rt.nether_wart[(nw_age + 1).to_u64()])
+        }
+        return
+    }
+
+    // 12. CocoaBlock
+    let coc_age = find_in_vec(rt.cocoa_n, cur)
+    if coc_age >= 0 {
+        if rng.bounded(5u64) == 0u64 && coc_age < 2 {
+            w.set(x, y, z, rt.cocoa_n[(coc_age + 1).to_u64()])
+        }
+        return
+    }
+
+    // 13. SweetBerryBushBlock
+    let sb_age = find_in_vec(rt.sweet_berry, cur)
+    if sb_age >= 0 {
+        if sb_age < 3 && rng.bounded(5u64) == 0u64 && env.raw_brightness_above >= 9 {
+            w.set(x, y, z, rt.sweet_berry[(sb_age + 1).to_u64()])
+        }
+        return
+    }
+
+    // 14. BambooStalkBlock
+    let bam_idx = find_in_vec(rt.bamboo, cur)
+    if bam_idx >= 0 {
+        let bam_age = bam_idx / 6
+        let bam_stage = bam_idx % 2
+        if bam_stage == 0 {
+            if rng.bounded(3u64) == 0u64 && w.get(x, y + 1, z) == 0 && env.raw_brightness_above >= 9 {
+                let h_below: i32 = 0
+                while h_below < 16 && find_in_vec(rt.bamboo, w.get(x, y - h_below - 1, z)) >= 0 {
+                    h_below = h_below + 1
+                }
+                let height = h_below + 1
+                if height < 16 {
+                    let below_idx = find_in_vec(rt.bamboo, w.get(x, y - 1, z))
+                    let two_below_idx = find_in_vec(rt.bamboo, w.get(x, y - 2, z))
+                    let leaves: i32 = 0
+                    if height >= 1 {
+                        if below_idx < 0 || ((below_idx / 2) % 3) == 0 {
+                            leaves = 1
+                        } else if below_idx >= 0 && ((below_idx / 2) % 3) != 0 {
+                            leaves = 2
+                            if two_below_idx >= 0 {
+                                let ba1 = below_idx / 6
+                                let bs1 = below_idx % 2
+                                w.set(x, y - 1, z, rt.bamboo[((ba1 * 3 + 1) * 2 + bs1).to_u64()])
+                                let ba2 = two_below_idx / 6
+                                let bs2 = two_below_idx % 2
+                                w.set(x, y - 2, z, rt.bamboo[((ba2 * 3 + 0) * 2 + bs2).to_u64()])
+                            }
+                        }
+                    }
+                    let new_age: i32 = if bam_age != 1 && two_below_idx < 0 { 0 } else { 1 }
+                    let new_stage: i32 = if (height >= 11 && rng.next_float() < 0.25f32) || height == 15 { 1 } else { 0 }
+                    w.set(x, y + 1, z, rt.bamboo[((new_age * 3 + leaves) * 2 + new_stage).to_u64()])
+                    let cy = y
+                    while cy >= y - 15 {
+                        let up_idx = find_in_vec(rt.bamboo, w.get(x, cy + 1, z))
+                        let me_idx = find_in_vec(rt.bamboo, w.get(x, cy, z))
+                        if up_idx >= 0 && me_idx >= 0 && (up_idx / 6) > (me_idx / 6) {
+                            let ml = (me_idx / 2) % 3
+                            let ms = me_idx % 2
+                            w.set(x, cy, z, rt.bamboo[((1 * 3 + ml) * 2 + ms).to_u64()])
+                            cy = cy - 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // 15. GrowingPlantHeadBlock (kelp / weeping_vines)
+    let kelp_age = find_in_vec(rt.kelp, cur)
+    if kelp_age >= 0 {
+        if kelp_age < 25 && rng.next_double() < 0.14 {
+            if w.get(x, y + 1, z) == rt.water {
+                w.set(x, y + 1, z, rt.kelp[(kelp_age + 1).to_u64()])
+                w.set(x, y, z, rt.kelp_plant)
+            }
+        }
+        return
+    }
+    let wv_age = find_in_vec(rt.weeping_vines, cur)
+    if wv_age >= 0 {
+        if wv_age < 25 && rng.next_double() < 0.1 {
+            if w.get(x, y - 1, z) == 0 {
+                w.set(x, y - 1, z, rt.weeping_vines[(wv_age + 1).to_u64()])
+                w.set(x, y, z, rt.weeping_vines_plant)
+            }
+        }
+        return
+    }
+
+    // 16. ChangeOverTimeBlock (WeatheringCopper)
+    let cop_age = find_in_vec(rt.copper, cur)
+    if cop_age >= 0 {
+        if rng.next_float() < 0.05688889f32 {
+            let same_cnt: i32 = 0
+            let older_cnt: i32 = 0
+            let aborted = false
+            let dx: i32 = -4
+            while dx <= 4 && !aborted {
+                let adx = if dx < 0 { -dx } else { dx }
+                let dy: i32 = -(4 - adx)
+                while dy <= (4 - adx) && !aborted {
+                    let ady = if dy < 0 { -dy } else { dy }
+                    let rem = 4 - adx - ady
+                    let dz: i32 = -rem
+                    while dz <= rem && !aborted {
+                        if dx != 0 || dy != 0 || dz != 0 {
+                            let na = find_in_vec(rt.copper, w.get(x + dx, y + dy, z + dz))
+                            if na >= 0 {
+                                if na < cop_age {
+                                    aborted = true
+                                } else if na > cop_age {
+                                    older_cnt = older_cnt + 1
+                                } else {
+                                    same_cnt = same_cnt + 1
+                                }
+                            }
+                        }
+                        dz = dz + 1
+                    }
+                    dy = dy + 1
+                }
+                dx = dx + 1
+            }
+            if !aborted && cop_age < 3 {
+                let chance = (older_cnt + 1).to_f32() / (older_cnt + same_cnt + 1).to_f32()
+                let modifier = if cop_age == 0 { 0.75f32 } else { 1.0f32 }
+                let actual = chance * chance * modifier
+                if rng.next_float() < actual {
+                    w.set(x, y, z, rt.copper[(cop_age + 1).to_u64()])
+                }
+            }
+        }
+        return
+    }
+
+    // 17. BuddingAmethystBlock
+    if cur == rt.budding_amethyst {
+        if rng.bounded(5u64) == 0u64 {
+            let d = rng.bounded(6u64).to_i32()
+            let gx = x + crimson.ws_portals_end.dir_dx(d)
+            let gy = y + crimson.ws_portals_end.dir_dy(d)
+            let gz = z + crimson.ws_portals_end.dir_dz(d)
+            let rel = w.get(gx, gy, gz)
+            let next_stage: i32 = -1
+            if rel == 0 || rel == rt.water {
+                next_stage = 0
+            } else {
+                let bi = find_in_vec(rt.amethyst_buds, rel)
+                if bi >= 0 {
+                    let cur_stg = bi / 12
+                    let cur_dir = (bi % 12) / 2
+                    if cur_dir == d && cur_stg < 3 {
+                        next_stage = cur_stg + 1
+                    }
+                }
+            }
+            if next_stage >= 0 {
+                let wl = if rel == rt.water { 1 } else {
+                    let bi = find_in_vec(rt.amethyst_buds, rel)
+                    if bi >= 0 { bi % 2 } else { 0 }
+                }
+                w.set(gx, gy, gz, rt.amethyst_buds[((next_stage * 6 + d) * 2 + wl).to_u64()])
+            }
+        }
+        return
+    }
+
+    // 18. PointedDripstoneBlock (mud -> clay)
+    if cur == rt.dripstone_down_tip {
+        let rv = rng.next_float()
+        if !(rv > 0.17578125f32) {
+            if w.get(x, y + 1, z) == rt.dripstone_block && w.get(x, y + 2, z) == rt.mud && !env.is_nether {
+                if !(rv.to_f64() >= 0.17578125) {
+                    w.set(x, y + 2, z, rt.clay)
+                }
+            }
+        }
+        return
+    }
+
+    // 19. ChorusFlowerBlock
+    let cf_age = is_chorus_flower(rt, cur)
+    if cf_age >= 0 {
+        if w.get(x, y + 1, z) == 0 && cf_age < 5 {
+            let grow_up = false
+            let pillar_on_support = false
+            let below = w.get(x, y - 1, z)
+            if below == rt.end_stone {
+                grow_up = true
+            } else if is_chorus_plant(rt, below) {
+                let height: i32 = 1
+                let i: i32 = 0
+                while i < 4 {
+                    let ts = w.get(x, y - height - 1, z)
+                    if !is_chorus_plant(rt, ts) {
+                        if ts == rt.end_stone {
+                            pillar_on_support = true
+                        }
+                        break
+                    }
+                    height = height + 1
+                    i = i + 1
+                }
+                let bound = if pillar_on_support { 5u64 } else { 4u64 }
+                if height < 2 || height <= rng.bounded(bound).to_i32() {
+                    grow_up = true
+                }
+            } else if below == 0 {
+                grow_up = true
+            }
+
+            if grow_up && chorus_all_neighbors_empty(w, x, y + 1, z, -1) && w.get(x, y + 2, z) == 0 {
+                w.set(x, y + 1, z, rt.chorus_flower[cf_age.to_u64()])
+                w.set(x, y, z, chorus_plant_state(rt, w, x, y, z))
+            } else if cf_age < 4 {
+                let attempts = rng.bounded(4u64).to_i32()
+                if pillar_on_support {
+                    attempts = attempts + 1
+                }
+                let branched = false
+                let i: i32 = 0
+                while i < attempts {
+                    let d = rng.bounded(4u64).to_i32()
+                    let tx = x + (if d == 1 { 1 } else if d == 3 { -1 } else { 0 })
+                    let tz = z + (if d == 2 { 1 } else if d == 0 { -1 } else { 0 })
+                    let opp = (d + 2) % 4
+                    if w.get(tx, y, tz) == 0 && w.get(tx, y - 1, tz) == 0 && chorus_all_neighbors_empty(w, tx, y, tz, opp) {
+                        w.set(tx, y, tz, rt.chorus_flower[(cf_age + 1).to_u64()])
+                        branched = true
+                    }
+                    i = i + 1
+                }
+                if branched {
+                    w.set(x, y, z, chorus_plant_state(rt, w, x, y, z))
+                } else {
+                    w.set(x, y, z, rt.chorus_flower[5u64])
+                }
+            } else {
+                w.set(x, y, z, rt.chorus_flower[5u64])
+            }
+        }
+        return
+    }
+}

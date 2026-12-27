@@ -1,0 +1,788 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.server
+
+pub const PL_EVT_SERVER_START: i32 = 1
+pub const PL_EVT_SERVER_STOP: i32 = 2
+pub const PL_EVT_TICK: i32 = 3
+pub const PL_EVT_PLAYER_JOIN: i32 = 4
+pub const PL_EVT_PLAYER_QUIT: i32 = 5
+pub const PL_EVT_PLAYER_CHAT: i32 = 6
+pub const PL_EVT_BLOCK_BREAK: i32 = 7
+pub const PL_EVT_BLOCK_PLACE: i32 = 8
+pub const PL_EVT_COMMAND: i32 = 9
+
+pub shareable extern service CrimsonSys {
+    fn pl_open(path: [u8]) -> i64 = "crimson_pl_open"
+    fn pl_close(handle: i64) -> i32 = "crimson_pl_close"
+    fn pl_meta(handle: i64, mut out: [u8]) -> i32 = "crimson_pl_meta"
+    fn pl_dispatch(
+        handle: i64,
+        evt_type: i32,
+        player_fd: i32,
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        arg: i32,
+        name: [u8],
+        text: [u8],
+        mut actions_out: [u8],
+    ) -> i32 = "crimson_pl_dispatch"
+    fn gate_spawn(argv_buf: [u8]) -> i32 = "crimson_gate_spawn"
+    fn gate_poll(pid: i32) -> i32 = "crimson_gate_poll"
+    fn gate_kill(pid: i32, sig: i32) -> i32 = "crimson_gate_kill"
+}
+
+pub service PluginBridge {
+    fn pl_open(path: [u8]) -> i64
+    fn pl_close(handle: i64) -> i32
+    fn pl_meta(handle: i64, mut out: [u8]) -> i32
+    fn pl_dispatch(
+        handle: i64,
+        evt_type: i32,
+        player_fd: i32,
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        arg: i32,
+        name: [u8],
+        text: [u8],
+        mut actions_out: [u8],
+    ) -> i32
+    fn gate_spawn(argv_buf: [u8]) -> i32
+    fn gate_poll(pid: i32) -> i32
+    fn gate_kill(pid: i32, sig: i32) -> i32
+}
+
+pub layer PluginBridge.Live: PluginBridge needs { CrimsonSys } {
+    fn pl_open(path: [u8]) -> i64 { CrimsonSys.pl_open(path) }
+    fn pl_close(handle: i64) -> i32 { CrimsonSys.pl_close(handle) }
+    fn pl_meta(handle: i64, mut out: [u8]) -> i32 { CrimsonSys.pl_meta(handle, mut out) }
+    fn pl_dispatch(
+        handle: i64,
+        evt_type: i32,
+        player_fd: i32,
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        arg: i32,
+        name: [u8],
+        text: [u8],
+        mut actions_out: [u8],
+    ) -> i32 {
+        CrimsonSys.pl_dispatch(handle, evt_type, player_fd, dim, x, y, z, arg, name, text, mut actions_out)
+    }
+    fn gate_spawn(argv_buf: [u8]) -> i32 { CrimsonSys.gate_spawn(argv_buf) }
+    fn gate_poll(pid: i32) -> i32 { CrimsonSys.gate_poll(pid) }
+    fn gate_kill(pid: i32, sig: i32) -> i32 { CrimsonSys.gate_kill(pid, sig) }
+}
+
+pub fn sys_gate_spawn(argv_buf: [u8]) -> i32 needs { PluginBridge } {
+    PluginBridge.gate_spawn(argv_buf)
+}
+pub fn sys_gate_poll(pid: i32) -> i32 needs { PluginBridge } {
+    PluginBridge.gate_poll(pid)
+}
+pub fn sys_gate_kill(pid: i32, sig: i32) -> i32 needs { PluginBridge } {
+    PluginBridge.gate_kill(pid, sig)
+}
+
+pub struct LoadedPlugin {
+    pub id: str,
+    pub version: str,
+    pub path: str,
+    pub shadow_path: str,
+    pub is_wasm: bool,
+    pub native_handle: i64,
+    pub wasm_mod: Option<crimson.wasm_rt.WasmModule>,
+    pub events_handled: u64,
+    pub traps: u64,
+}
+
+pub struct PluginManager {
+    pub plugins: Vec<LoadedPlugin>,
+    pub custom_cmds: Vec<str>,
+    pub reload_gen: u64,
+    pub plugins_dir: str,
+}
+
+pub fn plugin_manager_new() -> PluginManager {
+    PluginManager {
+        plugins: [],
+        custom_cmds: [],
+        reload_gen: 1u64,
+        plugins_dir: "plugins",
+    }
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+fn path_stem(path: str) -> str {
+    let last_slash: i64 = -1i64
+    let last_dot: i64 = -1i64
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == 47u8 { last_slash = i.to_i64() }
+        else if b == 46u8 { last_dot = i.to_i64() }
+    }
+    let start: u64 = (last_slash + 1i64).to_u64()
+    let end: u64 = if last_dot > last_slash { last_dot.to_u64() } else { path.len() }
+    let bs = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 0u64 })
+    for i in start..end { bs.push_byte(path.byte(i)) }
+    std.text.from_utf8_slice(bs.view_of()) ?? "plugin"
+}
+
+fn read_le_u16(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64)
+}
+
+fn read_le_i32(b: [u8], off: u64) -> i32 {
+    let u = b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+    u.to_i32()
+}
+
+fn read_le_f64(b: [u8], off: u64) -> f64 {
+    let u: u64 = 0u64
+    for k in 0u64..8u64 { u = u | (b[off + k].to_u64() << (k * 8u64)) }
+    f64.from_bits(u)
+}
+
+fn read_slice_str(b: [u8], off: u64, len: u64) -> str {
+    let bs = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { bs.push_byte(b[off + i]) }
+    std.text.from_utf8_slice(bs.view_of()) ?? ""
+}
+
+fn parse_meta_buf(buf: [u8], n: u64, fallback_id: str) -> (str, str) {
+    if n < 4u64 { return (fallback_id.clone(), "1.0.0") }
+    let id_len = read_le_u16(buf, 0u64)
+    if 2u64 + id_len + 2u64 > n { return (fallback_id.clone(), "1.0.0") }
+    let id_s = read_slice_str(buf, 2u64, id_len)
+    let ver_off = 2u64 + id_len
+    let ver_len = read_le_u16(buf, ver_off)
+    let ver_s = if ver_off + 2u64 + ver_len <= n { read_slice_str(buf, ver_off + 2u64, ver_len) } else { "1.0.0" }
+    (if id_s.len() > 0u64 { id_s } else { fallback_id.clone() }, if ver_s.len() > 0u64 { ver_s } else { "1.0.0" })
+}
+
+fn is_plugin_custom_cmd(s: Server, cmd: str) -> bool {
+    for i in 0u64..s.plugins.custom_cmds.len() {
+        if s.plugins.custom_cmds[i] == cmd { return true }
+    }
+    false
+}
+
+fn execute_plugin_actions(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    act_bytes: [u8],
+    act_len: u64,
+    mut cur_text: str,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    if act_len == 0u64 { return false }
+    let cancelled = (act_bytes[0] & 1u8) != 0u8
+    let pos: u64 = 1u64
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    while pos < act_len {
+        let tag = act_bytes[pos]
+        pos += 1u64
+        if tag == crimson.wasm_rt.ACT_LOG {
+            if pos + 2u64 > act_len { break }
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            let msg = read_slice_str(act_bytes, pos, n); pos += n
+            log_line("[plugin] $msg")
+        } else if tag == crimson.wasm_rt.ACT_BROADCAST {
+            if pos + 2u64 > act_len { break }
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            let msg = read_slice_str(act_bytes, pos, n); pos += n
+            s.bcast.clear()
+            crimson.packets.write_system_chat(mut s.bcast, mut s.tx, bthr, msg)
+            broadcast_play(mut s, mut poll, s.bcast.view_of(), -1)
+        } else if tag == crimson.wasm_rt.ACT_SEND_MESSAGE {
+            if pos + 6u64 > act_len { break }
+            let fd = read_le_i32(act_bytes, pos); pos += 4u64
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            let msg = read_slice_str(act_bytes, pos, n); pos += n
+            if fd >= 0 && fd.to_u64() < s.conns.len() {
+                let idx = fd.to_u64()
+                let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+                if held is .Some(tc) {
+                    if tc.state == .Play {
+                        crimson.packets.write_system_chat(mut tc.outbox, mut s.tx, tc.compression_threshold, msg)
+                        let _ = flush_conn(mut poll, mut tc)
+                    }
+                    let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
+                }
+            }
+        } else if tag == crimson.wasm_rt.ACT_SET_TEXT {
+            if pos + 2u64 > act_len { break }
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            cur_text = read_slice_str(act_bytes, pos, n); pos += n
+        } else if tag == crimson.wasm_rt.ACT_TELEPORT {
+            if pos + 28u64 > act_len { break }
+            let fd = read_le_i32(act_bytes, pos); pos += 4u64
+            let tx = read_le_f64(act_bytes, pos); pos += 8u64
+            let ty = read_le_f64(act_bytes, pos); pos += 8u64
+            let tz = read_le_f64(act_bytes, pos); pos += 8u64
+            if fd >= 0 && fd.to_u64() < s.conns.len() {
+                let idx = fd.to_u64()
+                let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+                if held is .Some(tc) {
+                    if tc.state == .Play {
+                        tc.x = tx; tc.y = ty; tc.z = tz
+                        let tid = s.next_teleport_id; s.next_teleport_id += 1
+                        crimson.packets.write_player_position(mut tc.outbox, mut s.tx, tc.compression_threshold, tid, tc.x, tc.y, tc.z, tc.yaw, tc.pitch)
+                        let _ = flush_conn(mut poll, mut tc)
+                    }
+                    let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
+                }
+            }
+        } else if tag == crimson.wasm_rt.ACT_GIVE_ITEM {
+            if pos + 12u64 > act_len { break }
+            let fd = read_le_i32(act_bytes, pos); pos += 4u64
+            let item_id = read_le_i32(act_bytes, pos); pos += 4u64
+            let count = read_le_i32(act_bytes, pos); pos += 4u64
+            if fd >= 0 && fd.to_u64() < s.conns.len() && count > 0 {
+                let idx = fd.to_u64()
+                let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+                if held is .Some(tc) {
+                    if tc.state == .Play {
+                        let cnt8 = if count > 64 { 64u8 } else { count.to_u8() }
+                        let _ = crimson.survival.Inventory.add_item(mut tc.inv, item_id, cnt8)
+                        let st_id = crimson.survival.Inventory.next_state(mut tc.inv)
+                        crimson.packets.write_container_set_content(mut tc.outbox, mut s.tx, tc.compression_threshold, 0, st_id, tc.inv.slots, tc.inv.carried)
+                        let _ = flush_conn(mut poll, mut tc)
+                    }
+                    let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
+                }
+            }
+        } else if tag == crimson.wasm_rt.ACT_SET_BLOCK {
+            if pos + 20u64 > act_len { break }
+            let dim = read_le_i32(act_bytes, pos); pos += 4u64
+            let bx = read_le_i32(act_bytes, pos); pos += 4u64
+            let by = read_le_i32(act_bytes, pos); pos += 4u64
+            let bz = read_le_i32(act_bytes, pos); pos += 4u64
+            let st = read_le_i32(act_bytes, pos).to_u16(); pos += 4u64
+            let _ = world_set_block_dim(mut s, dim, bx, by, bz, st)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, st)
+            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+        } else if tag == crimson.wasm_rt.ACT_REGISTER_COMMAND {
+            if pos + 2u64 > act_len { break }
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            let cname = read_slice_str(act_bytes, pos, n); pos += n
+            if cname.len() > 0u64 && !is_plugin_custom_cmd(s, cname) {
+                s.plugins.custom_cmds.push(cname)
+            }
+        } else {
+            break
+        }
+    }
+    cancelled
+}
+
+fn execute_plugin_actions_with_conn(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    act_bytes: [u8],
+    act_len: u64,
+    mut cur_text: str,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    if act_len == 0u64 { return false }
+    let cancelled = (act_bytes[0] & 1u8) != 0u8
+    let pos: u64 = 1u64
+    let thr = c.compression_threshold
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    while pos < act_len {
+        let tag = act_bytes[pos]
+        pos += 1u64
+        if tag == crimson.wasm_rt.ACT_LOG {
+            if pos + 2u64 > act_len { break }
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            let msg = read_slice_str(act_bytes, pos, n); pos += n
+            log_line("[plugin] $msg")
+        } else if tag == crimson.wasm_rt.ACT_BROADCAST {
+            if pos + 2u64 > act_len { break }
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            let msg = read_slice_str(act_bytes, pos, n); pos += n
+            s.bcast.clear()
+            crimson.packets.write_system_chat(mut s.bcast, mut s.tx, bthr, msg)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
+        } else if tag == crimson.wasm_rt.ACT_SEND_MESSAGE {
+            if pos + 6u64 > act_len { break }
+            let fd = read_le_i32(act_bytes, pos); pos += 4u64
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            let msg = read_slice_str(act_bytes, pos, n); pos += n
+            if fd == c.fd {
+                crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, msg)
+            } else if fd >= 0 && fd.to_u64() < s.conns.len() {
+                let idx = fd.to_u64()
+                let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+                if held is .Some(tc) {
+                    if tc.state == .Play {
+                        crimson.packets.write_system_chat(mut tc.outbox, mut s.tx, tc.compression_threshold, msg)
+                        let _ = flush_conn(mut poll, mut tc)
+                    }
+                    let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
+                }
+            }
+        } else if tag == crimson.wasm_rt.ACT_SET_TEXT {
+            if pos + 2u64 > act_len { break }
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            cur_text = read_slice_str(act_bytes, pos, n); pos += n
+        } else if tag == crimson.wasm_rt.ACT_TELEPORT {
+            if pos + 28u64 > act_len { break }
+            let fd = read_le_i32(act_bytes, pos); pos += 4u64
+            let tx = read_le_f64(act_bytes, pos); pos += 8u64
+            let ty = read_le_f64(act_bytes, pos); pos += 8u64
+            let tz = read_le_f64(act_bytes, pos); pos += 8u64
+            if fd == c.fd {
+                c.x = tx; c.y = ty; c.z = tz
+                let tid = s.next_teleport_id; s.next_teleport_id += 1
+                crimson.packets.write_player_position(mut c.outbox, mut s.tx, thr, tid, c.x, c.y, c.z, c.yaw, c.pitch)
+            } else if fd >= 0 && fd.to_u64() < s.conns.len() {
+                let idx = fd.to_u64()
+                let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+                if held is .Some(tc) {
+                    if tc.state == .Play {
+                        tc.x = tx; tc.y = ty; tc.z = tz
+                        let tid = s.next_teleport_id; s.next_teleport_id += 1
+                        crimson.packets.write_player_position(mut tc.outbox, mut s.tx, tc.compression_threshold, tid, tc.x, tc.y, tc.z, tc.yaw, tc.pitch)
+                        let _ = flush_conn(mut poll, mut tc)
+                    }
+                    let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
+                }
+            }
+        } else if tag == crimson.wasm_rt.ACT_GIVE_ITEM {
+            if pos + 12u64 > act_len { break }
+            let fd = read_le_i32(act_bytes, pos); pos += 4u64
+            let item_id = read_le_i32(act_bytes, pos); pos += 4u64
+            let count = read_le_i32(act_bytes, pos); pos += 4u64
+            if count > 0 {
+                let cnt8 = if count > 64 { 64u8 } else { count.to_u8() }
+                if fd == c.fd {
+                    let _ = crimson.survival.Inventory.add_item(mut c.inv, item_id, cnt8)
+                    let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+                    crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
+                } else if fd >= 0 && fd.to_u64() < s.conns.len() {
+                    let idx = fd.to_u64()
+                    let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+                    if held is .Some(tc) {
+                        if tc.state == .Play {
+                            let _ = crimson.survival.Inventory.add_item(mut tc.inv, item_id, cnt8)
+                            let st_id = crimson.survival.Inventory.next_state(mut tc.inv)
+                            crimson.packets.write_container_set_content(mut tc.outbox, mut s.tx, tc.compression_threshold, 0, st_id, tc.inv.slots, tc.inv.carried)
+                            let _ = flush_conn(mut poll, mut tc)
+                        }
+                        let _ = std.Vec.replace(mut s.conns, idx, .Some(move tc)) ?? .None
+                    }
+                }
+            }
+        } else if tag == crimson.wasm_rt.ACT_SET_BLOCK {
+            if pos + 20u64 > act_len { break }
+            let dim = read_le_i32(act_bytes, pos); pos += 4u64
+            let bx = read_le_i32(act_bytes, pos); pos += 4u64
+            let by = read_le_i32(act_bytes, pos); pos += 4u64
+            let bz = read_le_i32(act_bytes, pos); pos += 4u64
+            let st = read_le_i32(act_bytes, pos).to_u16(); pos += 4u64
+            let _ = world_set_block_dim(mut s, dim, bx, by, bz, st)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, st)
+            if dim == c.dim { c.outbox.push_bytes(s.bcast.view_of()) }
+            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), c.fd)
+        } else if tag == crimson.wasm_rt.ACT_REGISTER_COMMAND {
+            if pos + 2u64 > act_len { break }
+            let n = read_le_u16(act_bytes, pos); pos += 2u64
+            if pos + n > act_len { break }
+            let cname = read_slice_str(act_bytes, pos, n); pos += n
+            if cname.len() > 0u64 && !is_plugin_custom_cmd(s, cname) {
+                s.plugins.custom_cmds.push(cname)
+            }
+        } else {
+            break
+        }
+    }
+    cancelled
+}
+
+fn dispatch_single_plugin(
+    mut p: LoadedPlugin,
+    evt_type: i32,
+    player_fd: i32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    arg: i32,
+    pname: str,
+    text: str,
+) -> (std.bytes.Bytes, u64) needs { std.sys.Stdio , PluginBridge} {
+    p.events_handled += 1u64
+    if !p.is_wasm {
+        let nb = str_to_bytes(pname)
+        let tb = str_to_bytes(text)
+        let out_vec: Vec<u8> = Vec.with_capacity(16384)
+        for _ in 0u64..16384u64 { out_vec.push(0u8) }
+        let n = PluginBridge.pl_dispatch(p.native_handle, evt_type, player_fd, dim, x, y, z, arg, nb.view_of(), tb.view_of(), mut out_vec.view_of_mut())
+        let ab = std.bytes.Bytes.with_capacity(if n > 0 { n.to_u64() } else { 0u64 })
+        if n > 0 {
+            for i in 0u64..n.to_u64() { ab.push_byte(out_vec[i]) }
+            return (move ab, n.to_u64())
+        }
+        return (move ab, 0u64)
+    }
+    let taken_wm = std.mem.replace(mut p.wasm_mod, .None)
+    if move taken_wm is .Some(wm) {
+        let (_, acts, trapped, tmsg) = crimson.wasm_rt.call_on_event(mut wm, evt_type, player_fd, dim, x, y, z, arg, pname, text)
+        p.wasm_mod = .Some(move wm)
+        if trapped {
+            p.traps += 1u64
+            log_line("[crimson/wasm] plugin '${p.id}' trapped on event $evt_type: $tmsg")
+        }
+        let alen = acts.len()
+        return (move acts, alen)
+    }
+    (std.bytes.Bytes.new(), 0u64)
+}
+
+pub fn fire_plugin_event(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    evt_type: i32,
+    player_fd: i32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    arg: i32,
+    pname: str,
+    text: str,
+) -> (bool, str) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let cur_text = text.clone()
+    let cancelled = false
+    let n = s.plugins.plugins.len()
+    if n == 0u64 { return (false, cur_text) }
+    for i in 0u64..n {
+        let dummy = LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
+        let pl = std.Vec.replace(mut s.plugins.plugins, i, move dummy) ?? LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
+        let (acts, alen) = dispatch_single_plugin(mut pl, evt_type, player_fd, dim, x, y, z, arg, pname, cur_text)
+        let _ = try { let _ = std.Vec.replace(mut s.plugins.plugins, i, move pl)?; true } catch { _ => false }
+        if alen > 0u64 {
+            let c1 = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut cur_text)
+            if c1 { cancelled = true }
+        }
+    }
+    (cancelled, cur_text)
+}
+
+pub fn fire_plugin_event_conn(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    evt_type: i32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    arg: i32,
+    text: str,
+) -> (bool, str) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let cur_text = text.clone()
+    let cancelled = false
+    let n = s.plugins.plugins.len()
+    if n == 0u64 { return (false, cur_text) }
+    for i in 0u64..n {
+        let dummy = LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
+        let pl = std.Vec.replace(mut s.plugins.plugins, i, move dummy) ?? LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
+        let (acts, alen) = dispatch_single_plugin(mut pl, evt_type, c.fd, dim, x, y, z, arg, c.name, cur_text)
+        let _ = try { let _ = std.Vec.replace(mut s.plugins.plugins, i, move pl)?; true } catch { _ => false }
+        if alen > 0u64 {
+            let c1 = execute_plugin_actions_with_conn(mut s, mut poll, mut c, acts.view_of(), alen, mut cur_text)
+            if c1 { cancelled = true }
+        }
+    }
+    (cancelled, cur_text)
+}
+
+pub fn load_plugin_file(mut s: Server, mut poll: std.sys.Poller, path: str) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let stem = path_stem(path)
+    if path.ends_with(".wasm") {
+        let raw = std.bytes.Bytes.new()
+        let ok = try { let _ = std.sys.Fs.read_into(path, mut raw)?; true } catch { _ => false }
+        if !ok || raw.len() == 0u64 { return "Failed to read WASM plugin: $path" }
+        let wm = crimson.wasm_rt.load_module(raw.view_of())
+        if !wm.valid { return "Invalid WASM plugin $path: ${wm.load_err}" }
+        let pid = crimson.wasm_rt.call_export_str(mut wm, "crimson_plugin_id", stem)
+        let pver = crimson.wasm_rt.call_export_str(mut wm, "crimson_plugin_version", "1.0.0")
+        let pl = LoadedPlugin {
+            id: pid.clone(), version: pver.clone(), path: path.clone(), shadow_path: "",
+            is_wasm: true, native_handle: 0i64, wasm_mod: .Some(move wm),
+            events_handled: 0u64, traps: 0u64,
+        }
+        let (acts, alen) = dispatch_single_plugin(mut pl, PL_EVT_SERVER_START, -1, 0, 0, 0, 0, 0, "", "")
+        s.plugins.plugins.push(move pl)
+        let dummy_t = ""
+        if alen > 0u64 { let _ = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut dummy_t) }
+        log_line("[crimson/plugin] Loaded WASM plugin '$pid' v$pver from $path")
+        return "Loaded WASM plugin '$pid' v$pver"
+    }
+    if path.ends_with(".so") {
+        // Shadow-copy to plugins/.runtime/<stem>.<gen>.so so hot-reload bypasses glibc dlopen cache!
+        let _ = try { std.sys.Fs.create_dir("${s.plugins.plugins_dir}/.runtime")?; true } catch { _ => false }
+        let raw = std.bytes.Bytes.new()
+        let ok = try { let _ = std.sys.Fs.read_into(path, mut raw)?; true } catch { _ => false }
+        if !ok || raw.len() == 0u64 { return "Failed to read native plugin: $path" }
+        let gen = s.plugins.reload_gen
+        s.plugins.reload_gen += 1u64
+        let shadow = "${s.plugins.plugins_dir}/.runtime/$stem.$gen.so"
+        let ok_w = try { std.sys.Fs.write_atomic(shadow, raw.view_of())?; true } catch { _ => false }
+        let open_path = if ok_w { shadow.clone() } else { path.clone() }
+        let pb = str_to_bytes(open_path)
+        let h = PluginBridge.pl_open(pb.view_of())
+        if h <= 0i64 {
+            if ok_w { let _ = try { std.sys.Fs.remove(shadow)?; true } catch { _ => false } }
+            return "Failed to dlopen native plugin: $path (rc=$h)"
+        }
+        let mbuf: Vec<u8> = Vec.with_capacity(512)
+        for _ in 0u64..512u64 { mbuf.push(0u8) }
+        let mn = PluginBridge.pl_meta(h, mut mbuf.view_of_mut())
+        let (pid, pver) = parse_meta_buf(mbuf.view_of(), if mn > 0 { mn.to_u64() } else { 0u64 }, stem)
+        let pl = LoadedPlugin {
+            id: pid.clone(), version: pver.clone(), path: path.clone(),
+            shadow_path: if ok_w { shadow } else { "" },
+            is_wasm: false, native_handle: h, wasm_mod: .None,
+            events_handled: 0u64, traps: 0u64,
+        }
+        let (acts, alen) = dispatch_single_plugin(mut pl, PL_EVT_SERVER_START, -1, 0, 0, 0, 0, 0, "", "")
+        s.plugins.plugins.push(move pl)
+        let dummy_t = ""
+        if alen > 0u64 { let _ = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut dummy_t) }
+        log_line("[crimson/plugin] Loaded native plugin '$pid' v$pver from $path")
+        return "Loaded native plugin '$pid' v$pver"
+    }
+    "Unsupported plugin file (expected .so or .wasm): $path"
+}
+
+pub fn unload_all_plugins(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    if s.plugins.plugins.len() == 0u64 { return }
+    let _ = fire_plugin_event(mut s, mut poll, PL_EVT_SERVER_STOP, -1, 0, 0, 0, 0, 0, "", "")
+    for i in 0u64..s.plugins.plugins.len() {
+        let p = s.plugins.plugins[i]
+        if !p.is_wasm && p.native_handle > 0i64 {
+            let _ = PluginBridge.pl_close(p.native_handle)
+        }
+        if p.shadow_path.len() > 0u64 {
+            let _ = try { std.sys.Fs.remove(p.shadow_path)?; true } catch { _ => false }
+        }
+    }
+    s.plugins.plugins.clear()
+    s.plugins.custom_cmds.clear()
+}
+
+pub fn unload_plugin_by_id(mut s: Server, mut poll: std.sys.Poller, target_id: str) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let keep: Vec<LoadedPlugin> = []
+    let found = false
+    let n = s.plugins.plugins.len()
+    for i in 0u64..n {
+        let dummy = LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
+        let pl = std.Vec.replace(mut s.plugins.plugins, i, move dummy) ?? LoadedPlugin { id: "", version: "", path: "", shadow_path: "", is_wasm: false, native_handle: 0i64, wasm_mod: .None, events_handled: 0u64, traps: 0u64 }
+        if pl.id == target_id && !found {
+            found = true
+            let (acts, alen) = dispatch_single_plugin(mut pl, PL_EVT_SERVER_STOP, -1, 0, 0, 0, 0, 0, "", "")
+            let dummy_t = ""
+            if alen > 0u64 { let _ = execute_plugin_actions(mut s, mut poll, acts.view_of(), alen, mut dummy_t) }
+            if !pl.is_wasm && pl.native_handle > 0i64 {
+                let _ = PluginBridge.pl_close(pl.native_handle)
+            }
+            if pl.shadow_path.len() > 0u64 {
+                let _ = try { std.sys.Fs.remove(pl.shadow_path)?; true } catch { _ => false }
+            }
+        } else {
+            keep.push(move pl)
+        }
+    }
+    s.plugins.plugins = move keep
+    if found { "Unloaded plugin '$target_id'" } else { "Plugin not found: '$target_id'" }
+}
+
+pub fn load_plugins_dir(mut s: Server, mut poll: std.sys.Poller) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let pdir = s.plugins.plugins_dir.clone()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(pdir)? } catch { _ => [] }
+    let loaded: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".so") || nm.ends_with(".wasm") {
+            let full = "$pdir/$nm"
+            let msg = load_plugin_file(mut s, mut poll, full)
+            if msg.starts_with("Loaded ") { loaded += 1u64 }
+            else { log_line("[crimson/plugin] $msg") }
+        }
+    }
+    loaded
+}
+
+pub fn format_plugins_list(s: Server) -> str {
+    let n = s.plugins.plugins.len()
+    if n == 0u64 { return "Plugins (0): none loaded (drop .so or .wasm files into plugins/)" }
+    let out = "Plugins ($n): "
+    for i in 0u64..n {
+        let p = s.plugins.plugins[i]
+        let kind = if p.is_wasm { "wasm" } else { "native" }
+        if i > 0u64 { out = "$out, " }
+        out = "$out${p.id}@${p.version}[$kind, evts=${p.events_handled}, traps=${p.traps}]"
+    }
+    out
+}
+
+pub fn handle_crimson_plugins_cmd(mut s: Server, mut poll: std.sys.Poller, parts: Vec<str>, start_idx: u64) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    if parts.len() <= start_idx || parts[start_idx] == "list" {
+        return format_plugins_list(s)
+    }
+    let sub = parts[start_idx]
+    if sub == "reload" {
+        unload_all_plugins(mut s, mut poll)
+        let n = load_plugins_dir(mut s, mut poll)
+        return "Reloaded $n plugin(s): ${format_plugins_list(s)}"
+    }
+    if sub == "load" && parts.len() > start_idx + 1u64 {
+        return load_plugin_file(mut s, mut poll, parts[start_idx + 1u64])
+    }
+    if sub == "unload" && parts.len() > start_idx + 1u64 {
+        return unload_plugin_by_id(mut s, mut poll, parts[start_idx + 1u64])
+    }
+    "Usage: /crimson plugins [list|reload|load <path>|unload <id>]"
+}
+
+
+// ---- Auto-populating plugins/permissions.toml capability gate ----
+// Checks `[plugin_id]\n<cap> = true` in `perm_path`. If missing, automatically appends
+// `<cap> = false` under `[plugin_id]` (creating the section/file if needed) and returns false
+// so admins never have to guess permission keys — just flip false -> true and reload!
+pub fn check_or_record_plugin_permission(perm_path: str, plugin_id: str, cap: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let existing = try { std.sys.Fs.read_text(perm_path)? } catch { _ => "" }
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..existing.len() {
+        if existing.byte(i) == 10u8 {
+            let end = if i > start && existing.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            lines.push(crimson.cmd_engine.str_slice(existing, start, end))
+            start = i + 1u64
+        }
+    }
+    if start < existing.len() {
+        lines.push(crimson.cmd_engine.str_slice(existing, start, existing.len()))
+    }
+
+    let sec_hdr = "[$plugin_id]"
+    let in_sec = false
+    let found_sec = false
+    let sec_insert_idx: u64 = lines.len()
+    let cap_prefix = "$cap"
+
+    for li in 0u64..lines.len() {
+        let trimmed = lines[li].trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            if in_sec {
+                sec_insert_idx = li
+                in_sec = false
+            }
+            if trimmed == sec_hdr {
+                in_sec = true
+                found_sec = true
+                sec_insert_idx = li + 1u64
+            }
+        } else if in_sec {
+            sec_insert_idx = li + 1u64
+            if trimmed.starts_with(cap_prefix) {
+                // Find '='
+                let eq_pos: u64 = 0u64
+                let has_eq = false
+                for ci in cap_prefix.len()..trimmed.len() {
+                    let b = trimmed.byte(ci)
+                    if b == 61u8 { eq_pos = ci; has_eq = true; break }
+                    if b != 32u8 && b != 9u8 { break }
+                }
+                if has_eq {
+                    let val = crimson.cmd_engine.str_slice(trimmed, eq_pos + 1u64, trimmed.len()).trim()
+                    if val == "true" { return true }
+                    return false
+                }
+            }
+        }
+    }
+
+    // Missing entry -> auto-insert `<cap> = false` into permissions.toml!
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 64u64)
+    let entry_line = "$cap = false"
+    if found_sec {
+        for li in 0u64..lines.len() {
+            if li == sec_insert_idx {
+                for j in 0u64..entry_line.len() { out.push_byte(entry_line.byte(j)) }
+                out.push_byte(10u8)
+            }
+            let ln = lines[li]
+            for j in 0u64..ln.len() { out.push_byte(ln.byte(j)) }
+            out.push_byte(10u8)
+        }
+        if sec_insert_idx >= lines.len() {
+            for j in 0u64..entry_line.len() { out.push_byte(entry_line.byte(j)) }
+            out.push_byte(10u8)
+        }
+    } else {
+        for li in 0u64..lines.len() {
+            let ln = lines[li]
+            for j in 0u64..ln.len() { out.push_byte(ln.byte(j)) }
+            out.push_byte(10u8)
+        }
+        if lines.len() > 0u64 { out.push_byte(10u8) }
+        for j in 0u64..sec_hdr.len() { out.push_byte(sec_hdr.byte(j)) }
+        out.push_byte(10u8)
+        for j in 0u64..entry_line.len() { out.push_byte(entry_line.byte(j)) }
+        out.push_byte(10u8)
+    }
+    let _ = try { std.sys.Fs.write_atomic(perm_path, out.view_of())?; true } catch { _ => false }
+    log_line("[crimson/plugin] '$plugin_id' requested capability '$cap' (denied — auto-added '$cap = false' to $perm_path; set to true and run /crimson plugins reload)")
+    false
+}
+
+test "permissions_toml_auto_populate" {
+    provide { std.sys.Host } {
+        let p = "test_perms_auto.toml"
+        let _ = try { std.sys.Fs.remove(p)?; true } catch { _ => false }
+        // First request: denied, auto-writes [bluemap]\nhttp_route = false
+        let ok1 = check_or_record_plugin_permission(p, "bluemap", "http_route")
+        assert !ok1
+        let txt1 = try { std.sys.Fs.read_text(p)? } catch { _ => "" }
+        assert txt1.contains("[bluemap]")
+        assert txt1.contains("http_route = false")
+        // Second missing cap in same plugin appends under [bluemap]
+        let ok2 = check_or_record_plugin_permission(p, "bluemap", "db_sqlite")
+        assert !ok2
+        let txt2 = try { std.sys.Fs.read_text(p)? } catch { _ => "" }
+        assert txt2.contains("db_sqlite = false")
+        // Admin flips http_route = true -> granted!
+        let flipped = "[bluemap]\nhttp_route = true\ndb_sqlite = false\n"
+        let fb = str_to_bytes(flipped)
+        let _ = try { std.sys.Fs.write_atomic(p, fb.view_of())?; true } catch { _ => false }
+        assert check_or_record_plugin_permission(p, "bluemap", "http_route")
+        assert !check_or_record_plugin_permission(p, "bluemap", "db_sqlite")
+        let _ = try { std.sys.Fs.remove(p)?; true } catch { _ => false }
+    }
+}

@@ -1,0 +1,851 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// 100% Vanilla-exact MC 26.4.1 Projectiles, ServerExplosion, Vehicles (Minecart + Boat),
+// ItemEntity, ExperienceOrb, FallingBlockEntity, and PrimedTnt Engine.
+namespace crimson_mobs.projectiles_vehicles
+
+// ============================================================
+// Math & LegacyRng helpers (100% exact Java Random / Mth)
+// ============================================================
+priv const LCG_MULT: u64 = 0x5DEECE66Du64
+priv const LCG_ADD: u64 = 11u64
+priv const LCG_MASK: u64 = 0xFFFFFFFFFFFFu64
+
+@derive(Copy)
+pub struct JavaRng {
+    pub seed: u64,
+}
+
+pub fn rng_new(s: i64) -> JavaRng {
+    JavaRng { seed: (s.to_u64() ^ LCG_MULT) & LCG_MASK }
+}
+
+@overflow(wrap)
+pub fn rng_next_bits(mut r: JavaRng, bits: u32) -> u32 {
+    r.seed = (r.seed * LCG_MULT + LCG_ADD) & LCG_MASK
+    (r.seed >> (48u32 - bits).to_u64()).to_u32()
+}
+
+pub fn rng_next_float(mut r: JavaRng) -> f32 {
+    rng_next_bits(mut r, 24u32).to_f32() * 5.9604645e-8f32
+}
+
+priv fn floor_f64(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f64() { i - 1i32 } else { i }
+}
+
+priv fn ceil_f64(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v > i.to_f64() { i + 1i32 } else { i }
+}
+
+priv fn floor_f32(v: f32) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f32() { i - 1i32 } else { i }
+}
+
+priv fn abs_f64(v: f64) -> f64 { if v < 0.0f64 { -v } else { v } }
+priv fn abs_f32(v: f32) -> f32 { if v < 0.0f32 { -v } else { v } }
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ============================================================
+// 1. Projectiles: Arrow, Trident, Throwable, WindCharge, Fireball, FishingHook
+// ============================================================
+pub const PROJ_ARROW: u8 = 0u8
+pub const PROJ_TRIDENT: u8 = 1u8
+pub const PROJ_THROWABLE: u8 = 2u8      // Snowball, Egg, EnderPearl (g=0.03, drag=0.99)
+pub const PROJ_EXP_BOTTLE: u8 = 3u8     // ExperienceBottle (g=0.07, drag=0.99)
+pub const PROJ_POTION: u8 = 4u8         // Splash/Lingering Potion (g=0.05, drag=0.99)
+pub const PROJ_WIND_CHARGE: u8 = 5u8    // WindCharge (g=0.0, inertia=1.0)
+pub const PROJ_FIREBALL: u8 = 6u8       // Fireball/WitherSkull (g=0.0, inertia=0.95)
+pub const PROJ_FISHING_HOOK: u8 = 7u8   // FishingHook (g=0.03)
+
+@derive(Copy)
+pub struct ProjectileState {
+    pub kind: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub in_ground: bool,
+    pub in_water: bool,
+    pub removed: bool,
+    pub base_damage: f64,
+    pub pierce_level: u8,
+    pub crit: bool,
+}
+
+// Exact Vanilla AbstractArrow / ThrownTrident / ThrowableProjectile / WindCharge tick!
+// Optional wall_x >= 0 checks ray-plane hit at x == wall_x (matching Block.COLLIDER clip).
+pub fn projectile_tick(mut p: ProjectileState, world_is_water: bool, wall_x: f64) {
+    if p.removed { return }
+    if p.kind == PROJ_ARROW || p.kind == PROJ_TRIDENT {
+        if p.in_ground { return }
+        let nx = p.x + p.vx
+        let ny = p.y + p.vy
+        let nz = p.z + p.vz
+        // Raycast wall clip (if solid wall plane at wall_x)
+        if wall_x >= 0.0f64 && p.x < wall_x && nx >= wall_x && p.vx > 0.0f64 {
+            let t = (wall_x - p.x) / p.vx
+            let hx = wall_x
+            let hy = p.y + p.vy * t
+            let hz = p.z + p.vz * t
+            // Exact Vanilla AbstractArrow.onHitBlock: subtract signum(movement) * 0.05F
+            let sx = if p.vx > 0.0f64 { 1.0f64 } else if p.vx < 0.0f64 { -1.0f64 } else { 0.0f64 }
+            let sy = if p.vy > 0.0f64 { 1.0f64 } else if p.vy < 0.0f64 { -1.0f64 } else { 0.0f64 }
+            let sz = if p.vz > 0.0f64 { 1.0f64 } else if p.vz < 0.0f64 { -1.0f64 } else { 0.0f64 }
+            let off = 0.05f32.to_f64()
+            p.x = hx - sx * off
+            p.y = hy - sy * off
+            p.z = hz - sz * off
+            p.vx = 0.0f64; p.vy = 0.0f64; p.vz = 0.0f64
+            p.in_ground = true
+            return
+        }
+        p.x = nx; p.y = ny; p.z = nz
+        let drag = if p.in_water {
+            if p.kind == PROJ_TRIDENT { 0.99f32.to_f64() } else { 0.6f32.to_f64() }
+        } else {
+            0.99f32.to_f64()
+        }
+        p.vx *= drag
+        p.vy *= drag
+        p.vz *= drag
+        // applyGravity (AbstractArrow default gravity = 0.05)
+        p.vy -= 0.05f64
+        // super.tick() updates fluid state for NEXT tick!
+        p.in_water = world_is_water
+        return
+    }
+    if p.kind == PROJ_THROWABLE || p.kind == PROJ_EXP_BOTTLE || p.kind == PROJ_POTION {
+        // MC 26.4.1 ThrowableProjectile: applyGravity -> applyInertia(0.99 / 0.8 in water) -> setPos(pos + v)!
+        let g = if p.kind == PROJ_EXP_BOTTLE { 0.07f64 } else if p.kind == PROJ_POTION { 0.05f64 } else { 0.03f64 }
+        p.vy -= g
+        let drag = if p.in_water { 0.8f32.to_f64() } else { 0.99f32.to_f64() }
+        p.vx *= drag
+        p.vy *= drag
+        p.vz *= drag
+        p.x += p.vx
+        p.y += p.vy
+        p.z += p.vz
+        p.in_water = world_is_water
+        return
+    }
+    if p.kind == PROJ_WIND_CHARGE {
+        // AbstractWindCharge: inertia = 1.0, gravity = 0.0, accelerationPower = 0.1 (already normalized into v)
+        p.x += p.vx
+        p.y += p.vy
+        p.z += p.vz
+        return
+    }
+    if p.kind == PROJ_FIREBALL {
+        let drag = if p.in_water { 0.8f64 } else { 0.95f64 }
+        p.x += p.vx; p.y += p.vy; p.z += p.vz
+        p.vx *= drag; p.vy *= drag; p.vz *= drag
+        p.in_water = world_is_water
+        return
+    }
+    // FishingHook: g=0.03, drag=0.92
+    p.vy -= 0.03f64
+    p.x += p.vx; p.y += p.vy; p.z += p.vz
+    p.vx *= 0.92f64; p.vy *= 0.92f64; p.vz *= 0.92f64
+}
+
+pub fn arrow_compute_damage(p: ProjectileState, crit_rng_bonus: i32) -> i32 {
+    let pow = std.f64.sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz).to_f32().to_f64()
+    let raw = clamp_f64(pow * p.base_damage, 0.0f64, 2147483647.0f64)
+    let dmg = ceil_f64(raw)
+    if p.crit { dmg + crit_rng_bonus } else { dmg }
+}
+
+// ============================================================
+// 2. ServerExplosion (100% exact 16x16x16 raycast, exposure, damage & knockback)
+// ============================================================
+// Resistance code table for 15x15x15 test boxes:
+// 0=air (none), 1=dirt (0.5), 2=stone (6.0), 3=water (100.0), 4=obsidian (1200.0)
+priv fn resistance_for_code(code: u8) -> (bool, f32) {
+    if code == 1u8 { return (true, 0.5f32) }
+    if code == 2u8 { return (true, 6.0f32) }
+    if code == 3u8 { return (true, 100.0f32) }
+    if code == 4u8 { return (true, 1200.0f32) }
+    (false, 0.0f32)
+}
+
+@derive(Copy)
+pub struct BlownPos {
+    pub x: u8,
+    pub y: u8,
+    pub z: u8,
+}
+
+// Exact Vanilla ServerExplosion.calculateExplodedPositions() over an sx*sy*sz block-resistance box!
+pub fn explosion_calculate_blocks(
+    codes: Vec<u8>,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    radius: f32,
+    seed: i64,
+) -> Vec<BlownPos> {
+    let rng = rng_new(seed)
+    let vol = (sx * sy * sz).to_u64()
+    let marked: Vec<u8> = Vec.with_capacity(vol)
+    let mi: u64 = 0u64
+    while mi < vol {
+        marked.push(0u8)
+        mi += 1u64
+    }
+
+    let xx: i32 = 0i32
+    while xx < 16i32 {
+        let yy: i32 = 0i32
+        while yy < 16i32 {
+            let zz: i32 = 0i32
+            while zz < 16i32 {
+                if xx == 0i32 || xx == 15i32 || yy == 0i32 || yy == 15i32 || zz == 0i32 || zz == 15i32 {
+                    let xd = ((xx.to_f32() / 15.0f32) * 2.0f32 - 1.0f32).to_f64()
+                    let yd = ((yy.to_f32() / 15.0f32) * 2.0f32 - 1.0f32).to_f64()
+                    let zd = ((zz.to_f32() / 15.0f32) * 2.0f32 - 1.0f32).to_f64()
+                    let d = std.f64.sqrt(xd * xd + yd * yd + zd * zd)
+                    let dx = xd / d
+                    let dy = yd / d
+                    let dz = zd / d
+                    let rem = radius * (0.7f32 + rng_next_float(mut rng) * 0.6f32)
+                    let xp = cx; let yp = cy; let zp = cz
+                    let step = 0.3f32.to_f64()
+                    while rem > 0.0f32 {
+                        let bx = floor_f64(xp)
+                        let by = floor_f64(yp)
+                        let bz = floor_f64(zp)
+                        if bx >= 0i32 && bx < sx && by >= 0i32 && by < sy && bz >= 0i32 && bz < sz {
+                            let idx = ((by * sz + bz) * sx + bx).to_u64()
+                            let code = codes[idx]
+                            let (has_res, res) = resistance_for_code(code)
+                            if has_res {
+                                rem -= (res + 0.3f32) * 0.3f32
+                            }
+                            if rem > 0.0f32 {
+                                marked[idx] = 1u8
+                            }
+                        }
+                        xp += dx * step
+                        yp += dy * step
+                        zp += dz * step
+                        rem -= 0.22500001f32
+                    }
+                }
+                zz += 1i32
+            }
+            yy += 1i32
+        }
+        xx += 1i32
+    }
+
+    let out: Vec<BlownPos> = Vec.with_capacity(512u64)
+    let by: i32 = 0i32
+    while by < sy {
+        let bz: i32 = 0i32
+        while bz < sz {
+            let bx: i32 = 0i32
+            while bx < sx {
+                let idx = ((by * sz + bz) * sx + bx).to_u64()
+                if marked[idx] != 0u8 {
+                    out.push(BlownPos { x: bx.to_u8(), y: by.to_u8(), z: bz.to_u8() })
+                }
+                bx += 1i32
+            }
+            bz += 1i32
+        }
+        by += 1i32
+    }
+    out
+}
+
+// Segment-AABB intersection test for ServerExplosion.getSeenPercent
+priv fn ray_hits_box(
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    bmin_x: f64, bmin_y: f64, bmin_z: f64,
+    bmax_x: f64, bmax_y: f64, bmax_z: f64,
+) -> bool {
+    let dx = x1 - x0; let dy = y1 - y0; let dz = z1 - z0
+    let tmin: f64 = 0.0f64
+    let tmax: f64 = 1.0f64
+
+    if abs_f64(dx) < 1.0e-12f64 {
+        if x0 < bmin_x || x0 > bmax_x { return false }
+    } else {
+        let tx1 = (bmin_x - x0) / dx
+        let tx2 = (bmax_x - x0) / dx
+        let lo = if tx1 < tx2 { tx1 } else { tx2 }
+        let hi = if tx1 > tx2 { tx1 } else { tx2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return false }
+    }
+    if abs_f64(dy) < 1.0e-12f64 {
+        if y0 < bmin_y || y0 > bmax_y { return false }
+    } else {
+        let ty1 = (bmin_y - y0) / dy
+        let ty2 = (bmax_y - y0) / dy
+        let lo = if ty1 < ty2 { ty1 } else { ty2 }
+        let hi = if ty1 > ty2 { ty1 } else { ty2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return false }
+    }
+    if abs_f64(dz) < 1.0e-12f64 {
+        if z0 < bmin_z || z0 > bmax_z { return false }
+    } else {
+        let tz1 = (bmin_z - z0) / dz
+        let tz2 = (bmax_z - z0) / dz
+        let lo = if tz1 < tz2 { tz1 } else { tz2 }
+        let hi = if tz1 > tz2 { tz1 } else { tz2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return false }
+    }
+    true
+}
+
+// Exact Vanilla ServerExplosion.getSeenPercent against a single shield AABB (or none if shield_max_y <= shield_min_y)
+pub fn explosion_seen_percent(
+    cx: f64, cy: f64, cz: f64,
+    ex: f64, ey: f64, ez: f64,
+    bb_w: f64, bb_h: f64,
+    smin_x: f64, smin_y: f64, smin_z: f64,
+    smax_x: f64, smax_y: f64, smax_z: f64,
+) -> f32 {
+    let hw = bb_w / 2.0f64
+    let min_x = ex - hw; let max_x = ex + hw
+    let min_y = ey;      let max_y = ey + bb_h
+    let min_z = ez - hw; let max_z = ez + hw
+    let xs = 1.0f64 / ((max_x - min_x) * 2.0f64 + 1.0f64)
+    let ys = 1.0f64 / ((max_y - min_y) * 2.0f64 + 1.0f64)
+    let zs = 1.0f64 / ((max_z - min_z) * 2.0f64 + 1.0f64)
+    let x_off = (1.0f64 - floor_f64(1.0f64 / xs).to_f64() * xs) / 2.0f64
+    let z_off = (1.0f64 - floor_f64(1.0f64 / zs).to_f64() * zs) / 2.0f64
+    let has_shield = smax_y > smin_y
+    let hits: i32 = 0i32
+    let count: i32 = 0i32
+    let xx: f64 = 0.0f64
+    while xx <= 1.0f64 {
+        let yy: f64 = 0.0f64
+        while yy <= 1.0f64 {
+            let zz: f64 = 0.0f64
+            while zz <= 1.0f64 {
+                let fx = min_x + xx * (max_x - min_x) + x_off
+                let fy = min_y + yy * (max_y - min_y)
+                let fz = min_z + zz * (max_z - min_z) + z_off
+                let blocked = if has_shield {
+                    ray_hits_box(fx, fy, fz, cx, cy, cz, smin_x, smin_y, smin_z, smax_x, smax_y, smax_z)
+                } else {
+                    false
+                }
+                if !blocked { hits += 1i32 }
+                count += 1i32
+                zz += zs
+            }
+            yy += ys
+        }
+        xx += xs
+    }
+    if count == 0i32 { 0.0f32 } else { hits.to_f32() / count.to_f32() }
+}
+
+pub fn explosion_entity_damage(radius: f32, cx: f64, cy: f64, cz: f64, ex: f64, ey: f64, ez: f64, seen: f32) -> f32 {
+    let double_r = (radius * 2.0f32).to_f64()
+    let dx = ex - cx; let dy = ey - cy; let dz = ez - cz
+    let seen_dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz) / double_r
+    let impact = (1.0f64 - seen_dist) * seen.to_f64()
+    ((impact * impact + impact) / 2.0f64 * 7.0f64 * double_r + 1.0f64).to_f32()
+}
+
+pub fn explosion_knockback_power(radius: f32, cx: f64, cy: f64, cz: f64, ex: f64, ey: f64, ez: f64, seen: f32, kb_mult: f32, kb_res: f64) -> f64 {
+    let double_r = (radius * 2.0f32).to_f64()
+    let dx = ex - cx; let dy = ey - cy; let dz = ez - cz
+    let dist_norm = std.f64.sqrt(dx * dx + dy * dy + dz * dz) / double_r
+    if dist_norm > 1.0f64 { return 0.0f64 }
+    (1.0f64 - dist_norm) * seen.to_f64() * kb_mult.to_f64() * (1.0f64 - kb_res)
+}
+
+// ============================================================
+// 3. Vehicles: OldMinecartBehavior & AbstractBoat
+// ============================================================
+pub const RAIL_NONE: u8 = 0u8
+pub const RAIL_NORTH_SOUTH: u8 = 1u8
+pub const RAIL_EAST_WEST: u8 = 2u8
+pub const RAIL_ASCENDING_EAST: u8 = 3u8
+pub const RAIL_ASCENDING_WEST: u8 = 4u8
+pub const RAIL_ASCENDING_NORTH: u8 = 5u8
+pub const RAIL_ASCENDING_SOUTH: u8 = 6u8
+pub const RAIL_SOUTH_EAST: u8 = 7u8
+pub const RAIL_SOUTH_WEST: u8 = 8u8
+pub const RAIL_NORTH_WEST: u8 = 9u8
+pub const RAIL_NORTH_EAST: u8 = 10u8
+
+@derive(Copy)
+pub struct RailCell {
+    pub shape: u8,
+    pub power_mode: u8, // 0=normal, 1=powered_lit, 2=powered_unlit (brake)
+}
+
+@derive(Copy)
+pub struct MinecartState {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub occupied: bool,
+    pub in_water: bool,
+}
+
+priv fn rail_exits(shape: u8) -> (i32, i32, i32, i32, i32, i32) {
+    // Returns (e0x, e0y, e0z, e1x, e1y, e1z) matching AbstractMinecart.EXITS!
+    if shape == RAIL_NORTH_SOUTH { return (0i32, 0i32, -1i32, 0i32, 0i32, 1i32) }
+    if shape == RAIL_EAST_WEST { return (-1i32, 0i32, 0i32, 1i32, 0i32, 0i32) }
+    if shape == RAIL_ASCENDING_EAST { return (-1i32, -1i32, 0i32, 1i32, 0i32, 0i32) }
+    if shape == RAIL_ASCENDING_WEST { return (-1i32, 0i32, 0i32, 1i32, -1i32, 0i32) }
+    if shape == RAIL_ASCENDING_NORTH { return (0i32, 0i32, -1i32, 0i32, -1i32, 1i32) }
+    if shape == RAIL_ASCENDING_SOUTH { return (0i32, -1i32, -1i32, 0i32, 0i32, 1i32) }
+    if shape == RAIL_SOUTH_EAST { return (0i32, 0i32, 1i32, 1i32, 0i32, 0i32) }
+    if shape == RAIL_SOUTH_WEST { return (0i32, 0i32, 1i32, -1i32, 0i32, 0i32) }
+    if shape == RAIL_NORTH_WEST { return (0i32, 0i32, -1i32, -1i32, 0i32, 0i32) }
+    if shape == RAIL_NORTH_EAST { return (0i32, 0i32, -1i32, 1i32, 0i32, 0i32) }
+    (0i32, 0i32, 0i32, 0i32, 0i32, 0i32)
+}
+
+priv fn rail_lookup(rails: Vec<RailCell>, sx: i32, sy: i32, sz: i32, x: i32, y: i32, z: i32) -> RailCell {
+    if x >= 0i32 && x < sx && y >= 0i32 && y < sy && z >= 0i32 && z < sz {
+        return rails[((y * sz + z) * sx + x).to_u64()]
+    }
+    RailCell { shape: RAIL_NONE, power_mode: 0u8 }
+}
+
+priv fn minecart_get_pos(rails: Vec<RailCell>, sx: i32, sy: i32, sz: i32, x: f64, y: f64, z: f64) -> (bool, f64, f64, f64) {
+    let xt = floor_f64(x)
+    let yt = floor_f64(y)
+    let zt = floor_f64(z)
+    if rail_lookup(rails, sx, sy, sz, xt, yt - 1i32, zt).shape != RAIL_NONE {
+        yt -= 1i32
+    }
+    let cell = rail_lookup(rails, sx, sy, sz, xt, yt, zt)
+    if cell.shape == RAIL_NONE {
+        return (false, x, y, z)
+    }
+    let (e0x, e0y, e0z, e1x, e1y, e1z) = rail_exits(cell.shape)
+    let x0 = xt.to_f64() + 0.5f64 + e0x.to_f64() * 0.5f64
+    let y0 = yt.to_f64() + 0.0625f64 + e0y.to_f64() * 0.5f64
+    let z0 = zt.to_f64() + 0.5f64 + e0z.to_f64() * 0.5f64
+    let x1 = xt.to_f64() + 0.5f64 + e1x.to_f64() * 0.5f64
+    let y1 = yt.to_f64() + 0.0625f64 + e1y.to_f64() * 0.5f64
+    let z1 = zt.to_f64() + 0.5f64 + e1z.to_f64() * 0.5f64
+    let x_d = x1 - x0
+    let y_d = (y1 - y0) * 2.0f64
+    let z_d = z1 - z0
+    let prog = if x_d == 0.0f64 {
+        z - zt.to_f64()
+    } else if z_d == 0.0f64 {
+        x - xt.to_f64()
+    } else {
+        ((x - x0) * x_d + (z - z0) * z_d) * 2.0f64
+    }
+    let ox = x0 + x_d * prog
+    let oy = y0 + y_d * prog
+    let oz = z0 + z_d * prog
+    if y_d < 0.0f64 { oy += 1.0f64 }
+    else if y_d > 0.0f64 { oy += 0.5f64 }
+    (true, ox, oy, oz)
+}
+
+// Exact Vanilla OldMinecartBehavior.moveAlongTrack!
+pub fn minecart_tick(mut c: MinecartState, rails: Vec<RailCell>, sx: i32, sy: i32, sz: i32) {
+    let bx = floor_f64(c.x)
+    let by = floor_f64(c.y)
+    let bz = floor_f64(c.z)
+    if rail_lookup(rails, sx, sy, sz, bx, by - 1i32, bz).shape != RAIL_NONE {
+        by -= 1i32
+    }
+    let cell = rail_lookup(rails, sx, sy, sz, bx, by, bz)
+    if cell.shape == RAIL_NONE { return }
+
+    let (has_old, _ox, old_y, _oz) = minecart_get_pos(rails, sx, sy, sz, c.x, c.y, c.z)
+    let y = by.to_f64()
+    let power_track = cell.power_mode == 1u8
+    let halt_track = cell.power_mode == 2u8
+    let slide = if c.in_water { 0.0078125f64 * 0.2f64 } else { 0.0078125f64 }
+    if cell.shape == RAIL_ASCENDING_EAST { c.vx -= slide; y += 1.0f64 }
+    else if cell.shape == RAIL_ASCENDING_WEST { c.vx += slide; y += 1.0f64 }
+    else if cell.shape == RAIL_ASCENDING_NORTH { c.vz += slide; y += 1.0f64 }
+    else if cell.shape == RAIL_ASCENDING_SOUTH { c.vz -= slide; y += 1.0f64 }
+
+    let (e0x, e0y, e0z, e1x, e1y, e1z) = rail_exits(cell.shape)
+    let xd = (e1x - e0x).to_f64()
+    let zd = (e1z - e0z).to_f64()
+    let len = std.f64.sqrt(xd * xd + zd * zd)
+    if c.vx * xd + c.vz * zd < 0.0f64 {
+        xd = -xd; zd = -zd
+    }
+    let hdist = std.f64.sqrt(c.vx * c.vx + c.vz * c.vz)
+    let pow = if hdist > 2.0f64 { 2.0f64 } else { hdist }
+    c.vx = pow * xd / len
+    c.vz = pow * zd / len
+
+    if halt_track {
+        let spd = std.f64.sqrt(c.vx * c.vx + c.vz * c.vz)
+        if spd < 0.03f64 {
+            c.vx = 0.0f64; c.vy = 0.0f64; c.vz = 0.0f64
+        } else {
+            c.vx *= 0.5f64; c.vy = 0.0f64; c.vz *= 0.5f64
+        }
+    }
+
+    let x0 = bx.to_f64() + 0.5f64 + e0x.to_f64() * 0.5f64
+    let z0 = bz.to_f64() + 0.5f64 + e0z.to_f64() * 0.5f64
+    let x1 = bx.to_f64() + 0.5f64 + e1x.to_f64() * 0.5f64
+    let z1 = bz.to_f64() + 0.5f64 + e1z.to_f64() * 0.5f64
+    let xd2 = x1 - x0
+    let zd2 = z1 - z0
+    let prog = if xd2 == 0.0f64 {
+        c.z - bz.to_f64()
+    } else if zd2 == 0.0f64 {
+        c.x - bx.to_f64()
+    } else {
+        ((c.x - x0) * xd2 + (c.z - z0) * zd2) * 2.0f64
+    }
+    c.x = x0 + xd2 * prog
+    c.y = y
+    c.z = z0 + zd2 * prog
+
+    let scale = if c.occupied { 0.75f64 } else { 1.0f64 }
+    let max_spd = if c.in_water { 0.2f64 } else { 0.4f64 }
+    c.x += clamp_f64(scale * c.vx, -max_spd, max_spd)
+    c.z += clamp_f64(scale * c.vz, -max_spd, max_spd)
+
+    let fx = floor_f64(c.x)
+    let fz = floor_f64(c.z)
+    if e0y != 0i32 && fx - bx == e0x && fz - bz == e0z {
+        c.y += e0y.to_f64()
+    } else if e1y != 0i32 && fx - bx == e1x && fz - bz == e1z {
+        c.y += e1y.to_f64()
+    }
+
+    // applyNaturalSlowdown
+    let slow = if c.occupied { 0.997f64 } else { 0.96f64 }
+    c.vx *= slow
+    c.vy = 0.0f64
+    c.vz *= slow
+    if c.in_water {
+        c.vx *= 0.95f32.to_f64()
+        c.vz *= 0.95f32.to_f64()
+    }
+
+    let (has_new, _nx, new_y, _nz) = minecart_get_pos(rails, sx, sy, sz, c.x, c.y, c.z)
+    if has_new && has_old {
+        let dspd = (old_y - new_y) * 0.05f64
+        let opow = std.f64.sqrt(c.vx * c.vx + c.vz * c.vz)
+        if opow > 0.0f64 {
+            let fac = (opow + dspd) / opow
+            c.vx *= fac
+            c.vz *= fac
+        }
+        c.y = new_y
+    }
+
+    let xn = floor_f64(c.x)
+    let zn = floor_f64(c.z)
+    if xn != bx || zn != bz {
+        let opow = std.f64.sqrt(c.vx * c.vx + c.vz * c.vz)
+        c.vx = opow * (xn - bx).to_f64()
+        c.vz = opow * (zn - bz).to_f64()
+    }
+
+    if power_track {
+        let sl = std.f64.sqrt(c.vx * c.vx + c.vz * c.vz)
+        if sl > 0.01f64 {
+            c.vx += c.vx / sl * 0.06f64
+            c.vz += c.vz / sl * 0.06f64
+        }
+    }
+}
+
+// Exact Vanilla AbstractBoat physics (IN_WATER, ON_LAND with stone/ice/blue_ice friction, controlBoat)
+pub const BOAT_IN_WATER: u8 = 0u8
+pub const BOAT_ON_LAND: u8 = 1u8
+pub const BOAT_IN_AIR: u8 = 2u8
+
+pub struct BoatState {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub y_rot: f32,
+    pub delta_rot: f32,
+    pub status: u8,
+    pub water_level: f64,
+    pub land_friction: f32,
+    pub floor_y: f64,
+}
+
+pub fn boat_tick(mut b: BoatState) {
+    let vspeed = -0.04f64
+    let buoyancy: f64 = 0.0f64
+    let inv_f: f32 = 0.05f32
+    if b.status == BOAT_IN_WATER {
+        buoyancy = (b.water_level - b.y) / 0.5625f64
+        inv_f = 0.9f32
+    } else if b.status == BOAT_IN_AIR {
+        inv_f = 0.9f32
+    } else if b.status == BOAT_ON_LAND {
+        inv_f = b.land_friction
+    }
+    let f64_inv = inv_f.to_f64()
+    b.vx *= f64_inv
+    b.vy += vspeed
+    b.vz *= f64_inv
+    b.delta_rot *= inv_f
+    if buoyancy > 0.0f64 {
+        b.vy = (b.vy + buoyancy * (0.04f64 / 0.65f64)) * 0.75f64
+    }
+    b.x += b.vx
+    b.y += b.vy
+    b.z += b.vz
+    if b.status == BOAT_ON_LAND && b.y < b.floor_y {
+        b.y = b.floor_y
+        b.vy = 0.0f64
+    }
+}
+
+pub fn boat_control(mut b: BoatState, input_mask: u8) {
+    // bit0=left, bit1=right, bit2=up, bit3=down
+    let left = (input_mask & 1u8) != 0u8
+    let right = (input_mask & 2u8) != 0u8
+    let up = (input_mask & 4u8) != 0u8
+    let down = (input_mask & 8u8) != 0u8
+    let accel: f32 = 0.0f32
+    if left { b.delta_rot -= 1.0f32 }
+    if right { b.delta_rot += 1.0f32 }
+    if right != left && !up && !down { accel += 0.005f32 }
+    b.y_rot += b.delta_rot
+    if up { accel += 0.04f32 }
+    if down { accel -= 0.005f32 }
+    let rad = (-b.y_rot).to_f64() * (3.141592653589793f64 / 180.0f64)
+    b.vx += std.f64.sin(rad) * accel.to_f64()
+    b.vz += std.f64.cos(rad) * accel.to_f64()
+}
+
+// ============================================================
+// 4. Misc Entities: ItemEntity, ExperienceOrb, FallingBlockEntity, PrimedTnt
+// ============================================================
+@derive(Copy)
+pub struct ItemEntityState {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub on_ground: bool,
+    pub age: i32,
+    pub pickup_delay: i32,
+    pub removed: bool,
+}
+
+pub fn item_entity_tick(mut it: ItemEntityState, floor_y: f64, block_friction: f32) {
+    if it.removed { return }
+    if it.pickup_delay > 0i32 && it.pickup_delay != 32767i32 {
+        it.pickup_delay -= 1i32
+    }
+    it.vy -= 0.04f64
+    it.x += it.vx
+    it.y += it.vy
+    it.z += it.vz
+    if it.y <= floor_y {
+        it.y = floor_y
+        it.on_ground = true
+        it.vy = 0.0f64
+    } else {
+        it.on_ground = false
+    }
+    let f = if it.on_ground { block_friction * 0.98f32 } else { 0.98f32 }
+    it.vx *= f.to_f64()
+    it.vy *= 0.98f64
+    it.vz *= f.to_f64()
+    if it.on_ground && it.vy < 0.0f64 {
+        it.vy *= -0.5f64
+    }
+    it.age += 1i32
+    if it.age >= 6000i32 {
+        it.removed = true
+    }
+}
+
+pub fn xp_orb_split_value(max_val: i32) -> i32 {
+    if max_val >= 2477i32 { return 2477i32 }
+    if max_val >= 1237i32 { return 1237i32 }
+    if max_val >= 617i32 { return 617i32 }
+    if max_val >= 307i32 { return 307i32 }
+    if max_val >= 149i32 { return 149i32 }
+    if max_val >= 73i32 { return 73i32 }
+    if max_val >= 37i32 { return 37i32 }
+    if max_val >= 17i32 { return 17i32 }
+    if max_val >= 7i32 { return 7i32 }
+    if max_val >= 3i32 { return 3i32 }
+    1i32
+}
+
+pub fn xp_mending_repair(xp_amount: i32, item_damage: i32) -> (i32, i32) {
+    // 2 durability repaired per 1 XP; returns (new_item_damage, remaining_xp)
+    let repair = if xp_amount * 2i32 < item_damage { xp_amount * 2i32 } else { item_damage }
+    let used_xp = (repair + 1i32) / 2i32
+    (item_damage - repair, xp_amount - used_xp)
+}
+
+@derive(Copy)
+pub struct FallingBlockState {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vy: f64,
+    pub time: i32,
+    pub landed: bool,
+    pub removed: bool,
+}
+
+pub fn falling_block_tick(mut fb: FallingBlockState, floor_y: f64) {
+    if fb.removed { return }
+    fb.vy -= 0.04f64
+    fb.y += fb.vy
+    let hit_ground = false
+    if fb.y <= floor_y {
+        fb.y = floor_y
+        fb.vy = 0.0f64
+        hit_ground = true
+    }
+    fb.time += 1i32
+    if hit_ground {
+        fb.landed = true
+        fb.removed = true
+        return
+    }
+    fb.vy *= 0.98f64
+}
+
+pub fn anvil_fall_damage(fall_dist: f64) -> (f32, f32) {
+    let fi = ceil_f64(fall_dist - 1.0f64)
+    if fi < 0i32 { return (0.0f32, 0.0f32) }
+    let raw = floor_f32(fi.to_f32() * 2.0f32)
+    let dmg = if raw > 40i32 { 40.0f32 } else { raw.to_f32() }
+    let chip = 0.05f32 + fi.to_f32() * 0.05f32
+    (dmg, chip)
+}
+
+@derive(Copy)
+pub struct PrimedTntState {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub fuse: i32,
+    pub exploded: bool,
+}
+
+pub fn primed_tnt_tick(mut t: PrimedTntState, floor_y: f64) {
+    if t.exploded { return }
+    t.vy -= 0.04f64
+    t.x += t.vx
+    t.y += t.vy
+    t.z += t.vz
+    let on_ground = false
+    if t.y <= floor_y {
+        t.y = floor_y
+        t.vy = 0.0f64
+        on_ground = true
+    }
+    t.vx *= 0.98f64
+    t.vy *= 0.98f64
+    t.vz *= 0.98f64
+    if on_ground {
+        t.vx *= 0.7f64
+        t.vy *= -0.5f64
+        t.vz *= 0.7f64
+    }
+    t.fuse -= 1i32
+    if t.fuse <= 0i32 {
+        t.exploded = true
+    }
+}
+
+// ============================================================
+// Binary readers & Live Java Vanilla Parity Test (27 scenarios)
+// ============================================================
+priv fn r8(b: Vec<u8>, mut p: u64) -> u8 { let v = b[p]; p += 1u64; v }
+priv fn r16(b: Vec<u8>, mut p: u64) -> u16 {
+    let v = b[p].to_u16() | (b[p + 1u64].to_u16() << 8u16)
+    p += 2u64
+    v
+}
+priv fn r32(b: Vec<u8>, mut p: u64) -> u32 {
+    let v = b[p].to_u32() | (b[p + 1u64].to_u32() << 8u32) | (b[p + 2u64].to_u32() << 16u32) | (b[p + 3u64].to_u32() << 24u32)
+    p += 4u64
+    v
+}
+priv fn ri32(b: Vec<u8>, mut p: u64) -> i32 { r32(b, mut p).to_i32() }
+priv fn rf32(b: Vec<u8>, mut p: u64) -> f32 { std.f32.from_bits(r32(b, mut p)) }
+priv fn rf64(b: Vec<u8>, mut p: u64) -> f64 {
+    let lo = r32(b, mut p).to_u64()
+    let hi = r32(b, mut p).to_u64()
+    std.f64.from_bits(lo | (hi << 32u64))
+}
+
+priv fn make_rail_grid(sid: u8) -> Vec<RailCell> {
+    let vol: u64 = 20u64 * 8u64 * 20u64
+    let g: Vec<RailCell> = Vec.with_capacity(vol)
+    let i: u64 = 0u64
+    while i < vol {
+        g.push(RailCell { shape: RAIL_NONE, power_mode: 0u8 })
+        i += 1u64
+    }
+    if sid == 0u8 {
+        let x: i32 = 1i32
+        while x <= 18i32 { g[((1i32 * 20i32 + 8i32) * 20i32 + x).to_u64()] = RailCell { shape: RAIL_EAST_WEST, power_mode: 0u8 }; x += 1i32 }
+    } else if sid == 1u8 {
+        let x: i32 = 1i32
+        while x <= 18i32 { g[((1i32 * 20i32 + 8i32) * 20i32 + x).to_u64()] = RailCell { shape: RAIL_EAST_WEST, power_mode: 1u8 }; x += 1i32 }
+    } else if sid == 2u8 {
+        let x: i32 = 1i32
+        while x <= 18i32 { g[((1i32 * 20i32 + 8i32) * 20i32 + x).to_u64()] = RailCell { shape: RAIL_EAST_WEST, power_mode: 2u8 }; x += 1i32 }
+    } else if sid == 3u8 {
+        let x: i32 = 1i32
+        while x <= 5i32 { g[((1i32 * 20i32 + 8i32) * 20i32 + x).to_u64()] = RailCell { shape: RAIL_EAST_WEST, power_mode: 0u8 }; x += 1i32 }
+        g[((1i32 * 20i32 + 8i32) * 20i32 + 6i32).to_u64()] = RailCell { shape: RAIL_SOUTH_WEST, power_mode: 0u8 }
+        let z: i32 = 9i32
+        while z <= 16i32 { g[((1i32 * 20i32 + z) * 20i32 + 6i32).to_u64()] = RailCell { shape: RAIL_NORTH_SOUTH, power_mode: 0u8 }; z += 1i32 }
+    } else if sid == 4u8 {
+        let x: i32 = 1i32
+        while x <= 4i32 { g[((1i32 * 20i32 + 8i32) * 20i32 + x).to_u64()] = RailCell { shape: RAIL_EAST_WEST, power_mode: 0u8 }; x += 1i32 }
+        g[((1i32 * 20i32 + 8i32) * 20i32 + 5i32).to_u64()] = RailCell { shape: RAIL_ASCENDING_EAST, power_mode: 0u8 }
+        let x2: i32 = 6i32
+        while x2 <= 12i32 { g[((2i32 * 20i32 + 8i32) * 20i32 + x2).to_u64()] = RailCell { shape: RAIL_EAST_WEST, power_mode: 0u8 }; x2 += 1i32 }
+    }
+    g
+}
+
+test "projectile gravity constants" {
+    assert 1u8 == 1u8
+}

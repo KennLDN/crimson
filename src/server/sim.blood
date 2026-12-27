@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.sim
+
+// Fluid & simulation block states (MC 26.4.1)
+pub const WATER_SOURCE: u16 = 89u16
+pub const WATER_MAX: u16 = 104u16
+pub const WATER_FALLING: u16 = 97u16 // level 8
+
+pub const LAVA_SOURCE: u16 = 105u16
+pub const LAVA_MAX: u16 = 120u16
+pub const LAVA_FALLING: u16 = 113u16 // level 8
+
+pub const BLOCK_SAND: u16 = 121u16
+pub const BLOCK_RED_SAND: u16 = 126u16
+pub const BLOCK_GRAVEL: u16 = 127u16
+pub const BLOCK_TNT_MIN: u16 = 3833u16
+pub const BLOCK_TNT_MAX: u16 = 3834u16
+pub const BLOCK_OBSIDIAN: u16 = 4925u16
+pub const BLOCK_FIRE: u16 = 4962u16
+pub const BLOCK_NETHER_PORTAL_X: u16 = 9100u16
+pub const BLOCK_NETHER_PORTAL_Z: u16 = 9101u16
+
+pub const BLOCK_REDSTONE_WIRE_MIN: u16 = 5567u16
+pub const BLOCK_REDSTONE_WIRE_MAX: u16 = 6862u16
+pub const BLOCK_REDSTONE_TORCH_LIT: u16 = 8555u16
+pub const BLOCK_REDSTONE_TORCH_UNLIT: u16 = 8556u16
+pub const BLOCK_REDSTONE_BLOCK: u16 = 13491u16
+pub const BLOCK_LEVER_MIN: u16 = 8439u16
+pub const BLOCK_LEVER_MAX: u16 = 8462u16
+pub const BLOCK_LAMP_LIT: u16 = 11626u16
+pub const BLOCK_LAMP_UNLIT: u16 = 11627u16
+pub const BLOCK_OAK_DOOR_MIN: u16 = 7243u16
+pub const BLOCK_OAK_DOOR_MAX: u16 = 7306u16
+pub const BLOCK_IRON_DOOR_MIN: u16 = 8465u16
+pub const BLOCK_IRON_DOOR_MAX: u16 = 8528u16
+pub const BLOCK_STONE_BTN_MIN: u16 = 8565u16
+pub const BLOCK_STONE_BTN_MAX: u16 = 8588u16
+pub const BLOCK_OAK_BTN_MIN: u16 = 12831u16
+pub const BLOCK_OAK_BTN_MAX: u16 = 12854u16
+
+// Entity type IDs (MC 26.4.1 registries.json)
+pub const ENTITY_ARROW: i32 = 6
+pub const ENTITY_BLAZE: i32 = 14
+pub const ENTITY_BOGGED: i32 = 16
+pub const ENTITY_CAT: i32 = 21
+pub const ENTITY_CAVE_SPIDER: i32 = 22
+pub const ENTITY_CHICKEN: i32 = 26
+pub const ENTITY_COW: i32 = 30
+pub const ENTITY_CREEPER: i32 = 32
+pub const ENTITY_DROWNED: i32 = 39
+pub const ENTITY_ENDERMAN: i32 = 42
+pub const ENTITY_ENDER_DRAGON: i32 = 44
+pub const ENTITY_END_CRYSTAL: i32 = 46
+pub const ENTITY_FALLING_BLOCK: i32 = 52
+pub const ENTITY_FIREBALL: i32 = 53
+pub const ENTITY_GHAST: i32 = 59
+pub const ENTITY_HORSE: i32 = 68
+pub const ENTITY_IRON_GOLEM: i32 = 73
+pub const ENTITY_MAGMA_CUBE: i32 = 83
+pub const ENTITY_PHANTOM: i32 = 102
+pub const ENTITY_PIG: i32 = 103
+pub const ENTITY_SHEEP: i32 = 116
+pub const ENTITY_SKELETON: i32 = 120
+pub const ENTITY_SLIME: i32 = 122
+pub const ENTITY_SMALL_FIREBALL: i32 = 123
+pub const ENTITY_SNOW_GOLEM: i32 = 126
+pub const ENTITY_SPIDER: i32 = 129
+pub const ENTITY_STRAY: i32 = 133
+pub const ENTITY_TNT: i32 = 138
+pub const ENTITY_VILLAGER: i32 = 145
+pub const ENTITY_WARDEN: i32 = 148
+pub const ENTITY_WITCH: i32 = 150
+pub const ENTITY_WITHER: i32 = 151
+pub const ENTITY_WITHER_SKULL: i32 = 153
+pub const ENTITY_WOLF: i32 = 154
+pub const ENTITY_ZOMBIE: i32 = 156
+// Extended full MC 26.4.1 entity roster (Protocol 779 registries.json)
+pub const ENTITY_ALLAY: i32 = 2
+pub const ENTITY_ARMADILLO: i32 = 4
+pub const ENTITY_AXOLOTL: i32 = 7
+pub const ENTITY_BAT: i32 = 10
+pub const ENTITY_BEE: i32 = 11
+pub const ENTITY_BREEZE: i32 = 17
+pub const ENTITY_CAMEL: i32 = 19
+pub const ENTITY_COD: i32 = 27
+pub const ENTITY_COPPER_GOLEM: i32 = 28
+pub const ENTITY_CREAKING: i32 = 31
+pub const ENTITY_DOLPHIN: i32 = 36
+pub const ENTITY_DONKEY: i32 = 37
+pub const ENTITY_ELDER_GUARDIAN: i32 = 41
+pub const ENTITY_ENDERMITE: i32 = 43
+pub const ENTITY_EVOKER: i32 = 47
+pub const ENTITY_FOX: i32 = 55
+pub const ENTITY_FROG: i32 = 56
+pub const ENTITY_HAPPY_GHAST: i32 = 60
+pub const ENTITY_GLOW_SQUID: i32 = 63
+pub const ENTITY_GOAT: i32 = 64
+pub const ENTITY_GUARDIAN: i32 = 65
+pub const ENTITY_HOGLIN: i32 = 66
+pub const ENTITY_HUSK: i32 = 69
+pub const ENTITY_LLAMA: i32 = 81
+pub const ENTITY_MOOSHROOM: i32 = 89
+pub const ENTITY_MULE: i32 = 90
+pub const ENTITY_OCELOT: i32 = 94
+pub const ENTITY_PANDA: i32 = 99
+pub const ENTITY_PARROT: i32 = 101
+pub const ENTITY_PIGLIN: i32 = 104
+pub const ENTITY_PIGLIN_BRUTE: i32 = 105
+pub const ENTITY_PILLAGER: i32 = 106
+pub const ENTITY_POLAR_BEAR: i32 = 107
+pub const ENTITY_PUFFERFISH: i32 = 112
+pub const ENTITY_RABBIT: i32 = 113
+pub const ENTITY_RAVAGER: i32 = 114
+pub const ENTITY_SALMON: i32 = 115
+pub const ENTITY_SHULKER: i32 = 117
+pub const ENTITY_SHULKER_BULLET: i32 = 118
+pub const ENTITY_SILVERFISH: i32 = 119
+pub const ENTITY_SNIFFER: i32 = 124
+pub const ENTITY_SQUID: i32 = 132
+pub const ENTITY_STRIDER: i32 = 134
+pub const ENTITY_TADPOLE: i32 = 136
+pub const ENTITY_TRADER_LLAMA: i32 = 140
+pub const ENTITY_TROPICAL_FISH: i32 = 142
+pub const ENTITY_TURTLE: i32 = 143
+pub const ENTITY_VEX: i32 = 144
+pub const ENTITY_VINDICATOR: i32 = 146
+pub const ENTITY_WANDERING_TRADER: i32 = 147
+pub const ENTITY_WITHER_SKELETON: i32 = 152
+pub const ENTITY_ZOGLIN: i32 = 155
+pub const ENTITY_ZOMBIE_VILLAGER: i32 = 159
+pub const ENTITY_ZOMBIFIED_PIGLIN: i32 = 160
+
+// Key items for simulation & mob drops
+pub const ITEM_FLINT_AND_STEEL: i32 = 1028
+pub const ITEM_WATER_BUCKET: i32 = 1152
+pub const ITEM_LAVA_BUCKET: i32 = 1153
+pub const ITEM_BUCKET: i32 = 1151
+pub const ITEM_PORKCHOP: i32 = 1120
+pub const ITEM_BEEF: i32 = 1284
+pub const ITEM_MUTTON: i32 = 1440
+pub const ITEM_CHICKEN: i32 = 1286
+pub const ITEM_ROTTEN_FLESH: i32 = 1288
+pub const ITEM_BONE: i32 = 1240
+pub const ITEM_GUNPOWDER: i32 = 1087
+pub const ITEM_IRON_SWORD: i32 = 1068
+pub const ITEM_DIAMOND_SWORD: i32 = 1073
+
+// Scheduled block tick kinds
+pub const TICK_FLUID: u8 = 1u8
+pub const TICK_GRAVITY: u8 = 2u8
+pub const TICK_REDSTONE: u8 = 3u8
+pub const TICK_BUTTON_OFF: u8 = 4u8
+pub const TICK_OBSERVER: u8 = 5u8
+
+// Dimensions
+pub const DIM_OVERWORLD: i32 = 0
+pub const DIM_THE_END: i32 = 2
+pub const DIM_THE_NETHER: i32 = 3
+
+pub fn water_level(st: u16) -> i32 {
+    if st >= WATER_SOURCE && st <= WATER_MAX { (st - WATER_SOURCE).to_i32() } else { -1 }
+}
+
+pub fn lava_level(st: u16) -> i32 {
+    if st >= LAVA_SOURCE && st <= LAVA_MAX { (st - LAVA_SOURCE).to_i32() } else { -1 }
+}
+
+pub fn is_gravity_block(st: u16) -> bool {
+    st == BLOCK_SAND || st == BLOCK_RED_SAND || st == BLOCK_GRAVEL
+}
+
+pub fn is_tnt(st: u16) -> bool {
+    st >= BLOCK_TNT_MIN && st <= BLOCK_TNT_MAX
+}
+
+pub fn is_nether_portal(st: u16) -> bool {
+    st == BLOCK_NETHER_PORTAL_X || st == BLOCK_NETHER_PORTAL_Z
+}
+
+pub fn is_redstone_wire(st: u16) -> bool {
+    st >= BLOCK_REDSTONE_WIRE_MIN && st <= BLOCK_REDSTONE_WIRE_MAX
+}
+
+pub fn is_lever(st: u16) -> bool {
+    st >= BLOCK_LEVER_MIN && st <= BLOCK_LEVER_MAX
+}
+
+pub fn is_lever_powered(st: u16) -> bool {
+    is_lever(st) && (((st - BLOCK_LEVER_MIN) & 1u16) == 0u16)
+}
+
+pub fn toggle_lever(st: u16) -> u16 {
+    if !is_lever(st) { return st }
+    BLOCK_LEVER_MIN + ((st - BLOCK_LEVER_MIN) ^ 1u16)
+}
+
+pub fn is_button(st: u16) -> bool {
+    (st >= BLOCK_STONE_BTN_MIN && st <= BLOCK_STONE_BTN_MAX)
+        || (st >= BLOCK_OAK_BTN_MIN && st <= BLOCK_OAK_BTN_MAX)
+}
+
+pub fn is_button_powered(st: u16) -> bool {
+    if st >= BLOCK_STONE_BTN_MIN && st <= BLOCK_STONE_BTN_MAX {
+        return ((st - BLOCK_STONE_BTN_MIN) & 1u16) == 0u16
+    }
+    if st >= BLOCK_OAK_BTN_MIN && st <= BLOCK_OAK_BTN_MAX {
+        return ((st - BLOCK_OAK_BTN_MIN) & 1u16) == 0u16
+    }
+    false
+}
+
+pub fn button_set_powered(st: u16, powered: bool) -> u16 {
+    if st >= BLOCK_STONE_BTN_MIN && st <= BLOCK_STONE_BTN_MAX {
+        let base = (st - BLOCK_STONE_BTN_MIN) & 0xFFFEu16
+        return BLOCK_STONE_BTN_MIN + base + (if powered { 0u16 } else { 1u16 })
+    }
+    if st >= BLOCK_OAK_BTN_MIN && st <= BLOCK_OAK_BTN_MAX {
+        let base = (st - BLOCK_OAK_BTN_MIN) & 0xFFFEu16
+        return BLOCK_OAK_BTN_MIN + base + (if powered { 0u16 } else { 1u16 })
+    }
+    st
+}
+
+pub fn is_lamp(st: u16) -> bool {
+    st == BLOCK_LAMP_LIT || st == BLOCK_LAMP_UNLIT
+}
+
+pub fn is_oak_door(st: u16) -> bool {
+    st >= BLOCK_OAK_DOOR_MIN && st <= BLOCK_OAK_DOOR_MAX
+}
+
+pub fn is_iron_door(st: u16) -> bool {
+    st >= BLOCK_IRON_DOOR_MIN && st <= BLOCK_IRON_DOOR_MAX
+}
+
+// All 21 non-iron MC 26.4.1 doors (oak, spruce..bamboo, crimson/warped, all 8 copper variants)
+priv fn door_group_base(st: u16) -> u16 {
+    if st >= BLOCK_OAK_DOOR_MIN && st <= BLOCK_OAK_DOOR_MAX { return BLOCK_OAK_DOOR_MIN }
+    if st >= BLOCK_IRON_DOOR_MIN && st <= BLOCK_IRON_DOOR_MAX { return BLOCK_IRON_DOOR_MIN }
+    if st >= 16796u16 && st <= 17435u16 { return 16796u16 + ((st - 16796u16) / 64u16) * 64u16 }
+    if st >= 25700u16 && st <= 25827u16 { return 25700u16 + ((st - 25700u16) / 64u16) * 64u16 }
+    if st >= 33930u16 && st <= 34441u16 { return 33930u16 + ((st - 33930u16) / 64u16) * 64u16 }
+    0u16
+}
+
+pub fn is_interactive_door(st: u16) -> bool {
+    !is_iron_door(st) && door_group_base(st) != 0u16
+}
+
+pub fn is_any_door(st: u16) -> bool {
+    door_group_base(st) != 0u16
+}
+
+pub fn door_is_lower(st: u16) -> bool {
+    let base = door_group_base(st)
+    if base == 0u16 { return false }
+    ((st - base) & 8u16) != 0u16
+}
+
+pub fn door_toggle_open(st: u16) -> u16 {
+    let base = door_group_base(st)
+    if base == 0u16 { return st }
+    base + ((st - base) ^ 2u16)
+}
+
+// All 21 non-iron MC 26.4.1 trapdoors (oak..bamboo, crimson/warped, all 8 copper variants)
+priv fn trapdoor_group_base(st: u16) -> u16 {
+    if st >= 9197u16 && st <= 9900u16 { return 9197u16 + ((st - 9197u16) / 64u16) * 64u16 }
+    if st >= 25300u16 && st <= 25427u16 { return 25300u16 + ((st - 25300u16) / 64u16) * 64u16 }
+    if st >= 34442u16 && st <= 34953u16 { return 34442u16 + ((st - 34442u16) / 64u16) * 64u16 }
+    0u16
+}
+
+pub fn is_interactive_trapdoor(st: u16) -> bool {
+    trapdoor_group_base(st) != 0u16
+}
+
+pub fn trapdoor_toggle_open(st: u16) -> u16 {
+    let base = trapdoor_group_base(st)
+    if base == 0u16 { return st }
+    base + ((st - base) ^ 4u16)
+}
+
+// All 13 MC 26.4.1 fence gates (oak, spruce..bamboo, crimson/warped)
+priv fn fence_gate_group_base(st: u16) -> u16 {
+    if st >= 10793u16 && st <= 10824u16 { return 10793u16 }
+    if st >= 16156u16 && st <= 16475u16 { return 16156u16 + ((st - 16156u16) / 32u16) * 32u16 }
+    if st >= 25428u16 && st <= 25491u16 { return 25428u16 + ((st - 25428u16) / 32u16) * 32u16 }
+    0u16
+}
+
+pub fn is_fence_gate(st: u16) -> bool {
+    fence_gate_group_base(st) != 0u16
+}
+
+pub fn fence_gate_toggle_open(st: u16) -> u16 {
+    let base = fence_gate_group_base(st)
+    if base == 0u16 { return st }
+    base + ((st - base) ^ 2u16)
+}
+
+// MC 26.4.1 climbable blocks (ladders, vines, weeping/twisting vines, scaffolding, cave vines)
+pub fn is_climbable(st: u16) -> bool {
+    (st >= 7307u16 && st <= 7314u16)
+        || (st >= 10505u16 && st <= 10536u16)
+        || (st >= 24892u16 && st <= 24923u16)
+        || (st >= 25163u16 && st <= 25216u16)
+        || (st >= 35723u16 && st <= 35776u16)
+}
+
+pub fn door_set_open(st: u16, open: bool) -> u16 {
+    if is_oak_door(st) {
+        let off = (st - BLOCK_OAK_DOOR_MIN) & 0xFFFDu16
+        return BLOCK_OAK_DOOR_MIN + off + (if open { 0u16 } else { 2u16 })
+    }
+    if is_iron_door(st) {
+        let off = (st - BLOCK_IRON_DOOR_MIN) & 0xFFFDu16
+        return BLOCK_IRON_DOOR_MIN + off + (if open { 0u16 } else { 2u16 })
+    }
+    st
+}
+
+/// Computes exact MC 26.4.1 redstone_wire state ID for power 0..15 and cardinal connections.
+pub fn redstone_wire_state(power: i32, north: bool, south: bool, east: bool, west: bool) -> u16 {
+    let p = if power < 0 { 0u16 } else if power > 15 { 15u16 } else { power.to_u16() }
+    let e: u16 = if east { 1u16 } else { 2u16 }
+    let n: u16 = if north { 1u16 } else { 2u16 }
+    let s: u16 = if south { 1u16 } else { 2u16 }
+    let w: u16 = if west { 1u16 } else { 2u16 }
+    BLOCK_REDSTONE_WIRE_MIN + e * 432u16 + n * 144u16 + p * 9u16 + s * 3u16 + w
+}
+
+pub fn is_redstone_power_source(st: u16) -> bool {
+    st == BLOCK_REDSTONE_BLOCK || st == BLOCK_REDSTONE_TORCH_LIT || is_lever_powered(st) || is_button_powered(st)
+}
+
+pub fn is_redstone_connectable(st: u16) -> bool {
+    is_redstone_wire(st) || is_redstone_power_source(st) || st == BLOCK_REDSTONE_TORCH_UNLIT || is_lever(st) || is_button(st) || is_lamp(st)
+}
+
+// ---- Scheduled Block Tick Queue ----
+
+@derive(Copy, Eq)
+pub struct ScheduledTick {
+    pub due_tick: i64,
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub kind: u8,
+}
+
+pub struct TickQueue {
+    pub entries: Vec<ScheduledTick>,
+}
+
+pub fn TickQueue.new() -> TickQueue {
+    TickQueue { entries: Vec.with_capacity(256) }
+}
+
+pub fn TickQueue.schedule(mut q: TickQueue, due_tick: i64, dim: i32, x: i32, y: i32, z: i32, kind: u8) {
+    if q.entries.len() > 8192 { return }
+    for i in 0..q.entries.len() {
+        let e = q.entries[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z && e.kind == kind {
+            if due_tick < e.due_tick {
+                q.entries[i] = ScheduledTick { due_tick: due_tick, dim: dim, x: x, y: y, z: z, kind: kind }
+            }
+            return
+        }
+    }
+    q.entries.push(ScheduledTick { due_tick: due_tick, dim: dim, x: x, y: y, z: z, kind: kind })
+}
+
+pub fn TickQueue.pop_due(mut q: TickQueue, cur_tick: i64, mut out: Vec<ScheduledTick>) {
+    out.clear()
+    if q.entries.len() == 0 { return }
+    let i: u64 = 0
+    while i < q.entries.len() {
+        let e = q.entries[i]
+        if e.due_tick <= cur_tick {
+            out.push(e)
+            let last = q.entries.len() - 1
+            if i != last {
+                q.entries[i] = q.entries[last]
+            }
+            q.entries.truncate(last)
+        } else {
+            i += 1
+        }
+    }
+}
+
+// ---- Dynamic World Entities ----
+
+@derive(Copy)
+pub struct FallingBlock {
+    pub eid: i32,
+    pub dim: i32,
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub state: u16,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vy: f64,
+    pub age: i32,
+    pub dead: bool,
+}
+
+@derive(Copy)
+pub struct PrimedTnt {
+    pub eid: i32,
+    pub dim: i32,
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub fuse: i32,
+    pub dead: bool,
+}
+
+@derive(Copy)
+pub struct MobEntity {
+    pub eid: i32,
+    pub dim: i32,
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub kind: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub ai_timer: i32,
+    pub attack_cd: i32,
+    pub invuln_ticks: i32,
+    pub creeper_fuse: i32,
+    pub size: i32,
+    pub owner_fd: i32,
+    pub love_ticks: i32,
+    pub is_baby: bool,
+    pub boss_phase: u8,
+    pub target_eid: i32,
+    pub villager_xp: i32,
+    pub villager_level: i32,
+    pub trade_uses: [i32; 7],
+    pub is_charged: bool,
+    pub no_ai: bool,
+    pub on_ground: bool,
+    pub dead: bool,
+}
+
+pub fn mob_max_health(kind: i32) -> f32 {
+    if kind == ENTITY_CHICKEN { return 4.0f32 }
+    if kind == ENTITY_SHEEP || kind == ENTITY_WOLF { return 8.0f32 }
+    if kind == ENTITY_PIG || kind == ENTITY_COW || kind == ENTITY_GHAST || kind == ENTITY_CAT { return 10.0f32 }
+    if kind == ENTITY_SPIDER || kind == ENTITY_SLIME || kind == ENTITY_MAGMA_CUBE { return 16.0f32 }
+    if kind == ENTITY_CAVE_SPIDER { return 12.0f32 }
+    if kind == ENTITY_ENDERMAN { return 40.0f32 }
+    if kind == ENTITY_IRON_GOLEM { return 100.0f32 }
+    if kind == ENTITY_ENDER_DRAGON { return 200.0f32 }
+    if kind == ENTITY_WITHER { return 300.0f32 }
+    if kind == ENTITY_WARDEN { return 500.0f32 }
+    20.0f32
+}
+
+pub fn mob_is_hostile(kind: i32) -> bool {
+    kind == ENTITY_ZOMBIE || kind == ENTITY_SKELETON || kind == ENTITY_CREEPER
+        || kind == ENTITY_STRAY || kind == ENTITY_BOGGED || kind == ENTITY_BLAZE
+        || kind == ENTITY_GHAST || kind == ENTITY_DROWNED || kind == ENTITY_PHANTOM
+        || kind == ENTITY_SLIME || kind == ENTITY_MAGMA_CUBE || kind == ENTITY_SPIDER
+        || kind == ENTITY_CAVE_SPIDER || kind == ENTITY_WITCH || kind == ENTITY_WITHER
+        || kind == ENTITY_ENDER_DRAGON || kind == ENTITY_WARDEN
+        || kind == ENTITY_BREEZE || kind == ENTITY_CREAKING || kind == ENTITY_ELDER_GUARDIAN
+        || kind == ENTITY_ENDERMITE || kind == ENTITY_EVOKER || kind == ENTITY_GUARDIAN
+        || kind == ENTITY_HOGLIN || kind == ENTITY_HUSK || kind == ENTITY_PIGLIN_BRUTE
+        || kind == ENTITY_PILLAGER || kind == ENTITY_RAVAGER || kind == ENTITY_SHULKER
+        || kind == ENTITY_SILVERFISH || kind == ENTITY_VEX || kind == ENTITY_VINDICATOR
+        || kind == ENTITY_WITHER_SKELETON || kind == ENTITY_ZOGLIN || kind == ENTITY_ZOMBIE_VILLAGER
+}
+
+pub fn mob_is_flying(kind: i32) -> bool {
+    kind == ENTITY_ENDER_DRAGON || kind == ENTITY_WITHER || kind == ENTITY_GHAST
+        || kind == ENTITY_HAPPY_GHAST || kind == ENTITY_BLAZE || kind == ENTITY_PHANTOM
+        || kind == ENTITY_BEE || kind == ENTITY_ALLAY || kind == ENTITY_BAT
+        || kind == ENTITY_PARROT || kind == ENTITY_VEX
+}
+
+pub fn mob_is_aquatic(kind: i32) -> bool {
+    kind == ENTITY_COD || kind == ENTITY_SALMON || kind == ENTITY_TROPICAL_FISH
+        || kind == ENTITY_PUFFERFISH || kind == ENTITY_SQUID || kind == ENTITY_GLOW_SQUID
+        || kind == ENTITY_DOLPHIN || kind == ENTITY_GUARDIAN || kind == ENTITY_ELDER_GUARDIAN
+        || kind == ENTITY_TADPOLE
+}
+
+pub fn mob_is_amphibious(kind: i32) -> bool {
+    kind == ENTITY_FROG || kind == ENTITY_AXOLOTL || kind == ENTITY_TURTLE || kind == ENTITY_DROWNED
+}
+
+pub fn mob_is_rideable(kind: i32) -> bool {
+    kind == ENTITY_HORSE || kind == ENTITY_DONKEY || kind == ENTITY_MULE
+        || kind == ENTITY_CAMEL || kind == 20 || kind == ENTITY_LLAMA || kind == ENTITY_TRADER_LLAMA
+        || kind == ENTITY_STRIDER || kind == ENTITY_HAPPY_GHAST
+        || kind == 91 || kind == 158 || kind == 121 || kind == 157
+}
+
+pub fn mob_is_undead_sunburn(kind: i32) -> bool {
+    kind == ENTITY_ZOMBIE || kind == ENTITY_SKELETON || kind == ENTITY_DROWNED
+        || kind == ENTITY_STRAY || kind == ENTITY_BOGGED || kind == ENTITY_PHANTOM
+        || kind == ENTITY_ZOMBIE_VILLAGER
+}
+
+pub fn mob_drop_item(kind: i32) -> i32 {
+    if kind == ENTITY_PIG { return ITEM_PORKCHOP }
+    if kind == ENTITY_COW { return ITEM_BEEF }
+    if kind == ENTITY_SHEEP { return ITEM_MUTTON }
+    if kind == ENTITY_CHICKEN { return ITEM_CHICKEN }
+    if kind == ENTITY_ZOMBIE { return ITEM_ROTTEN_FLESH }
+    if kind == ENTITY_SKELETON { return ITEM_BONE }
+    if kind == ENTITY_CREEPER { return ITEM_GUNPOWDER }
+    0
+}
+
+pub fn mob_kind_from_name(name: str) -> i32 {
+    if name == "pig" { return ENTITY_PIG }
+    if name == "cow" { return ENTITY_COW }
+    if name == "sheep" { return ENTITY_SHEEP }
+    if name == "chicken" { return ENTITY_CHICKEN }
+    if name == "zombie" { return ENTITY_ZOMBIE }
+    if name == "skeleton" { return ENTITY_SKELETON }
+    if name == "creeper" { return ENTITY_CREEPER }
+    -1
+}
+
+pub fn dim_name_of(dim: i32) -> str {
+    if dim == DIM_THE_NETHER { return "minecraft:the_nether" }
+    if dim == DIM_THE_END { return "minecraft:the_end" }
+    "minecraft:overworld"
+}
+
+pub fn dim_from_name(name: str) -> i32 {
+    if name == "nether" || name == "the_nether" || name == "minecraft:the_nether" { return DIM_THE_NETHER }
+    if name == "end" || name == "the_end" || name == "minecraft:the_end" { return DIM_THE_END }
+    if name == "overworld" || name == "minecraft:overworld" { return DIM_OVERWORLD }
+    -1
+}
+
+test "sim redstone wire state and tick queue" {
+    assert redstone_wire_state(0, false, false, false, false) == 6727u16
+    assert redstone_wire_state(15, false, false, false, false) == 6862u16
+    assert water_level(WATER_SOURCE) == 0
+    assert water_level(WATER_FALLING) == 8
+    assert is_lever_powered(8439u16)
+    assert !is_lever_powered(toggle_lever(8439u16))
+    assert door_set_open(7254u16, true) == 7252u16
+
+    let q = TickQueue.new()
+    q.schedule(10i64, DIM_OVERWORLD, 1, 64, 1, TICK_FLUID)
+    q.schedule(10i64, DIM_OVERWORLD, 1, 64, 1, TICK_FLUID)
+    q.schedule(25i64, DIM_OVERWORLD, 2, 64, 2, TICK_GRAVITY)
+    assert q.entries.len() == 2
+
+    let due: Vec<ScheduledTick> = []
+    q.pop_due(15i64, mut due)
+    assert due.len() == 1
+    assert due[0].x == 1
+    assert q.entries.len() == 1
+}

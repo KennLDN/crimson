@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.wg_aquifer
+
+// Block state IDs for MC 26.4.1 (verified against terrain test suite)
+pub const STATE_AIR: u16 = 0u16
+pub const STATE_STONE: u16 = 1u16
+pub const STATE_WATER: u16 = 89u16
+pub const STATE_LAVA: u16 = 105u16
+// Sentinel for NoiseColumn.SOLID (distinct from real blocks; replaced by MaterialRule)
+pub const STATE_SOLID: u16 = 65535u16
+
+priv const WAY_BELOW_MIN_Y: i32 = -2033
+priv const LOC_UNSET: i64 = 9223372036854775807i64
+
+// Exact fluid barrier update threshold = similarity(100, 144) = 1.0 - 44.0/25.0 = -0.76
+priv const FLOWING_UPDATE_SIMILARITY: f64 = -0.76
+
+priv const SURF_OFF_X: [i32; 13] = [0, -2, -1, 0, 1, -3, -2, -1, 1, -2, -1, 0, 1]
+priv const SURF_OFF_Z: [i32; 13] = [0, -1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1]
+
+@derive(Copy)
+pub struct FluidStatus {
+    pub level: i32,
+    pub fluid: u16,
+    pub valid: bool,
+}
+
+pub fn FluidStatus.at(s: FluidStatus, by: i32) -> u16 {
+    if by < s.level { s.fluid } else { STATE_AIR }
+}
+
+pub fn FluidStatus.eq(a: FluidStatus, b: FluidStatus) -> bool {
+    a.level == b.level && a.fluid == b.fluid
+}
+
+priv fn global_fluid_overworld(by: i32) -> FluidStatus {
+    if by < -54 {
+        FluidStatus { level: -54, fluid: STATE_LAVA, valid: true }
+    } else {
+        FluidStatus { level: 63, fluid: STATE_WATER, valid: true }
+    }
+}
+
+priv fn grid_x(bx: i32) -> i32 { bx >> 4 }
+priv fn from_grid_x(gx: i32, off: i32) -> i32 { (gx << 4) + off }
+priv fn grid_y(by: i32) -> i32 { crimson.wg_noise.floor_div(by, 12) }
+priv fn from_grid_y(gy: i32, off: i32) -> i32 { gy * 12 + off }
+priv fn grid_z(bz: i32) -> i32 { bz >> 4 }
+priv fn from_grid_z(gz: i32, off: i32) -> i32 { (gz << 4) + off }
+
+priv fn similarity(d1: i32, d2: i32) -> f64 {
+    1.0 - (d2 - d1).to_f64() / 25.0
+}
+
+priv fn map_f64(v: f64, fmin: f64, fmax: f64, tmin: f64, tmax: f64) -> f64 {
+    let t = (v - fmin) / (fmax - fmin)
+    tmin + t * (tmax - tmin)
+}
+
+priv fn clamped_map_f64(v: f64, fmin: f64, fmax: f64, tmin: f64, tmax: f64) -> f64 {
+    let t = (v - fmin) / (fmax - fmin)
+    if t < 0.0 { tmin } else if t > 1.0 { tmax } else { tmin + t * (tmax - tmin) }
+}
+
+priv fn quantize(v: f64, res: i32) -> i32 {
+    crimson.wg_noise.floor_f64(v / res.to_f64()) * res
+}
+
+// Fast open-addressed hash table for surfaceLevelCache: key = pack(qx, qz) -> i32
+struct SurfCache {
+    pub keys: Vec<u64>,
+    pub vals: Vec<i32>,
+    pub used: Vec<bool>,
+    pub mask: u64,
+}
+
+priv fn SurfCache.new() -> SurfCache {
+    let cap: u64 = 1024
+    let keys: Vec<u64> = Vec.new()
+    let vals: Vec<i32> = Vec.new()
+    let used: Vec<bool> = Vec.new()
+    for _ in 0..cap {
+        keys.push(0u64)
+        vals.push(0)
+        used.push(false)
+    }
+    SurfCache { keys: keys, vals: vals, used: used, mask: cap - 1 }
+}
+
+@overflow(wrap)
+priv fn pack_xz(x: i32, z: i32) -> u64 {
+    (x.to_u32().to_u64()) | ((z.to_u32().to_u64()) << 32u64)
+}
+
+@overflow(wrap)
+priv fn hash_u64(k: u64) -> u64 {
+    let x = (k ^ (k >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let y = (x ^ (x >> 27u64)) * 0x94d049bb133111ebu64
+    y ^ (y >> 31u64)
+}
+
+priv fn SurfCache.get(c: SurfCache, k: u64) -> i32 {
+    let idx = hash_u64(k) & c.mask
+    loop {
+        if !c.used[idx] { return -2147483647 - 1 }
+        if c.keys[idx] == k { return c.vals[idx] }
+        idx = (idx + 1) & c.mask
+    }
+}
+
+priv fn SurfCache.put(mut c: SurfCache, k: u64, v: i32) {
+    let idx = hash_u64(k) & c.mask
+    loop {
+        if !c.used[idx] || c.keys[idx] == k {
+            c.used[idx] = true
+            c.keys[idx] = k
+            c.vals[idx] = v
+            return
+        }
+        idx = (idx + 1) & c.mask
+    }
+}
+
+// Exact MC 26.4.1 regional aquifer solver for Overworld
+pub struct OverworldAquifer {
+    pub rng_factory: crimson.random.Positional,
+    pub min_gx: i32,
+    pub min_gy: i32,
+    pub min_gz: i32,
+    pub size_gx: i32,
+    pub size_gz: i32,
+    pub skip_above_y: i32,
+    pub should_schedule_fluid_update: bool,
+    pub loc_x: Vec<i32>,
+    pub loc_y: Vec<i32>,
+    pub loc_z: Vec<i32>,
+    pub loc_set: Vec<bool>,
+    pub status_cache: Vec<FluidStatus>,
+    pub surf_cache: SurfCache,
+}
+
+pub fn OverworldAquifer.new(
+    st: crimson.wg_density.OverworldState,
+    mut cache: crimson.wg_density.OverworldCache,
+    vol: crimson.wg_noise.DensityVolume,
+) -> OverworldAquifer {
+    let root = crimson.random.XoroshiroRandomSource.new(st.seed)
+    let pos = root.fork_positional()
+    let aq_rng = pos.named("minecraft:aquifer")
+    let rng_factory = aq_rng.fork_positional()
+
+    let min_gx = grid_x(vol.min_x - 5)
+    let max_gx = grid_x(vol.max_block_x() - 5) + 1
+    let size_gx = max_gx - min_gx + 1
+    let min_gy = grid_y(vol.min_y + 1) - 1
+    let max_gy = grid_y(vol.max_block_y() + 1) + 1
+    let size_gy = max_gy - min_gy + 1
+    let min_gz = grid_z(vol.min_z - 5)
+    let max_gz = grid_z(vol.max_block_z() - 5) + 1
+    let size_gz = max_gz - min_gz + 1
+
+    let total = (size_gx * size_gy * size_gz).to_u64()
+    let loc_x: Vec<i32> = Vec.new()
+    let loc_y: Vec<i32> = Vec.new()
+    let loc_z: Vec<i32> = Vec.new()
+    let loc_set: Vec<bool> = Vec.new()
+    let status_cache: Vec<FluidStatus> = Vec.new()
+    for _ in 0..total {
+        loc_x.push(0)
+        loc_y.push(0)
+        loc_z.push(0)
+        loc_set.push(false)
+        status_cache.push(FluidStatus { level: 0, fluid: STATE_AIR, valid: false })
+    }
+
+    let surf_cache = SurfCache.new()
+    // Precompute maxSurfaceLevel over [fromGridX(minGx, 0)..fromGridX(maxGx, 9)] at quart step 4
+    let min_bx = from_grid_x(min_gx, 0)
+    let max_bx = from_grid_x(max_gx, 9)
+    let min_bz = from_grid_z(min_gz, 0)
+    let max_bz = from_grid_z(max_gz, 9)
+    let min_qx = min_bx >> 2
+    let max_qx = max_bx >> 2
+    let min_qz = min_bz >> 2
+    let max_qz = max_bz >> 2
+    let sv = crimson.wg_noise.DensityVolume {
+        sx: max_qx - min_qx + 1,
+        sy: 1,
+        sz: max_qz - min_qz + 1,
+        min_x: min_qx << 2,
+        min_y: 0,
+        min_z: min_qz << 2,
+        step_x: 4,
+        step_y: 1,
+        step_z: 4,
+    }
+    let sbuf: Vec<f32> = Vec.new()
+    crimson.wg_density.overworld_aq_surface_level_vol(st, mut cache, mut sbuf, sv)
+    let max_y = -2147483647 - 1
+    for ix in 0..sv.sx {
+        for iz in 0..sv.sz {
+            let sl = crimson.wg_noise.floor_f32(sbuf[sv.index(ix, 0, iz)])
+            surf_cache.put(pack_xz(sv.block_x(ix), sv.block_z(iz)), sl)
+            if sl > max_y { max_y = sl }
+        }
+    }
+    let max_adj = max_y + 8
+    let skip_grid_y = grid_y(max_adj + 12) + 1
+    let skip_above_y = from_grid_y(skip_grid_y, 11) - 1
+
+    OverworldAquifer {
+        rng_factory: rng_factory,
+        min_gx: min_gx, min_gy: min_gy, min_gz: min_gz,
+        size_gx: size_gx, size_gz: size_gz,
+        skip_above_y: skip_above_y,
+        should_schedule_fluid_update: false,
+        loc_x: loc_x, loc_y: loc_y, loc_z: loc_z, loc_set: loc_set,
+        status_cache: status_cache,
+        surf_cache: surf_cache,
+    }
+}
+
+priv fn OverworldAquifer.grid_index(aq: OverworldAquifer, gx: i32, gy: i32, gz: i32) -> u64 {
+    let x = gx - aq.min_gx
+    let y = gy - aq.min_gy
+    let z = gz - aq.min_gz
+    ((y * aq.size_gz + z) * aq.size_gx + x).to_u64()
+}
+
+priv fn OverworldAquifer.surface_level(
+    mut aq: OverworldAquifer,
+    st: crimson.wg_density.OverworldState,
+    mut cache: crimson.wg_density.OverworldCache,
+    bx: i32, bz: i32,
+) -> i32 {
+    let qx = (bx >> 2) << 2
+    let qz = (bz >> 2) << 2
+    let key = pack_xz(qx, qz)
+    let hit = aq.surf_cache.get(key)
+    if hit != -2147483647 - 1 { return hit }
+    let v = crimson.wg_noise.floor_f32(crimson.wg_density.overworld_aq_surface_level_val(st, mut cache, qx, 0, qz))
+    aq.surf_cache.put(key, v)
+    v
+}
+
+priv fn OverworldAquifer.compute_fluid(
+    mut aq: OverworldAquifer,
+    st: crimson.wg_density.OverworldState,
+    mut cache: crimson.wg_density.OverworldCache,
+    x: i32, y: i32, z: i32,
+) -> FluidStatus {
+    let global_fluid = global_fluid_overworld(y)
+    let lowest_surf = 2147483647
+    let top_cell = y + 12
+    let bot_cell = y - 12
+    let center_under_global = false
+
+    for oi in 0..13u64 {
+        let ox = SURF_OFF_X[oi]
+        let oz = SURF_OFF_Z[oi]
+        let sx = x + (ox << 4)
+        let sz = z + (oz << 4)
+        let sl = aq.surface_level(st, mut cache, sx, sz)
+        let adj = sl + 8
+        let is_start = ox == 0 && oz == 0
+        if is_start && bot_cell > adj {
+            return global_fluid
+        }
+        let pokes_above = top_cell > adj
+        if pokes_above || is_start {
+            let gf_surf = global_fluid_overworld(adj)
+            if gf_surf.at(adj) != STATE_AIR {
+                if is_start { center_under_global = true }
+                if pokes_above { return gf_surf }
+            }
+        }
+        if sl < lowest_surf { lowest_surf = sl }
+    }
+
+    // computeSurfaceLevel
+    let part_flood = -1.0
+    let full_flood = -1.0
+    let excl = crimson.wg_density.overworld_aq_exclusion_val(st, mut cache, x, y, z)
+    if excl <= 0.0f32 {
+        let dist_below = (lowest_surf + 8) - y
+        let flood_factor = if center_under_global {
+            clamped_map_f64(dist_below.to_f64(), 0.0, 64.0, 1.0, 0.0)
+        } else {
+            0.0
+        }
+        let raw_fn = crimson.wg_density.overworld_aq_fluid_level_floodedness_val(st, mut cache, x, y, z).to_f64()
+        let flood_noise = if raw_fn < -1.0 { -1.0 } else if raw_fn > 1.0 { 1.0 } else { raw_fn }
+        let full_thr = map_f64(flood_factor, 1.0, 0.0, -0.3, 0.8)
+        let part_thr = map_f64(flood_factor, 1.0, 0.0, -0.8, 0.4)
+        part_flood = flood_noise - part_thr
+        full_flood = flood_noise - full_thr
+    }
+
+    let fluid_level = if full_flood > 0.0 {
+        global_fluid.level
+    } else if part_flood > 0.0 {
+        let fcx = crimson.wg_noise.floor_div(x, 16)
+        let fcy = crimson.wg_noise.floor_div(y, 40)
+        let fcz = crimson.wg_noise.floor_div(z, 16)
+        let mid_y = fcy * 40 + 20
+        let spread = (crimson.wg_density.overworld_aq_fluid_level_spread_val(st, mut cache, fcx, fcy, fcz) * 10.0f32).to_f64()
+        let target_y = mid_y + quantize(spread, 3)
+        if lowest_surf < target_y { lowest_surf } else { target_y }
+    } else {
+        WAY_BELOW_MIN_Y
+    }
+
+    // computeFluidType
+    let fluid_type = global_fluid.fluid
+    if fluid_level <= -10 && fluid_level != WAY_BELOW_MIN_Y && global_fluid.fluid != STATE_LAVA {
+        let lcx = crimson.wg_noise.floor_div(x, 64)
+        let lcy = crimson.wg_noise.floor_div(y, 40)
+        let lcz = crimson.wg_noise.floor_div(z, 64)
+        let lv = crimson.wg_density.overworld_aq_lava_val(st, mut cache, lcx, lcy, lcz).to_f64()
+        let alv = if lv < 0.0 { -lv } else { lv }
+        if alv > 0.3 { fluid_type = STATE_LAVA }
+    }
+
+    FluidStatus { level: fluid_level, fluid: fluid_type, valid: true }
+}
+
+priv fn OverworldAquifer.get_status(
+    mut aq: OverworldAquifer,
+    st: crimson.wg_density.OverworldState,
+    mut cache: crimson.wg_density.OverworldCache,
+    idx: u64,
+) -> FluidStatus {
+    if aq.status_cache[idx].valid {
+        return aq.status_cache[idx]
+    }
+    let lx = aq.loc_x[idx]
+    let ly = aq.loc_y[idx]
+    let lz = aq.loc_z[idx]
+    let s = aq.compute_fluid(st, mut cache, lx, ly, lz)
+    aq.status_cache[idx] = s
+    s
+}
+
+priv fn calc_pressure(
+    st: crimson.wg_density.OverworldState,
+    mut cache: crimson.wg_density.OverworldCache,
+    bx: i32, by: i32, bz: i32,
+    mut has_bn: bool,
+    mut bn_val: f64,
+    s1: FluidStatus,
+    s2: FluidStatus,
+) -> f64 {
+    let t1 = s1.at(by)
+    let t2 = s2.at(by)
+    if (t1 == STATE_LAVA && t2 == STATE_WATER) || (t1 == STATE_WATER && t2 == STATE_LAVA) {
+        return 2.0
+    }
+    let diff = s1.level - s2.level
+    let ydiff = if diff < 0 { -diff } else { diff }
+    if ydiff == 0 { return 0.0 }
+    let avg_y = 0.5 * (s1.level + s2.level).to_f64()
+    let above_avg = by.to_f64() + 0.5 - avg_y
+    let base_v = ydiff.to_f64() / 2.0
+    let abs_above = if above_avg < 0.0 { -above_avg } else { above_avg }
+    let dist_mid = base_v - abs_above
+    let grad = if above_avg > 0.0 {
+        if dist_mid > 0.0 { dist_mid / 1.5 } else { dist_mid / 2.5 }
+    } else {
+        let cp = 3.0 + dist_mid
+        if cp > 0.0 { cp / 3.0 } else { cp / 10.0 }
+    }
+    let nv = if grad >= -2.0 && grad <= 2.0 {
+        if !has_bn {
+            bn_val = crimson.wg_density.overworld_aq_barrier_val(st, mut cache, bx, by, bz).to_f64()
+            has_bn = true
+        }
+        bn_val
+    } else {
+        0.0
+    }
+    2.0 * (nv + grad)
+}
+
+pub fn OverworldAquifer.compute_substance(
+    mut aq: OverworldAquifer,
+    st: crimson.wg_density.OverworldState,
+    mut cache: crimson.wg_density.OverworldCache,
+    bx: i32, by: i32, bz: i32,
+    density: f64,
+) -> u16 {
+    if density > 0.0 {
+        aq.should_schedule_fluid_update = false
+        return STATE_SOLID
+    }
+    let gf = global_fluid_overworld(by)
+    if by > aq.skip_above_y {
+        aq.should_schedule_fluid_update = false
+        return gf.at(by)
+    }
+    if gf.at(by) == STATE_LAVA {
+        aq.should_schedule_fluid_update = false
+        return STATE_LAVA
+    }
+
+    let xa = grid_x(bx - 5)
+    let ya = grid_y(by + 1)
+    let za = grid_z(bz - 5)
+    let d1: i32 = 2147483647
+    let d2: i32 = 2147483647
+    let d3: i32 = 2147483647
+    let d4: i32 = 2147483647
+    let i1 = 0u64
+    let i2 = 0u64
+    let i3 = 0u64
+    let i4 = 0u64
+
+    let x1: i32 = 0
+    while x1 <= 1 {
+        let y1: i32 = -1
+        while y1 <= 1 {
+            let z1: i32 = 0
+            while z1 <= 1 {
+                let gx = xa + x1
+                let gy = ya + y1
+                let gz = za + z1
+                let idx = aq.grid_index(gx, gy, gz)
+                if !aq.loc_set[idx] {
+                    let r = aq.rng_factory.at(gx, gy, gz)
+                    aq.loc_x[idx] = from_grid_x(gx, r.bounded(10).to_i32())
+                    aq.loc_y[idx] = from_grid_y(gy, r.bounded(9).to_i32())
+                    aq.loc_z[idx] = from_grid_z(gz, r.bounded(10).to_i32())
+                    aq.loc_set[idx] = true
+                }
+                let dx = aq.loc_x[idx] - bx
+                let dy = aq.loc_y[idx] - by
+                let dz = aq.loc_z[idx] - bz
+                let nd = dx * dx + dy * dy + dz * dz
+                if d1 >= nd {
+                    i4 = i3; i3 = i2; i2 = i1; i1 = idx
+                    d4 = d3; d3 = d2; d2 = d1; d1 = nd
+                } else if d2 >= nd {
+                    i4 = i3; i3 = i2; i2 = idx
+                    d4 = d3; d3 = d2; d2 = nd
+                } else if d3 >= nd {
+                    i4 = i3; i3 = idx
+                    d4 = d3; d3 = nd
+                } else if d4 >= nd {
+                    i4 = idx
+                    d4 = nd
+                }
+                z1 += 1
+            }
+            y1 += 1
+        }
+        x1 += 1
+    }
+
+    let s1 = aq.get_status(st, mut cache, i1)
+    let sim12 = similarity(d1, d2)
+    let fluid_state = s1.at(by)
+    if sim12 <= 0.0 {
+        if sim12 >= FLOWING_UPDATE_SIMILARITY {
+            let s2 = aq.get_status(st, mut cache, i2)
+            aq.should_schedule_fluid_update = !s1.eq(s2)
+        } else {
+            aq.should_schedule_fluid_update = false
+        }
+        return fluid_state
+    }
+    if fluid_state == STATE_WATER && global_fluid_overworld(by - 1).at(by - 1) == STATE_LAVA {
+        aq.should_schedule_fluid_update = true
+        return fluid_state
+    }
+
+    let has_bn = false
+    let bn_val = 0.0
+    let s2 = aq.get_status(st, mut cache, i2)
+    let b12 = sim12 * calc_pressure(st, mut cache, bx, by, bz, mut has_bn, mut bn_val, s1, s2)
+    if density + b12 > 0.0 {
+        aq.should_schedule_fluid_update = false
+        return STATE_SOLID
+    }
+    let s3 = aq.get_status(st, mut cache, i3)
+    let sim13 = similarity(d1, d3)
+    if sim13 > 0.0 {
+        let b13 = sim12 * sim13 * calc_pressure(st, mut cache, bx, by, bz, mut has_bn, mut bn_val, s1, s3)
+        if density + b13 > 0.0 {
+            aq.should_schedule_fluid_update = false
+            return STATE_SOLID
+        }
+    }
+    let sim23 = similarity(d2, d3)
+    if sim23 > 0.0 {
+        let b23 = sim12 * sim23 * calc_pressure(st, mut cache, bx, by, bz, mut has_bn, mut bn_val, s2, s3)
+        if density + b23 > 0.0 {
+            aq.should_schedule_fluid_update = false
+            return STATE_SOLID
+        }
+    }
+
+    let mf12 = !s1.eq(s2)
+    let mf23 = sim23 >= FLOWING_UPDATE_SIMILARITY && !s2.eq(s3)
+    let mf13 = sim13 >= FLOWING_UPDATE_SIMILARITY && !s1.eq(s3)
+    if !mf12 && !mf23 && !mf13 {
+        aq.should_schedule_fluid_update = sim13 >= FLOWING_UPDATE_SIMILARITY &&
+            similarity(d1, d4) >= FLOWING_UPDATE_SIMILARITY &&
+            !s1.eq(aq.get_status(st, mut cache, i4))
+    } else {
+        aq.should_schedule_fluid_update = true
+    }
+    fluid_state
+}
+
+// Disabled aquifer for Nether & End
+pub fn compute_substance_nether(by: i32, density: f64) -> u16 {
+    if density > 0.0 { STATE_SOLID } else if by < 32 { STATE_LAVA } else { STATE_AIR }
+}
+
+pub fn compute_substance_end(density: f64) -> u16 {
+    if density > 0.0 { STATE_SOLID } else { STATE_AIR }
+}

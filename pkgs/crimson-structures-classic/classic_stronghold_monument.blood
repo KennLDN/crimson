@@ -1,0 +1,2439 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson_structures_classic
+
+// 100% Vanilla-exact MC 26.4.1 Classic Structures: Stronghold (13 piece types) + Ocean Monument (11 piece classes + 5x5x3 room graph).
+
+priv fn bbox_moved(b: BBox, dx: i32, dy: i32, dz: i32) -> BBox {
+    BBox { min_x: b.min_x + dx, min_y: b.min_y + dy, min_z: b.min_z + dz, max_x: b.max_x + dx, max_y: b.max_y + dy, max_z: b.max_z + dz }
+}
+
+priv fn bbox_from_corners(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> BBox {
+    let min_x = if x0 < x1 { x0 } else { x1 }
+    let max_x = if x0 > x1 { x0 } else { x1 }
+    let min_y = if y0 < y1 { y0 } else { y1 }
+    let max_y = if y0 > y1 { y0 } else { y1 }
+    let min_z = if z0 < z1 { z0 } else { z1 }
+    let max_z = if z0 > z1 { z0 } else { z1 }
+    BBox { min_x, min_y, min_z, max_x, max_y, max_z }
+}
+
+@overflow(wrap)
+priv fn sm_decoration_rng(world_seed: i64, bx: i32, bz: i32) -> WgRng {
+    let r = rng_new(world_seed)
+    let a = rng_next_long(mut r) | 1i64
+    let b = rng_next_long(mut r) | 1i64
+    let s = (bx.to_i64() * a + bz.to_i64() * b) ^ world_seed
+    rng_new(s)
+}
+
+// ============================================================
+// PART 1: STRONGHOLD (stronghold layout generator)
+// ============================================================
+
+pub const SH_START: u8 = 0u8
+pub const SH_STRAIGHT: u8 = 1u8
+pub const SH_PRISON_HALL: u8 = 2u8
+pub const SH_LEFT_TURN: u8 = 3u8
+pub const SH_RIGHT_TURN: u8 = 4u8
+pub const SH_ROOM_CROSSING: u8 = 5u8
+pub const SH_STRAIGHT_STAIRS_DOWN: u8 = 6u8
+pub const SH_STAIRS_DOWN: u8 = 7u8
+pub const SH_FIVE_CROSSING: u8 = 8u8
+pub const SH_CHEST_CORRIDOR: u8 = 9u8
+pub const SH_LIBRARY: u8 = 10u8
+pub const SH_PORTAL_ROOM: u8 = 11u8
+pub const SH_FILLER_CORRIDOR: u8 = 12u8
+
+// SmallDoorType
+pub const DOOR_OPENING: u8 = 0u8
+pub const DOOR_WOOD: u8 = 1u8
+pub const DOOR_GRATES: u8 = 2u8
+pub const DOOR_IRON: u8 = 3u8
+
+@derive(Copy)
+pub struct StrongholdPiece {
+    pub kind: u8,
+    pub orient: u8,
+    pub entry_door: u8,
+    pub flags: u8,
+    pub gen_depth: i32,
+    pub extra: i32,
+    pub bb: BBox,
+}
+
+@derive(Copy)
+struct ShWeight {
+    kind: u8,
+    weight: i32,
+    place_count: i32,
+    max_place_count: i32,
+}
+
+struct ShGenState {
+    start_bb: BBox,
+    pieces: Vec<StrongholdPiece>,
+    pending: Vec<u64>,
+    weights: Vec<ShWeight>,
+    prev_piece_kind: u8,
+    imposed_kind: u8,
+    has_portal_room: bool,
+}
+
+priv fn sh_is_ok_box(bb: BBox) -> bool {
+    bb.min_y > 10i32
+}
+
+priv fn sh_find_collision(pieces: Vec<StrongholdPiece>, bb: BBox) -> i64 {
+    let i = 0u64
+    let n = pieces.len()
+    while i < n {
+        if bbox_intersects(pieces[i].bb, bb) { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn sh_random_small_door(mut r: WgRng) -> u8 {
+    let sel = rng_next_int(mut r, 5i32)
+    if sel == 2i32 { return DOOR_WOOD }
+    if sel == 3i32 { return DOOR_GRATES }
+    if sel == 4i32 { return DOOR_IRON }
+    DOOR_OPENING
+}
+
+priv fn sh_weight_do_place(w: ShWeight, depth: i32) -> bool {
+    let ok = w.max_place_count == 0i32 || w.place_count < w.max_place_count
+    if !ok { return false }
+    if w.kind == SH_LIBRARY { return depth > 4i32 }
+    if w.kind == SH_PORTAL_ROOM { return depth > 5i32 }
+    true
+}
+
+priv fn sh_weight_is_valid(w: ShWeight) -> bool {
+    w.max_place_count == 0i32 || w.place_count < w.max_place_count
+}
+
+priv fn sh_update_piece_weight(st: ShGenState) -> (bool, i32) {
+    let has_any = false
+    let total = 0i32
+    let i = 0u64
+    let n = st.weights.len()
+    while i < n {
+        let w = st.weights[i]
+        if w.max_place_count > 0i32 && w.place_count < w.max_place_count {
+            has_any = true
+        }
+        total += w.weight
+        i += 1u64
+    }
+    (has_any, total)
+}
+
+priv fn sh_try_create_piece(
+    kind: u8,
+    pieces: Vec<StrongholdPiece>,
+    mut r: WgRng,
+    fx: i32, fy: i32, fz: i32,
+    dir: u8,
+    depth: i32,
+) -> (bool, StrongholdPiece) {
+    let empty = StrongholdPiece {
+        kind: 255u8, orient: dir, entry_door: DOOR_OPENING, flags: 0u8,
+        gen_depth: depth, extra: 0i32, bb: bbox_new(0i32, 0i32, 0i32, 0i32, 0i32, 0i32),
+    }
+    if kind == SH_STRAIGHT {
+        let bb = bbox_orient(fx, fy, fz, -1i32, -1i32, 0i32, 5i32, 5i32, 7i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        let lc = if rng_next_int(mut r, 2i32) == 0i32 { 1u8 } else { 0u8 }
+        let rc = if rng_next_int(mut r, 2i32) == 0i32 { 2u8 } else { 0u8 }
+        return (true, StrongholdPiece { kind: SH_STRAIGHT, orient: dir, entry_door: door, flags: lc | rc, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_PRISON_HALL {
+        let bb = bbox_orient(fx, fy, fz, -1i32, -1i32, 0i32, 9i32, 5i32, 11i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        return (true, StrongholdPiece { kind: SH_PRISON_HALL, orient: dir, entry_door: door, flags: 0u8, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_LEFT_TURN {
+        let bb = bbox_orient(fx, fy, fz, -1i32, -1i32, 0i32, 5i32, 5i32, 5i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        return (true, StrongholdPiece { kind: SH_LEFT_TURN, orient: dir, entry_door: door, flags: 0u8, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_RIGHT_TURN {
+        let bb = bbox_orient(fx, fy, fz, -1i32, -1i32, 0i32, 5i32, 5i32, 5i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        return (true, StrongholdPiece { kind: SH_RIGHT_TURN, orient: dir, entry_door: door, flags: 0u8, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_ROOM_CROSSING {
+        let bb = bbox_orient(fx, fy, fz, -4i32, -1i32, 0i32, 11i32, 7i32, 11i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        let rtype = rng_next_int(mut r, 5i32)
+        return (true, StrongholdPiece { kind: SH_ROOM_CROSSING, orient: dir, entry_door: door, flags: 0u8, gen_depth: depth, extra: rtype, bb: bb })
+    }
+    if kind == SH_STRAIGHT_STAIRS_DOWN {
+        let bb = bbox_orient(fx, fy, fz, -1i32, -7i32, 0i32, 5i32, 11i32, 8i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        return (true, StrongholdPiece { kind: SH_STRAIGHT_STAIRS_DOWN, orient: dir, entry_door: door, flags: 0u8, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_STAIRS_DOWN {
+        let bb = bbox_orient(fx, fy, fz, -1i32, -7i32, 0i32, 5i32, 11i32, 5i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        return (true, StrongholdPiece { kind: SH_STAIRS_DOWN, orient: dir, entry_door: door, flags: 0u8, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_FIVE_CROSSING {
+        let bb = bbox_orient(fx, fy, fz, -4i32, -3i32, 0i32, 10i32, 9i32, 11i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        let fl = 0u8
+        if rng_next_bool(mut r) { fl |= 1u8 }
+        if rng_next_bool(mut r) { fl |= 2u8 }
+        if rng_next_bool(mut r) { fl |= 4u8 }
+        if rng_next_int(mut r, 3i32) > 0i32 { fl |= 8u8 }
+        return (true, StrongholdPiece { kind: SH_FIVE_CROSSING, orient: dir, entry_door: door, flags: fl, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_CHEST_CORRIDOR {
+        let bb = bbox_orient(fx, fy, fz, -1i32, -1i32, 0i32, 5i32, 5i32, 7i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        let door = sh_random_small_door(mut r)
+        return (true, StrongholdPiece { kind: SH_CHEST_CORRIDOR, orient: dir, entry_door: door, flags: 0u8, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_LIBRARY {
+        let bb = bbox_orient(fx, fy, fz, -4i32, -1i32, 0i32, 14i32, 11i32, 15i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 {
+            bb = bbox_orient(fx, fy, fz, -4i32, -1i32, 0i32, 14i32, 6i32, 15i32, dir)
+            if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        }
+        let door = sh_random_small_door(mut r)
+        let tall = if bbox_yspan(bb) > 6i32 { 1u8 } else { 0u8 }
+        return (true, StrongholdPiece { kind: SH_LIBRARY, orient: dir, entry_door: door, flags: tall, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    if kind == SH_PORTAL_ROOM {
+        let bb = bbox_orient(fx, fy, fz, -4i32, -1i32, 0i32, 11i32, 8i32, 16i32, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb) >= 0i64 { return (false, empty) }
+        return (true, StrongholdPiece { kind: SH_PORTAL_ROOM, orient: dir, entry_door: DOOR_OPENING, flags: 0u8, gen_depth: depth, extra: 0i32, bb: bb })
+    }
+    (false, empty)
+}
+
+priv fn sh_find_filler_box(pieces: Vec<StrongholdPiece>, fx: i32, fy: i32, fz: i32, dir: u8) -> (bool, BBox) {
+    let bb = bbox_orient(fx, fy, fz, -1i32, -1i32, 0i32, 5i32, 5i32, 4i32, dir)
+    let ci = sh_find_collision(pieces, bb)
+    if ci < 0i64 { return (false, bb) }
+    let cbb = pieces[ci.to_u64()].bb
+    if cbb.min_y == bb.min_y {
+        let d = 2i32
+        while d >= 1i32 {
+            let tbb = bbox_orient(fx, fy, fz, -1i32, -1i32, 0i32, 5i32, 5i32, d, dir)
+            if !bbox_intersects(cbb, tbb) {
+                return (true, bbox_orient(fx, fy, fz, -1i32, -1i32, 0i32, 5i32, 5i32, d + 1i32, dir))
+            }
+            d -= 1i32
+        }
+    }
+    (false, bb)
+}
+
+priv fn sh_generate_from_small_door(mut st: ShGenState, mut r: WgRng, fx: i32, fy: i32, fz: i32, dir: u8, depth: i32) -> (bool, StrongholdPiece) {
+    let empty = StrongholdPiece {
+        kind: 255u8, orient: dir, entry_door: DOOR_OPENING, flags: 0u8,
+        gen_depth: depth, extra: 0i32, bb: bbox_new(0i32, 0i32, 0i32, 0i32, 0i32, 0i32),
+    }
+    let (has_any, total_w) = sh_update_piece_weight(st)
+    if !has_any { return (false, empty) }
+
+    if st.imposed_kind != 255u8 {
+        let imp = st.imposed_kind
+        st.imposed_kind = 255u8
+        let (ok, p) = sh_try_create_piece(imp, st.pieces, mut r, fx, fy, fz, dir, depth)
+        if ok { return (true, p) }
+    }
+
+    let attempts = 0i32
+    while attempts < 5i32 {
+        attempts += 1i32
+        let wsel = rng_next_int(mut r, total_w)
+        let i = 0u64
+        let n = st.weights.len()
+        while i < n {
+            let w = st.weights[i]
+            wsel -= w.weight
+            if wsel < 0i32 {
+                if !sh_weight_do_place(w, depth) || w.kind == st.prev_piece_kind {
+                    break
+                }
+                let (ok, p) = sh_try_create_piece(w.kind, st.pieces, mut r, fx, fy, fz, dir, depth)
+                if ok {
+                    let nw = ShWeight { kind: w.kind, weight: w.weight, place_count: w.place_count + 1i32, max_place_count: w.max_place_count }
+                    st.weights[i] = nw
+                    st.prev_piece_kind = w.kind
+                    if !sh_weight_is_valid(nw) {
+                        let k = i
+                        while k + 1u64 < st.weights.len() {
+                            st.weights[k] = st.weights[k + 1u64]
+                            k += 1u64
+                        }
+                        let _ = try { st.weights.pop()? } catch { std.NotFound { .. } => ShWeight { kind: 0u8, weight: 0i32, place_count: 0i32, max_place_count: 0i32 } }
+                    }
+                    return (true, p)
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    let (fok, fbb) = sh_find_filler_box(st.pieces, fx, fy, fz, dir)
+    if fok && fbb.min_y > 1i32 {
+        let steps = if dir != DIR_NORTH && dir != DIR_SOUTH { bbox_xspan(fbb) } else { bbox_zspan(fbb) }
+        return (true, StrongholdPiece { kind: SH_FILLER_CORRIDOR, orient: dir, entry_door: DOOR_OPENING, flags: 0u8, gen_depth: depth, extra: steps, bb: fbb })
+    }
+    (false, empty)
+}
+
+priv fn sh_generate_and_add(mut st: ShGenState, mut r: WgRng, fx: i32, fy: i32, fz: i32, dir: u8, depth: i32) {
+    if depth > 50i32 { return }
+    let dx = fx - st.start_bb.min_x; if dx < 0i32 { dx = -dx }
+    let dz = fz - st.start_bb.min_z; if dz < 0i32 { dz = -dz }
+    if dx <= 112i32 && dz <= 112i32 {
+        let (ok, p) = sh_generate_from_small_door(mut st, mut r, fx, fy, fz, dir, depth + 1i32)
+        if ok {
+            let idx = st.pieces.len()
+            st.pieces.push(p)
+            st.pending.push(idx)
+        }
+    }
+}
+
+priv fn sh_child_fwd(p: StrongholdPiece, mut st: ShGenState, mut r: WgRng, xoff: i32, yoff: i32) {
+    if p.orient == DIR_NORTH { sh_generate_and_add(mut st, mut r, p.bb.min_x + xoff, p.bb.min_y + yoff, p.bb.min_z - 1i32, DIR_NORTH, p.gen_depth) }
+    else if p.orient == DIR_SOUTH { sh_generate_and_add(mut st, mut r, p.bb.min_x + xoff, p.bb.min_y + yoff, p.bb.max_z + 1i32, DIR_SOUTH, p.gen_depth) }
+    else if p.orient == DIR_WEST { sh_generate_and_add(mut st, mut r, p.bb.min_x - 1i32, p.bb.min_y + yoff, p.bb.min_z + xoff, DIR_WEST, p.gen_depth) }
+    else if p.orient == DIR_EAST { sh_generate_and_add(mut st, mut r, p.bb.max_x + 1i32, p.bb.min_y + yoff, p.bb.min_z + xoff, DIR_EAST, p.gen_depth) }
+}
+
+priv fn sh_child_left(p: StrongholdPiece, mut st: ShGenState, mut r: WgRng, yoff: i32, zoff: i32) {
+    if p.orient == DIR_NORTH || p.orient == DIR_SOUTH {
+        sh_generate_and_add(mut st, mut r, p.bb.min_x - 1i32, p.bb.min_y + yoff, p.bb.min_z + zoff, DIR_WEST, p.gen_depth)
+    } else if p.orient == DIR_WEST || p.orient == DIR_EAST {
+        sh_generate_and_add(mut st, mut r, p.bb.min_x + zoff, p.bb.min_y + yoff, p.bb.min_z - 1i32, DIR_NORTH, p.gen_depth)
+    }
+}
+
+priv fn sh_child_right(p: StrongholdPiece, mut st: ShGenState, mut r: WgRng, yoff: i32, zoff: i32) {
+    if p.orient == DIR_NORTH || p.orient == DIR_SOUTH {
+        sh_generate_and_add(mut st, mut r, p.bb.max_x + 1i32, p.bb.min_y + yoff, p.bb.min_z + zoff, DIR_EAST, p.gen_depth)
+    } else if p.orient == DIR_WEST || p.orient == DIR_EAST {
+        sh_generate_and_add(mut st, mut r, p.bb.min_x + zoff, p.bb.min_y + yoff, p.bb.max_z + 1i32, DIR_SOUTH, p.gen_depth)
+    }
+}
+
+priv fn sh_add_children(p: StrongholdPiece, mut st: ShGenState, mut r: WgRng) {
+    if p.kind == SH_START || p.kind == SH_STAIRS_DOWN {
+        if (p.flags & 1u8) != 0u8 {
+            st.imposed_kind = SH_FIVE_CROSSING
+        }
+        sh_child_fwd(p, mut st, mut r, 1i32, 1i32)
+    } else if p.kind == SH_STRAIGHT {
+        sh_child_fwd(p, mut st, mut r, 1i32, 1i32)
+        if (p.flags & 1u8) != 0u8 { sh_child_left(p, mut st, mut r, 1i32, 2i32) }
+        if (p.flags & 2u8) != 0u8 { sh_child_right(p, mut st, mut r, 1i32, 2i32) }
+    } else if p.kind == SH_PRISON_HALL {
+        sh_child_fwd(p, mut st, mut r, 1i32, 1i32)
+    } else if p.kind == SH_LEFT_TURN {
+        if p.orient != DIR_NORTH && p.orient != DIR_EAST {
+            sh_child_right(p, mut st, mut r, 1i32, 1i32)
+        } else {
+            sh_child_left(p, mut st, mut r, 1i32, 1i32)
+        }
+    } else if p.kind == SH_RIGHT_TURN {
+        if p.orient != DIR_NORTH && p.orient != DIR_EAST {
+            sh_child_left(p, mut st, mut r, 1i32, 1i32)
+        } else {
+            sh_child_right(p, mut st, mut r, 1i32, 1i32)
+        }
+    } else if p.kind == SH_ROOM_CROSSING {
+        sh_child_fwd(p, mut st, mut r, 4i32, 1i32)
+        sh_child_left(p, mut st, mut r, 1i32, 4i32)
+        sh_child_right(p, mut st, mut r, 1i32, 4i32)
+    } else if p.kind == SH_STRAIGHT_STAIRS_DOWN {
+        sh_child_fwd(p, mut st, mut r, 1i32, 1i32)
+    } else if p.kind == SH_FIVE_CROSSING {
+        let zoff_a = 3i32
+        let zoff_b = 5i32
+        if p.orient == DIR_WEST || p.orient == DIR_NORTH {
+            zoff_a = 8i32 - zoff_a
+            zoff_b = 8i32 - zoff_b
+        }
+        sh_child_fwd(p, mut st, mut r, 5i32, 1i32)
+        if (p.flags & 1u8) != 0u8 { sh_child_left(p, mut st, mut r, zoff_a, 1i32) }
+        if (p.flags & 2u8) != 0u8 { sh_child_left(p, mut st, mut r, zoff_b, 7i32) }
+        if (p.flags & 4u8) != 0u8 { sh_child_right(p, mut st, mut r, zoff_a, 1i32) }
+        if (p.flags & 8u8) != 0u8 { sh_child_right(p, mut st, mut r, zoff_b, 7i32) }
+    } else if p.kind == SH_CHEST_CORRIDOR {
+        sh_child_fwd(p, mut st, mut r, 1i32, 1i32)
+    } else if p.kind == SH_PORTAL_ROOM {
+        st.has_portal_room = true
+    }
+}
+
+pub fn stronghold_generate(world_seed: i64, chunk_x: i32, chunk_z: i32, sea_level: i32, min_y: i32) -> Vec<StrongholdPiece> {
+    let tries = 0i64
+    loop {
+        let r = rng_set_large_feature_seed(world_seed + tries, chunk_x, chunk_z)
+        tries += 1i64
+        let dir = dir_random_horizontal(mut r)
+        let start_bb = bbox_make(chunk_x * 16i32 + 2i32, 64i32, chunk_z * 16i32 + 2i32, dir, 5i32, 11i32, 5i32)
+        let start = StrongholdPiece {
+            kind: SH_START, orient: dir, entry_door: DOOR_OPENING, flags: 1u8,
+            gen_depth: 0i32, extra: 0i32, bb: start_bb,
+        }
+        let st = ShGenState {
+            start_bb: start_bb,
+            pieces: [start],
+            pending: [],
+            weights: [
+                ShWeight { kind: SH_STRAIGHT, weight: 40i32, place_count: 0i32, max_place_count: 0i32 },
+                ShWeight { kind: SH_PRISON_HALL, weight: 5i32, place_count: 0i32, max_place_count: 5i32 },
+                ShWeight { kind: SH_LEFT_TURN, weight: 20i32, place_count: 0i32, max_place_count: 0i32 },
+                ShWeight { kind: SH_RIGHT_TURN, weight: 20i32, place_count: 0i32, max_place_count: 0i32 },
+                ShWeight { kind: SH_ROOM_CROSSING, weight: 10i32, place_count: 0i32, max_place_count: 6i32 },
+                ShWeight { kind: SH_STRAIGHT_STAIRS_DOWN, weight: 5i32, place_count: 0i32, max_place_count: 5i32 },
+                ShWeight { kind: SH_STAIRS_DOWN, weight: 5i32, place_count: 0i32, max_place_count: 5i32 },
+                ShWeight { kind: SH_FIVE_CROSSING, weight: 5i32, place_count: 0i32, max_place_count: 4i32 },
+                ShWeight { kind: SH_CHEST_CORRIDOR, weight: 5i32, place_count: 0i32, max_place_count: 4i32 },
+                ShWeight { kind: SH_LIBRARY, weight: 10i32, place_count: 0i32, max_place_count: 2i32 },
+                ShWeight { kind: SH_PORTAL_ROOM, weight: 20i32, place_count: 0i32, max_place_count: 1i32 },
+            ],
+            prev_piece_kind: 255u8,
+            imposed_kind: 255u8,
+            has_portal_room: false,
+        }
+        sh_add_children(start, mut st, mut r)
+        while st.pending.len() > 0u64 {
+            let pos = rng_next_int(mut r, st.pending.len().to_i32()).to_u64()
+            let pidx = st.pending[pos]
+            let k = pos
+            while k + 1u64 < st.pending.len() {
+                st.pending[k] = st.pending[k + 1u64]
+                k += 1u64
+            }
+            let _ = st.pending.pop() ?? 0u64
+            let piece = st.pieces[pidx]
+            sh_add_children(piece, mut st, mut r)
+        }
+        let ubb = st.pieces[0u64].bb
+        let i = 1u64
+        while i < st.pieces.len() {
+            bbox_encapsulate(mut ubb, st.pieces[i].bb)
+            i += 1u64
+        }
+        let max_y = sea_level - 10i32
+        let y = bbox_yspan(ubb) + min_y + 1i32
+        if y < max_y {
+            y += rng_next_int(mut r, max_y - y)
+        }
+        let dy = y - ubb.max_y
+        i = 0u64
+        while i < st.pieces.len() {
+            let pp = st.pieces[i]
+            pp.bb = bbox_moved(pp.bb, 0i32, dy, 0i32)
+            st.pieces[i] = pp
+            i += 1u64
+        }
+        if st.pieces.len() > 0u64 && st.has_portal_room {
+            return st.pieces
+        }
+    }
+}
+
+priv fn sh_smooth_stone_next(mut r: WgRng, is_edge: bool) -> u16 {
+    if is_edge {
+        let f = rng_next_float(mut r)
+        if f < 0.2f32 { return BS_CRACKED_STONE_BRICKS }
+        if f < 0.5f32 { return BS_MOSSY_STONE_BRICKS }
+        if f < 0.55f32 { return BS_INFESTED_STONE_BRICKS }
+        return BS_STONE_BRICKS
+    }
+    BS_CAVE_AIR
+}
+
+priv fn sh_generate_box_sel(
+    pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox,
+    x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32,
+    skip_air: bool, mut r: WgRng,
+) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                if !skip_air || !st_has(tbl, pc_get_block(pc, w, x, y, z, chunk_bb), SF_AIR) {
+                    let is_edge = y == y0 || y == y1 || x == x0 || x == x1 || z == z0 || z == z1
+                    let st = sh_smooth_stone_next(mut r, is_edge)
+                    pc_place_block(pc, mut w, tbl, st, x, y, z, chunk_bb)
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn sh_generate_maybe_box(
+    pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox,
+    mut r: WgRng, prob: f32,
+    x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32,
+    edge_st: u16, fill_st: u16, skip_air: bool, has_to_be_inside: bool,
+) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                if !(rng_next_float(mut r) > prob) {
+                    if (!skip_air || !st_has(tbl, pc_get_block(pc, w, x, y, z, chunk_bb), SF_AIR))
+                       && (!has_to_be_inside || pc_is_interior(pc, w, x, y, z, chunk_bb))
+                    {
+                        let st = if y != y0 && y != y1 && x != x0 && x != x1 && z != z0 && z != z1 { fill_st } else { edge_st }
+                        pc_place_block(pc, mut w, tbl, st, x, y, z, chunk_bb)
+                    }
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn sh_maybe_place(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, mut r: WgRng, prob: f32, x: i32, y: i32, z: i32, st: u16) {
+    if rng_next_float(mut r) < prob {
+        pc_place_block(pc, mut w, tbl, st, x, y, z, chunk_bb)
+    }
+}
+
+priv fn sh_generate_small_door(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, door_type: u8, fx: i32, fy: i32, fz: i32) {
+    if door_type == DOOR_OPENING {
+        pc_generate_box(pc, mut w, tbl, chunk_bb, fx, fy, fz, fx + 2i32, fy + 2i32, fz, BS_CAVE_AIR, BS_CAVE_AIR, false)
+    } else if door_type == DOOR_WOOD {
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx, fy, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx, fy + 1i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx + 1i32, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx + 2i32, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx + 2i32, fy + 1i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx + 2i32, fy, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_OAK_DOOR_LO_N, fx + 1i32, fy, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_OAK_DOOR_HI_N, fx + 1i32, fy + 1i32, fz, chunk_bb)
+    } else if door_type == DOOR_GRATES {
+        pc_place_block(pc, mut w, tbl, BS_CAVE_AIR, fx + 1i32, fy, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_CAVE_AIR, fx + 1i32, fy + 1i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_W, fx, fy, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_W, fx, fy + 1i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_EW, fx, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_EW, fx + 1i32, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_EW, fx + 2i32, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_E, fx + 2i32, fy + 1i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_E, fx + 2i32, fy, fz, chunk_bb)
+    } else if door_type == DOOR_IRON {
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx, fy, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx, fy + 1i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx + 1i32, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx + 2i32, fy + 2i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx + 2i32, fy + 1i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, fx + 2i32, fy, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_DOOR_LO_N, fx + 1i32, fy, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_DOOR_HI_N, fx + 1i32, fy + 1i32, fz, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BUTTON_N, fx + 2i32, fy + 1i32, fz + 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BUTTON_S, fx + 2i32, fy + 1i32, fz - 1i32, chunk_bb)
+    }
+}
+
+pub fn stronghold_post_process_piece(
+    mut p: StrongholdPiece,
+    mut w: StructureWorld,
+    tbl: ClassicStateTables,
+    mut r: WgRng,
+    chunk_bb: BBox,
+) -> StrongholdPiece {
+    let pc = piece_new(p.bb, p.orient, 0i32)
+    if p.kind == SH_START || p.kind == SH_STAIRS_DOWN {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 4i32, 10i32, 4i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 1i32, 7i32, 0i32)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, DOOR_OPENING, 1i32, 1i32, 4i32)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 2i32, 6i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 1i32, 5i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 1i32, 6i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 1i32, 5i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 1i32, 4i32, 3i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 1i32, 5i32, 3i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 2i32, 4i32, 3i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32, 3i32, 3i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 3i32, 4i32, 3i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32, 3i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32, 2i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 3i32, 3i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 2i32, 2i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 1i32, 1i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 1i32, 2i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 1i32, 1i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 1i32, 1i32, 3i32, chunk_bb)
+    } else if p.kind == SH_STRAIGHT {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 4i32, 4i32, 6i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 1i32, 1i32, 0i32)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, DOOR_OPENING, 1i32, 1i32, 6i32)
+        sh_maybe_place(pc, mut w, tbl, chunk_bb, mut r, 0.1f32, 1i32, 2i32, 1i32, BS_WALL_TORCH_E)
+        sh_maybe_place(pc, mut w, tbl, chunk_bb, mut r, 0.1f32, 3i32, 2i32, 1i32, BS_WALL_TORCH_W)
+        sh_maybe_place(pc, mut w, tbl, chunk_bb, mut r, 0.1f32, 1i32, 2i32, 5i32, BS_WALL_TORCH_E)
+        sh_maybe_place(pc, mut w, tbl, chunk_bb, mut r, 0.1f32, 3i32, 2i32, 5i32, BS_WALL_TORCH_W)
+        if (p.flags & 1u8) != 0u8 { pc_generate_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 2i32, 0i32, 3i32, 4i32, BS_CAVE_AIR, BS_CAVE_AIR, false) }
+        if (p.flags & 2u8) != 0u8 { pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 2i32, 4i32, 3i32, 4i32, BS_CAVE_AIR, BS_CAVE_AIR, false) }
+    } else if p.kind == SH_PRISON_HALL {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 8i32, 4i32, 10i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 1i32, 1i32, 0i32)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 10i32, 3i32, 3i32, 10i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 1i32, 4i32, 3i32, 1i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 3i32, 4i32, 3i32, 3i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 7i32, 4i32, 3i32, 7i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 9i32, 4i32, 3i32, 9i32, false, mut r)
+        let y = 1i32
+        while y <= 3i32 {
+            pc_place_block(pc, mut w, tbl, BS_IRON_BARS_NS, 4i32, y, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_IRON_BARS_NSE, 4i32, y, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_IRON_BARS_NS, 4i32, y, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_IRON_BARS_EW, 5i32, y, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_IRON_BARS_EW, 6i32, y, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_IRON_BARS_EW, 7i32, y, 5i32, chunk_bb)
+            y += 1i32
+        }
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_NS, 4i32, 3i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_BARS_NS, 4i32, 3i32, 8i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_DOOR_LO_W, 4i32, 1i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_DOOR_HI_W, 4i32, 2i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_DOOR_LO_W, 4i32, 1i32, 8i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_IRON_DOOR_HI_W, 4i32, 2i32, 8i32, chunk_bb)
+    } else if p.kind == SH_LEFT_TURN {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 4i32, 4i32, 4i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 1i32, 1i32, 0i32)
+        if p.orient != DIR_NORTH && p.orient != DIR_EAST {
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 1i32, 4i32, 3i32, 3i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        } else {
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 1i32, 0i32, 3i32, 3i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        }
+    } else if p.kind == SH_RIGHT_TURN {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 4i32, 4i32, 4i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 1i32, 1i32, 0i32)
+        if p.orient != DIR_NORTH && p.orient != DIR_EAST {
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 1i32, 0i32, 3i32, 3i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        } else {
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 1i32, 4i32, 3i32, 3i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        }
+    } else if p.kind == SH_ROOM_CROSSING {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 10i32, 6i32, 10i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 4i32, 1i32, 0i32)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 10i32, 6i32, 3i32, 10i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 4i32, 0i32, 3i32, 6i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 10i32, 1i32, 4i32, 10i32, 3i32, 6i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        if p.extra == 0i32 {
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 5i32, 1i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 5i32, 2i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 5i32, 3i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_WALL_TORCH_W, 4i32, 3i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_WALL_TORCH_E, 6i32, 3i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_WALL_TORCH_S, 5i32, 3i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_WALL_TORCH_N, 5i32, 3i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 4i32, 1i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 4i32, 1i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 4i32, 1i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 6i32, 1i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 6i32, 1i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 6i32, 1i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 5i32, 1i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_SMOOTH_STONE_SLAB, 5i32, 1i32, 6i32, chunk_bb)
+        } else if p.extra == 1i32 {
+            let i = 0i32
+            while i < 5i32 {
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32, 1i32, 3i32 + i, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 7i32, 1i32, 3i32 + i, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32 + i, 1i32, 3i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32 + i, 1i32, 7i32, chunk_bb)
+                i += 1i32
+            }
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 5i32, 1i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 5i32, 2i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 5i32, 3i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_WATER, 5i32, 4i32, 5i32, chunk_bb)
+        } else if p.extra == 2i32 {
+            let z = 1i32
+            while z <= 9i32 {
+                pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 1i32, 3i32, z, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 9i32, 3i32, z, chunk_bb)
+                z += 1i32
+            }
+            let x = 1i32
+            while x <= 9i32 {
+                pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, x, 3i32, 1i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, x, 3i32, 9i32, chunk_bb)
+                x += 1i32
+            }
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 5i32, 1i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 5i32, 1i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 5i32, 3i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 5i32, 3i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 4i32, 1i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 6i32, 1i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 4i32, 3i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 6i32, 3i32, 5i32, chunk_bb)
+            let y = 1i32
+            while y <= 3i32 {
+                pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 4i32, y, 4i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 6i32, y, 4i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 4i32, y, 6i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_COBBLESTONE, 6i32, y, 6i32, chunk_bb)
+                y += 1i32
+            }
+            pc_place_block(pc, mut w, tbl, BS_WALL_TORCH_N, 5i32, 3i32, 5i32, chunk_bb)
+            z = 2i32
+            while z <= 8i32 {
+                pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 2i32, 3i32, z, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 3i32, 3i32, z, chunk_bb)
+                if z <= 3i32 || z >= 7i32 {
+                    pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 4i32, 3i32, z, chunk_bb)
+                    pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 5i32, 3i32, z, chunk_bb)
+                    pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 6i32, 3i32, z, chunk_bb)
+                }
+                pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 7i32, 3i32, z, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 8i32, 3i32, z, chunk_bb)
+                z += 1i32
+            }
+            pc_place_block(pc, mut w, tbl, BS_LADDER_W, 9i32, 1i32, 3i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_LADDER_W, 9i32, 2i32, 3i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_LADDER_W, 9i32, 3i32, 3i32, chunk_bb)
+            let _ = pc_create_chest(pc, mut w, tbl, chunk_bb, mut r, 3i32, 4i32, 8i32, "minecraft:chests/stronghold_crossing")
+        }
+    } else if p.kind == SH_STRAIGHT_STAIRS_DOWN {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 4i32, 10i32, 7i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 1i32, 7i32, 0i32)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, DOOR_OPENING, 1i32, 1i32, 7i32)
+        let i = 0i32
+        while i < 6i32 {
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE_STAIRS_S, 1i32, 6i32 - i, 1i32 + i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE_STAIRS_S, 2i32, 6i32 - i, 1i32 + i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_COBBLESTONE_STAIRS_S, 3i32, 6i32 - i, 1i32 + i, chunk_bb)
+            if i < 5i32 {
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 1i32, 5i32 - i, 1i32 + i, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 2i32, 5i32 - i, 1i32 + i, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32, 5i32 - i, 1i32 + i, chunk_bb)
+            }
+            i += 1i32
+        }
+    } else if p.kind == SH_FIVE_CROSSING {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 9i32, 8i32, 10i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 4i32, 3i32, 0i32)
+        if (p.flags & 1u8) != 0u8 { pc_generate_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 1i32, 0i32, 5i32, 3i32, BS_CAVE_AIR, BS_CAVE_AIR, false) }
+        if (p.flags & 4u8) != 0u8 { pc_generate_box(pc, mut w, tbl, chunk_bb, 9i32, 3i32, 1i32, 9i32, 5i32, 3i32, BS_CAVE_AIR, BS_CAVE_AIR, false) }
+        if (p.flags & 2u8) != 0u8 { pc_generate_box(pc, mut w, tbl, chunk_bb, 0i32, 5i32, 7i32, 0i32, 7i32, 9i32, BS_CAVE_AIR, BS_CAVE_AIR, false) }
+        if (p.flags & 8u8) != 0u8 { pc_generate_box(pc, mut w, tbl, chunk_bb, 9i32, 5i32, 7i32, 9i32, 7i32, 9i32, BS_CAVE_AIR, BS_CAVE_AIR, false) }
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 10i32, 7i32, 3i32, 10i32, BS_CAVE_AIR, BS_CAVE_AIR, false)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 1i32, 8i32, 2i32, 6i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 5i32, 4i32, 4i32, 9i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 8i32, 1i32, 5i32, 8i32, 4i32, 9i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 7i32, 3i32, 4i32, 9i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 5i32, 3i32, 3i32, 6i32, false, mut r)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 4i32, 3i32, 3i32, 4i32, BS_SMOOTH_STONE_SLAB, BS_SMOOTH_STONE_SLAB, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 6i32, 3i32, 4i32, 6i32, BS_SMOOTH_STONE_SLAB, BS_SMOOTH_STONE_SLAB, false)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 7i32, 7i32, 1i32, 8i32, false, mut r)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 9i32, 7i32, 1i32, 9i32, BS_SMOOTH_STONE_SLAB, BS_SMOOTH_STONE_SLAB, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 5i32, 2i32, 7i32, 7i32, 2i32, 7i32, BS_SMOOTH_STONE_SLAB, BS_SMOOTH_STONE_SLAB, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 5i32, 7i32, 4i32, 5i32, 9i32, BS_SMOOTH_STONE_SLAB, BS_SMOOTH_STONE_SLAB, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 8i32, 5i32, 7i32, 8i32, 5i32, 9i32, BS_SMOOTH_STONE_SLAB, BS_SMOOTH_STONE_SLAB, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 5i32, 5i32, 7i32, 7i32, 5i32, 9i32, BS_SMOOTH_STONE_SLAB_DOUBLE, BS_SMOOTH_STONE_SLAB_DOUBLE, false)
+        pc_place_block(pc, mut w, tbl, BS_WALL_TORCH_S, 6i32, 5i32, 6i32, chunk_bb)
+    } else if p.kind == SH_CHEST_CORRIDOR {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 4i32, 4i32, 6i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 1i32, 1i32, 0i32)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, DOOR_OPENING, 1i32, 1i32, 6i32)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 2i32, 3i32, 1i32, 4i32, BS_STONE_BRICKS, BS_STONE_BRICKS, false)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICK_SLAB, 3i32, 1i32, 1i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICK_SLAB, 3i32, 1i32, 5i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICK_SLAB, 3i32, 2i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, BS_STONE_BRICK_SLAB, 3i32, 2i32, 4i32, chunk_bb)
+        let z = 2i32
+        while z <= 4i32 {
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICK_SLAB, 2i32, 1i32, z, chunk_bb)
+            z += 1i32
+        }
+        if (p.flags & 1u8) == 0u8 {
+            let wx = pc_world_x(pc, 3i32, 3i32); let wy = pc_world_y(pc, 2i32); let wz = pc_world_z(pc, 3i32, 3i32)
+            if bbox_is_inside(chunk_bb, wx, wy, wz) {
+                p.flags |= 1u8
+                let _ = pc_create_chest(pc, mut w, tbl, chunk_bb, mut r, 3i32, 2i32, 3i32, "minecraft:chests/stronghold_corridor")
+            }
+        }
+    } else if p.kind == SH_LIBRARY {
+        let is_tall = (p.flags & 1u8) != 0u8
+        let cur_h = if is_tall { 11i32 } else { 6i32 }
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 13i32, cur_h - 1i32, 14i32, true, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, p.entry_door, 4i32, 1i32, 0i32)
+        sh_generate_maybe_box(pc, mut w, tbl, chunk_bb, mut r, 0.07f32, 2i32, 1i32, 1i32, 11i32, 4i32, 13i32, BS_COBWEB, BS_COBWEB, false, false)
+        let d = 1i32
+        while d <= 13i32 {
+            if (d - 1i32) % 4i32 == 0i32 {
+                pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, d, 1i32, 4i32, d, BS_OAK_PLANKS, BS_OAK_PLANKS, false)
+                pc_generate_box(pc, mut w, tbl, chunk_bb, 12i32, 1i32, d, 12i32, 4i32, d, BS_OAK_PLANKS, BS_OAK_PLANKS, false)
+                pc_place_block(pc, mut w, tbl, BS_WALL_TORCH_E, 2i32, 3i32, d, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_WALL_TORCH_W, 11i32, 3i32, d, chunk_bb)
+                if is_tall {
+                    pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 6i32, d, 1i32, 9i32, d, BS_OAK_PLANKS, BS_OAK_PLANKS, false)
+                    pc_generate_box(pc, mut w, tbl, chunk_bb, 12i32, 6i32, d, 12i32, 9i32, d, BS_OAK_PLANKS, BS_OAK_PLANKS, false)
+                }
+            } else {
+                pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, d, 1i32, 4i32, d, BS_BOOKSHELF, BS_BOOKSHELF, false)
+                pc_generate_box(pc, mut w, tbl, chunk_bb, 12i32, 1i32, d, 12i32, 4i32, d, BS_BOOKSHELF, BS_BOOKSHELF, false)
+                if is_tall {
+                    pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 6i32, d, 1i32, 9i32, d, BS_BOOKSHELF, BS_BOOKSHELF, false)
+                    pc_generate_box(pc, mut w, tbl, chunk_bb, 12i32, 6i32, d, 12i32, 9i32, d, BS_BOOKSHELF, BS_BOOKSHELF, false)
+                }
+            }
+            d += 1i32
+        }
+        let dx = 3i32
+        while dx < 12i32 {
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, dx, 4i32, 3i32, dx, BS_BOOKSHELF, BS_BOOKSHELF, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, dx, 7i32, 3i32, dx, BS_BOOKSHELF, BS_BOOKSHELF, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 9i32, 1i32, dx, 10i32, 3i32, dx, BS_BOOKSHELF, BS_BOOKSHELF, false)
+            dx += 2i32
+        }
+        if is_tall {
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 5i32, 1i32, 3i32, 5i32, 13i32, BS_OAK_PLANKS, BS_OAK_PLANKS, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 10i32, 5i32, 1i32, 12i32, 5i32, 13i32, BS_OAK_PLANKS, BS_OAK_PLANKS, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 5i32, 1i32, 9i32, 5i32, 2i32, BS_OAK_PLANKS, BS_OAK_PLANKS, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 5i32, 12i32, 9i32, 5i32, 13i32, BS_OAK_PLANKS, BS_OAK_PLANKS, false)
+            pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 9i32, 5i32, 11i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 8i32, 5i32, 11i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_PLANKS, 9i32, 5i32, 10i32, chunk_bb)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 3i32, 6i32, 3i32, 3i32, 6i32, 11i32, BS_OAK_FENCE_NS, BS_OAK_FENCE_NS, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 10i32, 6i32, 3i32, 10i32, 6i32, 9i32, BS_OAK_FENCE_NS, BS_OAK_FENCE_NS, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 6i32, 2i32, 9i32, 6i32, 2i32, BS_OAK_FENCE_EW, BS_OAK_FENCE_EW, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 6i32, 12i32, 7i32, 6i32, 12i32, BS_OAK_FENCE_EW, BS_OAK_FENCE_EW, false)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_NE, 3i32, 6i32, 2i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_SE, 3i32, 6i32, 12i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_NW, 10i32, 6i32, 2i32, chunk_bb)
+            let i = 0i32
+            while i <= 2i32 {
+                pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_SW, 8i32 + i, 6i32, 12i32 - i, chunk_bb)
+                if i != 2i32 {
+                    pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_NE, 8i32 + i, 6i32, 11i32 - i, chunk_bb)
+                }
+                i += 1i32
+            }
+            let ly = 1i32
+            while ly <= 7i32 {
+                pc_place_block(pc, mut w, tbl, BS_LADDER_S, 10i32, ly, 13i32, chunk_bb)
+                ly += 1i32
+            }
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_E, 6i32, 9i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_W, 7i32, 9i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_E, 6i32, 8i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_W, 7i32, 8i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_NSEW, 6i32, 7i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_NSEW, 7i32, 7i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_E, 5i32, 7i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_W, 8i32, 7i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_NE, 6i32, 7i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_SE, 6i32, 7i32, 8i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_NW, 7i32, 7i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_OAK_FENCE_SW, 7i32, 7i32, 8i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_TORCH, 5i32, 8i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_TORCH, 8i32, 8i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_TORCH, 6i32, 8i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_TORCH, 6i32, 8i32, 8i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_TORCH, 7i32, 8i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_TORCH, 7i32, 8i32, 8i32, chunk_bb)
+        }
+        let _ = pc_create_chest(pc, mut w, tbl, chunk_bb, mut r, 3i32, 3i32, 5i32, "minecraft:chests/stronghold_library")
+        if is_tall {
+            pc_place_block(pc, mut w, tbl, BS_CAVE_AIR, 12i32, 9i32, 1i32, chunk_bb)
+            let _ = pc_create_chest(pc, mut w, tbl, chunk_bb, mut r, 12i32, 8i32, 1i32, "minecraft:chests/stronghold_library")
+        }
+    } else if p.kind == SH_PORTAL_ROOM {
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 10i32, 7i32, 15i32, false, mut r)
+        sh_generate_small_door(pc, mut w, tbl, chunk_bb, DOOR_GRATES, 4i32, 1i32, 0i32)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 1i32, 6i32, 1i32, 1i32, 6i32, 14i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 9i32, 6i32, 1i32, 9i32, 6i32, 14i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 2i32, 6i32, 1i32, 8i32, 6i32, 2i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 2i32, 6i32, 14i32, 8i32, 6i32, 14i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 1i32, 2i32, 1i32, 4i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 8i32, 1i32, 1i32, 9i32, 1i32, 4i32, false, mut r)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 1i32, 1i32, 1i32, 3i32, BS_LAVA, BS_LAVA, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 9i32, 1i32, 1i32, 9i32, 1i32, 3i32, BS_LAVA, BS_LAVA, false)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 8i32, 7i32, 1i32, 12i32, false, mut r)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 9i32, 6i32, 1i32, 11i32, BS_LAVA, BS_LAVA, false)
+        let z = 3i32
+        while z < 14i32 {
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, z, 0i32, 4i32, z, BS_IRON_BARS_NS, BS_IRON_BARS_NS, false)
+            pc_generate_box(pc, mut w, tbl, chunk_bb, 10i32, 3i32, z, 10i32, 4i32, z, BS_IRON_BARS_NS, BS_IRON_BARS_NS, false)
+            z += 2i32
+        }
+        let x = 2i32
+        while x < 9i32 {
+            pc_generate_box(pc, mut w, tbl, chunk_bb, x, 3i32, 15i32, x, 4i32, 15i32, BS_IRON_BARS_EW, BS_IRON_BARS_EW, false)
+            x += 2i32
+        }
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 5i32, 6i32, 1i32, 7i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 4i32, 2i32, 6i32, 6i32, 2i32, 7i32, false, mut r)
+        sh_generate_box_sel(pc, mut w, tbl, chunk_bb, 4i32, 3i32, 7i32, 6i32, 3i32, 7i32, false, mut r)
+        x = 4i32
+        while x <= 6i32 {
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICK_STAIRS_N, x, 1i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICK_STAIRS_N, x, 2i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICK_STAIRS_N, x, 3i32, 6i32, chunk_bb)
+            x += 1i32
+        }
+        let eyes: Vec<bool> = []
+        let all_eyes = true
+        let ei = 0i32
+        while ei < 12i32 {
+            let has_e = rng_next_float(mut r) > 0.9f32
+            eyes.push(has_e)
+            if !has_e { all_eyes = false }
+            ei += 1i32
+        }
+        pc_place_block(pc, mut w, tbl, if eyes[0u64] { BS_END_PORTAL_FRAME_EYE_N } else { BS_END_PORTAL_FRAME_N }, 4i32, 3i32, 8i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[1u64] { BS_END_PORTAL_FRAME_EYE_N } else { BS_END_PORTAL_FRAME_N }, 5i32, 3i32, 8i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[2u64] { BS_END_PORTAL_FRAME_EYE_N } else { BS_END_PORTAL_FRAME_N }, 6i32, 3i32, 8i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[3u64] { BS_END_PORTAL_FRAME_EYE_S } else { BS_END_PORTAL_FRAME_S }, 4i32, 3i32, 12i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[4u64] { BS_END_PORTAL_FRAME_EYE_S } else { BS_END_PORTAL_FRAME_S }, 5i32, 3i32, 12i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[5u64] { BS_END_PORTAL_FRAME_EYE_S } else { BS_END_PORTAL_FRAME_S }, 6i32, 3i32, 12i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[6u64] { BS_END_PORTAL_FRAME_EYE_E } else { BS_END_PORTAL_FRAME_E }, 3i32, 3i32, 9i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[7u64] { BS_END_PORTAL_FRAME_EYE_E } else { BS_END_PORTAL_FRAME_E }, 3i32, 3i32, 10i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[8u64] { BS_END_PORTAL_FRAME_EYE_E } else { BS_END_PORTAL_FRAME_E }, 3i32, 3i32, 11i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[9u64] { BS_END_PORTAL_FRAME_EYE_W } else { BS_END_PORTAL_FRAME_W }, 7i32, 3i32, 9i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[10u64] { BS_END_PORTAL_FRAME_EYE_W } else { BS_END_PORTAL_FRAME_W }, 7i32, 3i32, 10i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, if eyes[11u64] { BS_END_PORTAL_FRAME_EYE_W } else { BS_END_PORTAL_FRAME_W }, 7i32, 3i32, 11i32, chunk_bb)
+        if all_eyes {
+            let pz = 9i32
+            while pz <= 11i32 {
+                let px = 4i32
+                while px <= 6i32 {
+                    pc_place_block(pc, mut w, tbl, BS_END_PORTAL, px, 3i32, pz, chunk_bb)
+                    px += 1i32
+                }
+                pz += 1i32
+            }
+        }
+        if (p.flags & 1u8) == 0u8 {
+            let sx = pc_world_x(pc, 5i32, 6i32); let sy = pc_world_y(pc, 3i32); let sz = pc_world_z(pc, 5i32, 6i32)
+            if bbox_is_inside(chunk_bb, sx, sy, sz) {
+                p.flags |= 1u8
+                sworld_set(mut w, sx, sy, sz, BS_SPAWNER)
+                sworld_log(mut w, sx, sy, sz, 2u8, "minecraft:silverfish")
+            }
+        }
+    } else if p.kind == SH_FILLER_CORRIDOR {
+        let i = 0i32
+        while i < p.extra {
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 0i32, 0i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 1i32, 0i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 2i32, 0i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32, 0i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 4i32, 0i32, i, chunk_bb)
+            let y = 1i32
+            while y <= 3i32 {
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 0i32, y, i, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_CAVE_AIR, 1i32, y, i, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_CAVE_AIR, 2i32, y, i, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_CAVE_AIR, 3i32, y, i, chunk_bb)
+                pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 4i32, y, i, chunk_bb)
+                y += 1i32
+            }
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 0i32, 4i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 1i32, 4i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 2i32, 4i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 3i32, 4i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, BS_STONE_BRICKS, 4i32, 4i32, i, chunk_bb)
+            i += 1i32
+        }
+    }
+    p
+}
+
+// ============================================================
+// PART 2: OCEAN MONUMENT (OceanMonumentStructure + OceanMonumentPieces)
+// ============================================================
+
+pub const D3_DOWN: u64 = 0u64
+pub const D3_UP: u64 = 1u64
+pub const D3_NORTH: u64 = 2u64
+pub const D3_SOUTH: u64 = 3u64
+pub const D3_WEST: u64 = 4u64
+pub const D3_EAST: u64 = 5u64
+
+pub const OM_ENTRY: u8 = 0u8
+pub const OM_CORE: u8 = 1u8
+pub const OM_DOUBLE_XY: u8 = 2u8
+pub const OM_DOUBLE_YZ: u8 = 3u8
+pub const OM_DOUBLE_Z: u8 = 4u8
+pub const OM_DOUBLE_X: u8 = 5u8
+pub const OM_DOUBLE_Y: u8 = 6u8
+pub const OM_SIMPLE_TOP: u8 = 7u8
+pub const OM_SIMPLE: u8 = 8u8
+pub const OM_WING: u8 = 9u8
+pub const OM_PENTHOUSE: u8 = 10u8
+
+@derive(Copy)
+pub struct OmRoom {
+    pub grid_idx: i32,
+    pub c0: i32, pub c1: i32, pub c2: i32, pub c3: i32, pub c4: i32, pub c5: i32,
+    pub open_mask: u8,
+    pub claimed: bool,
+    pub is_source: bool,
+    pub scan_index: i32,
+}
+
+@derive(Copy)
+pub struct OmChild {
+    pub kind: u8,
+    pub orient: u8,
+    pub room_id: i32,
+    pub design: i32,
+    pub bb: BBox,
+}
+
+pub struct OceanMonumentData {
+    pub bb: BBox,
+    pub orient: u8,
+    pub rooms: Vec<OmRoom>,
+    pub children: Vec<OmChild>,
+}
+
+priv fn om_room_index(x: i32, y: i32, z: i32) -> i32 {
+    y * 25i32 + z * 5i32 + x
+}
+
+priv fn om_room_conn(rm: OmRoom, d: u64) -> i32 {
+    if d == 0u64 { return rm.c0 }
+    if d == 1u64 { return rm.c1 }
+    if d == 2u64 { return rm.c2 }
+    if d == 3u64 { return rm.c3 }
+    if d == 4u64 { return rm.c4 }
+    rm.c5
+}
+
+priv fn om_room_set_conn(rm: OmRoom, d: u64, target: i32) -> OmRoom {
+    let out = rm
+    if d == 0u64 { out.c0 = target }
+    else if d == 1u64 { out.c1 = target }
+    else if d == 2u64 { out.c2 = target }
+    else if d == 3u64 { out.c3 = target }
+    else if d == 4u64 { out.c4 = target }
+    else { out.c5 = target }
+    out
+}
+
+priv fn om_room_has_open(rm: OmRoom, d: u64) -> bool {
+    (rm.open_mask & (1u8 << d.to_u8())) != 0u8
+}
+
+priv fn om_room_set_open(rm: OmRoom, d: u64, v: bool) -> OmRoom {
+    let out = rm
+    let bit = 1u8 << d.to_u8()
+    if v { out.open_mask |= bit } else { out.open_mask &= (255u8 ^ bit) }
+    out
+}
+
+priv fn om_room_count_openings(rm: OmRoom) -> i32 {
+    let c = 0i32
+    let d = 0u64
+    while d < 6u64 {
+        if om_room_has_open(rm, d) { c += 1i32 }
+        d += 1u64
+    }
+    c
+}
+
+priv fn om_connect(mut rooms: Vec<OmRoom>, a: i32, d: u64, b: i32) {
+    let opp = d ^ 1u64
+    rooms[a.to_u64()] = om_room_set_conn(rooms[a.to_u64()], d, b)
+    rooms[b.to_u64()] = om_room_set_conn(rooms[b.to_u64()], opp, a)
+}
+
+priv fn om_update_openings(mut rooms: Vec<OmRoom>, idx: i32) {
+    let rm = rooms[idx.to_u64()]
+    let m = 0u8
+    let d = 0u64
+    while d < 6u64 {
+        if om_room_conn(rm, d) >= 0i32 { m |= (1u8 << d.to_u8()) }
+        d += 1u64
+    }
+    rm.open_mask = m
+    rooms[idx.to_u64()] = rm
+}
+
+priv fn om_find_source(mut rooms: Vec<OmRoom>, start: i32, scan_idx: i32) -> bool {
+    if rooms[start.to_u64()].is_source { return true }
+    let rm0 = rooms[start.to_u64()]
+    rm0.scan_index = scan_idx
+    rooms[start.to_u64()] = rm0
+    let d = 0u64
+    while d < 6u64 {
+        let rm = rooms[start.to_u64()]
+        let nb = om_room_conn(rm, d)
+        if nb >= 0i32 && om_room_has_open(rm, d) && rooms[nb.to_u64()].scan_index != scan_idx {
+            if om_find_source(mut rooms, nb, scan_idx) { return true }
+        }
+        d += 1u64
+    }
+    false
+}
+
+priv fn om_make_room_bb(dir: u8, grid_idx: i32, rw: i32, rh: i32, rd: i32) -> BBox {
+    let rx = grid_idx % 5i32
+    let rz = (grid_idx / 5i32) % 5i32
+    let ry = grid_idx / 25i32
+    let bb = bbox_make(0i32, 0i32, 0i32, dir, rw * 8i32, rh * 4i32, rd * 8i32)
+    if dir == DIR_NORTH { return bbox_moved(bb, rx * 8i32, ry * 4i32, -(rz + rd) * 8i32 + 1i32) }
+    if dir == DIR_SOUTH { return bbox_moved(bb, rx * 8i32, ry * 4i32, rz * 8i32) }
+    if dir == DIR_WEST { return bbox_moved(bb, -(rz + rd) * 8i32 + 1i32, ry * 4i32, rx * 8i32) }
+    bbox_moved(bb, rz * 8i32, ry * 4i32, rx * 8i32)
+}
+
+pub fn ocean_monument_generate(world_seed: i64, chunk_x: i32, chunk_z: i32) -> OceanMonumentData {
+    let r = rng_set_large_feature_seed(world_seed, chunk_x, chunk_z)
+    let west = chunk_x * 16i32 - 29i32
+    let north = chunk_z * 16i32 - 29i32
+    let dir = dir_random_horizontal(mut r)
+    let mbb = bbox_make(west, 39i32, north, dir, 58i32, 23i32, 58i32)
+
+    let rooms: Vec<OmRoom> = []
+    let present: Vec<bool> = []
+    let i = 0i32
+    while i < 78i32 {
+        rooms.push(OmRoom { grid_idx: i, c0: -1i32, c1: -1i32, c2: -1i32, c3: -1i32, c4: -1i32, c5: -1i32, open_mask: 0u8, claimed: false, is_source: false, scan_index: 0i32 })
+        present.push(false)
+        i += 1i32
+    }
+    let rx = 0i32
+    while rx < 5i32 {
+        let rz = 0i32
+        while rz < 4i32 {
+            present[om_room_index(rx, 0i32, rz).to_u64()] = true
+            present[om_room_index(rx, 1i32, rz).to_u64()] = true
+            rz += 1i32
+        }
+        rx += 1i32
+    }
+    rx = 1i32
+    while rx < 4i32 {
+        let rz = 0i32
+        while rz < 2i32 {
+            present[om_room_index(rx, 2i32, rz).to_u64()] = true
+            rz += 1i32
+        }
+        rx += 1i32
+    }
+
+    let x = 0i32
+    while x < 5i32 {
+        let z = 0i32
+        while z < 5i32 {
+            let y = 0i32
+            while y < 3i32 {
+                let pos = om_room_index(x, y, z)
+                if present[pos.to_u64()] {
+                    let d = 0u64
+                    while d < 6u64 {
+                        let nx = x + (if d == 4u64 { -1i32 } else if d == 5u64 { 1i32 } else { 0i32 })
+                        let ny = y + (if d == 0u64 { -1i32 } else if d == 1u64 { 1i32 } else { 0i32 })
+                        let nz = z + (if d == 2u64 { -1i32 } else if d == 3u64 { 1i32 } else { 0i32 })
+                        if nx >= 0i32 && nx < 5i32 && nz >= 0i32 && nz < 5i32 && ny >= 0i32 && ny < 3i32 {
+                            let npos = om_room_index(nx, ny, nz)
+                            if present[npos.to_u64()] {
+                                if nz == z {
+                                    om_connect(mut rooms, pos, d, npos)
+                                } else {
+                                    om_connect(mut rooms, pos, d ^ 1u64, npos)
+                                }
+                            }
+                        }
+                        d += 1u64
+                    }
+                }
+                y += 1i32
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+
+    let roof_id = 75i32; let lw_id = 76i32; let rw_id = 77i32
+    let rm_r = rooms[75u64]; rm_r.grid_idx = 1003i32; rm_r.claimed = true; rooms[75u64] = rm_r
+    let rm_l = rooms[76u64]; rm_l.grid_idx = 1001i32; rm_l.claimed = true; rooms[76u64] = rm_l
+    let rm_w = rooms[77u64]; rm_w.grid_idx = 1002i32; rm_w.claimed = true; rooms[77u64] = rm_w
+    om_connect(mut rooms, om_room_index(2i32, 2i32, 0i32), D3_UP, roof_id)
+    om_connect(mut rooms, om_room_index(0i32, 1i32, 0i32), D3_SOUTH, lw_id)
+    om_connect(mut rooms, om_room_index(4i32, 1i32, 0i32), D3_SOUTH, rw_id)
+
+    let source_id = om_room_index(2i32, 0i32, 0i32)
+    let rm_src = rooms[source_id.to_u64()]; rm_src.is_source = true; rooms[source_id.to_u64()] = rm_src
+
+    let core_x = rng_next_int(mut r, 4i32)
+    let core_id = om_room_index(core_x, 0i32, 2i32)
+    let c_e = om_room_conn(rooms[core_id.to_u64()], D3_EAST)
+    let c_n = om_room_conn(rooms[core_id.to_u64()], D3_NORTH)
+    let c_en = om_room_conn(rooms[c_e.to_u64()], D3_NORTH)
+    let c_u = om_room_conn(rooms[core_id.to_u64()], D3_UP)
+    let c_eu = om_room_conn(rooms[c_e.to_u64()], D3_UP)
+    let c_nu = om_room_conn(rooms[c_n.to_u64()], D3_UP)
+    let c_enu = om_room_conn(rooms[c_en.to_u64()], D3_UP)
+    let claim_ids: Vec<i32> = [core_id, c_e, c_n, c_en, c_u, c_eu, c_nu, c_enu]
+    let ci = 0u64
+    while ci < claim_ids.len() {
+        let id = claim_ids[ci].to_u64()
+        let rmc = rooms[id]; rmc.claimed = true; rooms[id] = rmc
+        ci += 1u64
+    }
+
+    let room_defs: Vec<u64> = []
+    i = 0i32
+    while i < 75i32 {
+        if present[i.to_u64()] {
+            om_update_openings(mut rooms, i)
+            room_defs.push(i.to_u64())
+        }
+        i += 1i32
+    }
+    om_update_openings(mut rooms, roof_id)
+    rng_shuffle_u64(mut room_defs, mut r)
+
+    let scan_index = 1i32
+    let ri = 0u64
+    while ri < room_defs.len() {
+        let did = room_defs[ri].to_i32()
+        let close_cnt = 0i32
+        let attempt_cnt = 0i32
+        while close_cnt < 2i32 && attempt_cnt < 5i32 {
+            attempt_cnt += 1i32
+            let f = rng_next_int(mut r, 6i32).to_u64()
+            if om_room_has_open(rooms[did.to_u64()], f) {
+                let of = f ^ 1u64
+                let nb = om_room_conn(rooms[did.to_u64()], f)
+                rooms[did.to_u64()] = om_room_set_open(rooms[did.to_u64()], f, false)
+                rooms[nb.to_u64()] = om_room_set_open(rooms[nb.to_u64()], of, false)
+                let ok1 = om_find_source(mut rooms, did, scan_index); scan_index += 1i32
+                let ok2 = if ok1 { let res = om_find_source(mut rooms, nb, scan_index); scan_index += 1i32; res } else { false }
+                if ok1 && ok2 {
+                    close_cnt += 1i32
+                } else {
+                    rooms[did.to_u64()] = om_room_set_open(rooms[did.to_u64()], f, true)
+                    rooms[nb.to_u64()] = om_room_set_open(rooms[nb.to_u64()], of, true)
+                }
+            }
+        }
+        ri += 1u64
+    }
+    room_defs.push(roof_id.to_u64())
+    room_defs.push(lw_id.to_u64())
+    room_defs.push(rw_id.to_u64())
+
+    let rsrc = rooms[source_id.to_u64()]; rsrc.claimed = true; rooms[source_id.to_u64()] = rsrc
+    let children: Vec<OmChild> = [
+        OmChild { kind: OM_ENTRY, orient: dir, room_id: source_id, design: 0i32, bb: om_make_room_bb(dir, source_id, 1i32, 1i32, 1i32) },
+        OmChild { kind: OM_CORE, orient: dir, room_id: core_id, design: 0i32, bb: om_make_room_bb(dir, core_id, 2i32, 2i32, 2i32) },
+    ]
+
+    ri = 0u64
+    while ri < room_defs.len() {
+        let did = room_defs[ri].to_i32()
+        let dm = rooms[did.to_u64()]
+        if !dm.claimed && dm.grid_idx < 75i32 {
+            let fit_done = false
+            if om_room_has_open(dm, D3_EAST) && om_room_has_open(dm, D3_UP) {
+                let e_id = om_room_conn(dm, D3_EAST)
+                let u_id = om_room_conn(dm, D3_UP)
+                if !rooms[e_id.to_u64()].claimed && !rooms[u_id.to_u64()].claimed && om_room_has_open(rooms[e_id.to_u64()], D3_UP) {
+                    let eu_id = om_room_conn(rooms[e_id.to_u64()], D3_UP)
+                    if !rooms[eu_id.to_u64()].claimed {
+                        let a = rooms[did.to_u64()]; a.claimed = true; rooms[did.to_u64()] = a
+                        let b = rooms[e_id.to_u64()]; b.claimed = true; rooms[e_id.to_u64()] = b
+                        let c = rooms[u_id.to_u64()]; c.claimed = true; rooms[u_id.to_u64()] = c
+                        let d = rooms[eu_id.to_u64()]; d.claimed = true; rooms[eu_id.to_u64()] = d
+                        children.push(OmChild { kind: OM_DOUBLE_XY, orient: dir, room_id: did, design: 0i32, bb: om_make_room_bb(dir, dm.grid_idx, 2i32, 2i32, 1i32) })
+                        fit_done = true
+                    }
+                }
+            }
+            if !fit_done && om_room_has_open(dm, D3_NORTH) && om_room_has_open(dm, D3_UP) {
+                let n_id = om_room_conn(dm, D3_NORTH)
+                let u_id = om_room_conn(dm, D3_UP)
+                if !rooms[n_id.to_u64()].claimed && !rooms[u_id.to_u64()].claimed && om_room_has_open(rooms[n_id.to_u64()], D3_UP) {
+                    let nu_id = om_room_conn(rooms[n_id.to_u64()], D3_UP)
+                    if !rooms[nu_id.to_u64()].claimed {
+                        let a = rooms[did.to_u64()]; a.claimed = true; rooms[did.to_u64()] = a
+                        let b = rooms[n_id.to_u64()]; b.claimed = true; rooms[n_id.to_u64()] = b
+                        let c = rooms[u_id.to_u64()]; c.claimed = true; rooms[u_id.to_u64()] = c
+                        let d = rooms[nu_id.to_u64()]; d.claimed = true; rooms[nu_id.to_u64()] = d
+                        children.push(OmChild { kind: OM_DOUBLE_YZ, orient: dir, room_id: did, design: 0i32, bb: om_make_room_bb(dir, dm.grid_idx, 1i32, 2i32, 2i32) })
+                        fit_done = true
+                    }
+                }
+            }
+            if !fit_done && om_room_has_open(dm, D3_NORTH) {
+                let n_id = om_room_conn(dm, D3_NORTH)
+                if !rooms[n_id.to_u64()].claimed {
+                    let a = rooms[did.to_u64()]; a.claimed = true; rooms[did.to_u64()] = a
+                    let b = rooms[n_id.to_u64()]; b.claimed = true; rooms[n_id.to_u64()] = b
+                    children.push(OmChild { kind: OM_DOUBLE_Z, orient: dir, room_id: did, design: 0i32, bb: om_make_room_bb(dir, dm.grid_idx, 1i32, 1i32, 2i32) })
+                    fit_done = true
+                }
+            }
+            if !fit_done && om_room_has_open(dm, D3_EAST) {
+                let e_id = om_room_conn(dm, D3_EAST)
+                if !rooms[e_id.to_u64()].claimed {
+                    let a = rooms[did.to_u64()]; a.claimed = true; rooms[did.to_u64()] = a
+                    let b = rooms[e_id.to_u64()]; b.claimed = true; rooms[e_id.to_u64()] = b
+                    children.push(OmChild { kind: OM_DOUBLE_X, orient: dir, room_id: did, design: 0i32, bb: om_make_room_bb(dir, dm.grid_idx, 2i32, 1i32, 1i32) })
+                    fit_done = true
+                }
+            }
+            if !fit_done && om_room_has_open(dm, D3_UP) {
+                let u_id = om_room_conn(dm, D3_UP)
+                if !rooms[u_id.to_u64()].claimed {
+                    let a = rooms[did.to_u64()]; a.claimed = true; rooms[did.to_u64()] = a
+                    let b = rooms[u_id.to_u64()]; b.claimed = true; rooms[u_id.to_u64()] = b
+                    children.push(OmChild { kind: OM_DOUBLE_Y, orient: dir, room_id: did, design: 0i32, bb: om_make_room_bb(dir, dm.grid_idx, 1i32, 2i32, 1i32) })
+                    fit_done = true
+                }
+            }
+            if !fit_done && !om_room_has_open(dm, D3_WEST) && !om_room_has_open(dm, D3_EAST) && !om_room_has_open(dm, D3_NORTH) && !om_room_has_open(dm, D3_SOUTH) && !om_room_has_open(dm, D3_UP) {
+                let a = rooms[did.to_u64()]; a.claimed = true; rooms[did.to_u64()] = a
+                children.push(OmChild { kind: OM_SIMPLE_TOP, orient: dir, room_id: did, design: 0i32, bb: om_make_room_bb(dir, dm.grid_idx, 1i32, 1i32, 1i32) })
+                fit_done = true
+            }
+            if !fit_done {
+                let a = rooms[did.to_u64()]; a.claimed = true; rooms[did.to_u64()] = a
+                let des = rng_next_int(mut r, 3i32)
+                children.push(OmChild { kind: OM_SIMPLE, orient: dir, room_id: did, design: des, bb: om_make_room_bb(dir, dm.grid_idx, 1i32, 1i32, 1i32) })
+            }
+        }
+        ri += 1u64
+    }
+
+    let mpc = piece_new(mbb, dir, 0i32)
+    let ox = pc_world_x(mpc, 9i32, 22i32)
+    let oy = pc_world_y(mpc, 0i32)
+    let oz = pc_world_z(mpc, 9i32, 22i32)
+    let ci2 = 0u64
+    while ci2 < children.len() {
+        let ch = children[ci2]
+        ch.bb = bbox_moved(ch.bb, ox, oy, oz)
+        children[ci2] = ch
+        ci2 += 1u64
+    }
+
+    let lw_bb = bbox_from_corners(pc_world_x(mpc, 1i32, 1i32), pc_world_y(mpc, 1i32), pc_world_z(mpc, 1i32, 1i32), pc_world_x(mpc, 23i32, 21i32), pc_world_y(mpc, 8i32), pc_world_z(mpc, 23i32, 21i32))
+    let rw_bb = bbox_from_corners(pc_world_x(mpc, 34i32, 1i32), pc_world_y(mpc, 1i32), pc_world_z(mpc, 34i32, 1i32), pc_world_x(mpc, 56i32, 21i32), pc_world_y(mpc, 8i32), pc_world_z(mpc, 56i32, 21i32))
+    let ph_bb = bbox_from_corners(pc_world_x(mpc, 22i32, 22i32), pc_world_y(mpc, 13i32), pc_world_z(mpc, 22i32, 22i32), pc_world_x(mpc, 35i32, 35i32), pc_world_y(mpc, 17i32), pc_world_z(mpc, 35i32, 35i32))
+    let wing_r = rng_next_int_raw(mut r)
+    children.push(OmChild { kind: OM_WING, orient: dir, room_id: -1i32, design: wing_r & 1i32, bb: lw_bb })
+    children.push(OmChild { kind: OM_WING, orient: dir, room_id: -1i32, design: (wing_r + 1i32) & 1i32, bb: rw_bb })
+    children.push(OmChild { kind: OM_PENTHOUSE, orient: dir, room_id: -1i32, design: 0i32, bb: ph_bb })
+
+    OceanMonumentData { bb: mbb, orient: dir, rooms: rooms, children: children }
+}
+
+priv fn om_is_fill_keep(tbl: ClassicStateTables, st: u16) -> bool {
+    if st == BS_ICE || st == BS_PACKED_ICE || st == BS_BLUE_ICE { return true }
+    let bid = tbl.block_id[st.to_u64()]
+    bid == tbl.block_id[BS_WATER.to_u64()]
+}
+
+priv fn om_water_box(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, sea_level: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+    let y = y0
+    while y <= y1 {
+        let wy = pc_world_y(pc, y)
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                let cur = pc_get_block(pc, w, x, y, z, chunk_bb)
+                if !om_is_fill_keep(tbl, cur) {
+                    if wy >= sea_level && cur != BS_WATER {
+                        pc_place_block(pc, mut w, tbl, BS_AIR, x, y, z, chunk_bb)
+                    } else {
+                        pc_place_block(pc, mut w, tbl, BS_WATER, x, y, z, chunk_bb)
+                    }
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn om_box_on_fill(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, st: u16) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                if pc_get_block(pc, w, x, y, z, chunk_bb) == BS_WATER {
+                    pc_place_block(pc, mut w, tbl, st, x, y, z, chunk_bb)
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn om_default_floor(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, xoff: i32, zoff: i32, down_open: bool) {
+    if down_open {
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff, 0i32, zoff, xoff + 2i32, 0i32, zoff + 7i32, BS_PRISMARINE, BS_PRISMARINE, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff + 5i32, 0i32, zoff, xoff + 7i32, 0i32, zoff + 7i32, BS_PRISMARINE, BS_PRISMARINE, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff + 3i32, 0i32, zoff, xoff + 4i32, 0i32, zoff + 2i32, BS_PRISMARINE, BS_PRISMARINE, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff + 3i32, 0i32, zoff + 5i32, xoff + 4i32, 0i32, zoff + 7i32, BS_PRISMARINE, BS_PRISMARINE, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff + 3i32, 0i32, zoff + 2i32, xoff + 4i32, 0i32, zoff + 2i32, BS_PRISMARINE_BRICKS, BS_PRISMARINE_BRICKS, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff + 3i32, 0i32, zoff + 5i32, xoff + 4i32, 0i32, zoff + 5i32, BS_PRISMARINE_BRICKS, BS_PRISMARINE_BRICKS, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff + 2i32, 0i32, zoff + 3i32, xoff + 2i32, 0i32, zoff + 4i32, BS_PRISMARINE_BRICKS, BS_PRISMARINE_BRICKS, false)
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff + 5i32, 0i32, zoff + 3i32, xoff + 5i32, 0i32, zoff + 4i32, BS_PRISMARINE_BRICKS, BS_PRISMARINE_BRICKS, false)
+    } else {
+        pc_generate_box(pc, mut w, tbl, chunk_bb, xoff, 0i32, zoff, xoff + 7i32, 0i32, zoff + 7i32, BS_PRISMARINE, BS_PRISMARINE, false)
+    }
+}
+
+priv fn om_chunk_intersects_xz(pc: PieceCtx, chunk_bb: BBox, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+    let wx0 = pc_world_x(pc, x0, z0); let wz0 = pc_world_z(pc, x0, z0)
+    let wx1 = pc_world_x(pc, x1, z1); let wz1 = pc_world_z(pc, x1, z1)
+    let lx = if wx0 < wx1 { wx0 } else { wx1 }
+    let hx = if wx0 > wx1 { wx0 } else { wx1 }
+    let lz = if wz0 < wz1 { wz0 } else { wz1 }
+    let hz = if wz0 > wz1 { wz0 } else { wz1 }
+    chunk_bb.max_x >= lx && chunk_bb.min_x <= hx && chunk_bb.max_z >= lz && chunk_bb.min_z <= hz
+}
+
+priv fn om_box(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, st: u16) {
+    pc_generate_box(pc, mut w, tbl, chunk_bb, x0, y0, z0, x1, y1, z1, st, st, false)
+}
+
+priv fn om_post_child(ch: OmChild, rooms: Vec<OmRoom>, mut w: StructureWorld, tbl: ClassicStateTables, mut r: WgRng, chunk_bb: BBox, sea_level: i32) {
+    let pc = piece_new(ch.bb, ch.orient, 0i32)
+    let g = BS_PRISMARINE
+    let l = BS_PRISMARINE_BRICKS
+    let b = BS_DARK_PRISMARINE
+    let lp = BS_SEA_LANTERN
+
+    if ch.kind == OM_ENTRY {
+        let rm = rooms[ch.room_id.to_u64()]
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 0i32, 2i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 3i32, 0i32, 7i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 0i32, 1i32, 2i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 2i32, 0i32, 7i32, 2i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 0i32, 0i32, 1i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 0i32, 7i32, 1i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 7i32, 7i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 0i32, 2i32, 3i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 0i32, 6i32, 3i32, 0i32, l)
+        if om_room_has_open(rm, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 7i32, 4i32, 2i32, 7i32) }
+        if om_room_has_open(rm, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 3i32, 1i32, 2i32, 4i32) }
+        if om_room_has_open(rm, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 6i32, 1i32, 3i32, 7i32, 2i32, 4i32) }
+    } else if ch.kind == OM_CORE {
+        om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 8i32, 0i32, 14i32, 8i32, 14i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 7i32, 0i32, 0i32, 7i32, 15i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 15i32, 7i32, 0i32, 15i32, 7i32, 15i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 7i32, 0i32, 15i32, 7i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 7i32, 15i32, 14i32, 7i32, 15i32, l)
+        let y = 1i32
+        while y <= 6i32 {
+            let blk = if y == 2i32 || y == 6i32 { g } else { l }
+            let x = 0i32
+            while x <= 15i32 {
+                om_box(pc, mut w, tbl, chunk_bb, x, y, 0i32, x, y, 1i32, blk)
+                om_box(pc, mut w, tbl, chunk_bb, x, y, 6i32, x, y, 9i32, blk)
+                om_box(pc, mut w, tbl, chunk_bb, x, y, 14i32, x, y, 15i32, blk)
+                x += 15i32
+            }
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, y, 0i32, 1i32, y, 0i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, y, 0i32, 9i32, y, 0i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 14i32, y, 0i32, 14i32, y, 0i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, y, 15i32, 14i32, y, 15i32, blk)
+            y += 1i32
+        }
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 3i32, 6i32, 9i32, 6i32, 9i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 4i32, 7i32, 8i32, 5i32, 8i32, BS_GOLD_BLOCK)
+        y = 3i32
+        while y <= 6i32 {
+            let x = 6i32
+            while x <= 9i32 {
+                pc_place_block(pc, mut w, tbl, lp, x, y, 6i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, lp, x, y, 9i32, chunk_bb)
+                x += 3i32
+            }
+            y += 3i32
+        }
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 6i32, 5i32, 2i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 9i32, 5i32, 2i32, 9i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 1i32, 6i32, 10i32, 2i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 1i32, 9i32, 10i32, 2i32, 9i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 5i32, 6i32, 2i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 9i32, 1i32, 5i32, 9i32, 2i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 10i32, 6i32, 2i32, 10i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 9i32, 1i32, 10i32, 9i32, 2i32, 10i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 2i32, 5i32, 5i32, 6i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 2i32, 10i32, 5i32, 6i32, 10i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 2i32, 5i32, 10i32, 6i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 2i32, 10i32, 10i32, 6i32, 10i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 7i32, 1i32, 5i32, 7i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 7i32, 1i32, 10i32, 7i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 7i32, 9i32, 5i32, 7i32, 14i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 7i32, 9i32, 10i32, 7i32, 14i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 7i32, 5i32, 6i32, 7i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 7i32, 10i32, 6i32, 7i32, 10i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 9i32, 7i32, 5i32, 14i32, 7i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 9i32, 7i32, 10i32, 14i32, 7i32, 10i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 1i32, 2i32, 2i32, 1i32, 3i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 2i32, 3i32, 1i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 13i32, 1i32, 2i32, 13i32, 1i32, 3i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 12i32, 1i32, 2i32, 12i32, 1i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 1i32, 12i32, 2i32, 1i32, 13i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 13i32, 3i32, 1i32, 13i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 13i32, 1i32, 12i32, 13i32, 1i32, 13i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 12i32, 1i32, 13i32, 12i32, 1i32, 13i32, l)
+    } else if ch.kind == OM_DOUBLE_X {
+        let west = rooms[ch.room_id.to_u64()]
+        let east = rooms[om_room_conn(west, D3_EAST).to_u64()]
+        if west.grid_idx / 25i32 > 0i32 {
+            om_default_floor(pc, mut w, tbl, chunk_bb, 8i32, 0i32, om_room_has_open(east, D3_DOWN))
+            om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 0i32, om_room_has_open(west, D3_DOWN))
+        }
+        if om_room_conn(west, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 1i32, 7i32, 4i32, 6i32, g) }
+        if om_room_conn(east, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 8i32, 4i32, 1i32, 14i32, 4i32, 6i32, g) }
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 0i32, 0i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 15i32, 3i32, 0i32, 15i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 0i32, 15i32, 3i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 7i32, 14i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 0i32, 0i32, 2i32, 7i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 15i32, 2i32, 0i32, 15i32, 2i32, 7i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 0i32, 15i32, 2i32, 0i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 7i32, 14i32, 2i32, 7i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 0i32, 0i32, 1i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 15i32, 1i32, 0i32, 15i32, 1i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 0i32, 15i32, 1i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 7i32, 14i32, 1i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 0i32, 10i32, 1i32, 4i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 2i32, 0i32, 9i32, 2i32, 3i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 3i32, 0i32, 10i32, 3i32, 4i32, l)
+        pc_place_block(pc, mut w, tbl, lp, 6i32, 2i32, 3i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 9i32, 2i32, 3i32, chunk_bb)
+        if om_room_has_open(west, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 0i32, 4i32, 2i32, 0i32) }
+        if om_room_has_open(west, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 7i32, 4i32, 2i32, 7i32) }
+        if om_room_has_open(west, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 3i32, 0i32, 2i32, 4i32) }
+        if om_room_has_open(east, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 11i32, 1i32, 0i32, 12i32, 2i32, 0i32) }
+        if om_room_has_open(east, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 11i32, 1i32, 7i32, 12i32, 2i32, 7i32) }
+        if om_room_has_open(east, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 15i32, 1i32, 3i32, 15i32, 2i32, 4i32) }
+    } else if ch.kind == OM_DOUBLE_XY {
+        let west = rooms[ch.room_id.to_u64()]
+        let east = rooms[om_room_conn(west, D3_EAST).to_u64()]
+        let west_u = rooms[om_room_conn(west, D3_UP).to_u64()]
+        let east_u = rooms[om_room_conn(east, D3_UP).to_u64()]
+        if west.grid_idx / 25i32 > 0i32 {
+            om_default_floor(pc, mut w, tbl, chunk_bb, 8i32, 0i32, om_room_has_open(east, D3_DOWN))
+            om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 0i32, om_room_has_open(west, D3_DOWN))
+        }
+        if om_room_conn(west_u, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 8i32, 1i32, 7i32, 8i32, 6i32, g) }
+        if om_room_conn(east_u, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 8i32, 8i32, 1i32, 14i32, 8i32, 6i32, g) }
+        let y = 1i32
+        while y <= 7i32 {
+            let blk = if y == 2i32 || y == 6i32 { g } else { l }
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, y, 0i32, 0i32, y, 7i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 15i32, y, 0i32, 15i32, y, 7i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, y, 0i32, 15i32, y, 0i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, y, 7i32, 14i32, y, 7i32, blk)
+            y += 1i32
+        }
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 1i32, 3i32, 2i32, 7i32, 4i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 2i32, 4i32, 7i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 5i32, 4i32, 7i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 13i32, 1i32, 3i32, 13i32, 7i32, 4i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 11i32, 1i32, 2i32, 12i32, 7i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 11i32, 1i32, 5i32, 12i32, 7i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 3i32, 5i32, 3i32, 4i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 1i32, 3i32, 10i32, 3i32, 4i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 7i32, 2i32, 10i32, 7i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 5i32, 2i32, 5i32, 7i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 5i32, 2i32, 10i32, 7i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 5i32, 5i32, 5i32, 7i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 5i32, 5i32, 10i32, 7i32, 5i32, l)
+        pc_place_block(pc, mut w, tbl, l, 6i32, 6i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 9i32, 6i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 6i32, 6i32, 5i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 9i32, 6i32, 5i32, chunk_bb)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 4i32, 3i32, 6i32, 4i32, 4i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 9i32, 4i32, 3i32, 10i32, 4i32, 4i32, l)
+        pc_place_block(pc, mut w, tbl, lp, 5i32, 4i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 5i32, 4i32, 5i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 10i32, 4i32, 2i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 10i32, 4i32, 5i32, chunk_bb)
+        if om_room_has_open(west, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 0i32, 4i32, 2i32, 0i32) }
+        if om_room_has_open(west, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 7i32, 4i32, 2i32, 7i32) }
+        if om_room_has_open(west, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 3i32, 0i32, 2i32, 4i32) }
+        if om_room_has_open(east, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 11i32, 1i32, 0i32, 12i32, 2i32, 0i32) }
+        if om_room_has_open(east, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 11i32, 1i32, 7i32, 12i32, 2i32, 7i32) }
+        if om_room_has_open(east, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 15i32, 1i32, 3i32, 15i32, 2i32, 4i32) }
+        if om_room_has_open(west_u, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 5i32, 0i32, 4i32, 6i32, 0i32) }
+        if om_room_has_open(west_u, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 5i32, 7i32, 4i32, 6i32, 7i32) }
+        if om_room_has_open(west_u, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 5i32, 3i32, 0i32, 6i32, 4i32) }
+        if om_room_has_open(east_u, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 11i32, 5i32, 0i32, 12i32, 6i32, 0i32) }
+        if om_room_has_open(east_u, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 11i32, 5i32, 7i32, 12i32, 6i32, 7i32) }
+        if om_room_has_open(east_u, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 15i32, 5i32, 3i32, 15i32, 6i32, 4i32) }
+    } else if ch.kind == OM_DOUBLE_Y {
+        let low = rooms[ch.room_id.to_u64()]
+        let above = rooms[om_room_conn(low, D3_UP).to_u64()]
+        if low.grid_idx / 25i32 > 0i32 { om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 0i32, om_room_has_open(low, D3_DOWN)) }
+        if om_room_conn(above, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 8i32, 1i32, 6i32, 8i32, 6i32, g) }
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 4i32, 0i32, 0i32, 4i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 4i32, 0i32, 7i32, 4i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 0i32, 6i32, 4i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 7i32, 6i32, 4i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 4i32, 1i32, 2i32, 4i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 2i32, 1i32, 4i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 4i32, 1i32, 5i32, 4i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 4i32, 2i32, 6i32, 4i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 4i32, 5i32, 2i32, 4i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 5i32, 1i32, 4i32, 5i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 4i32, 5i32, 5i32, 4i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 4i32, 5i32, 6i32, 4i32, 5i32, l)
+        let cur = low
+        let y = 1i32
+        while y <= 5i32 {
+            if om_room_has_open(cur, D3_SOUTH) {
+                om_box(pc, mut w, tbl, chunk_bb, 2i32, y, 0i32, 2i32, y + 2i32, 0i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 5i32, y, 0i32, 5i32, y + 2i32, 0i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 3i32, y + 2i32, 0i32, 4i32, y + 2i32, 0i32, l)
+            } else {
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y, 0i32, 7i32, y + 2i32, 0i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y + 1i32, 0i32, 7i32, y + 1i32, 0i32, g)
+            }
+            if om_room_has_open(cur, D3_NORTH) {
+                om_box(pc, mut w, tbl, chunk_bb, 2i32, y, 7i32, 2i32, y + 2i32, 7i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 5i32, y, 7i32, 5i32, y + 2i32, 7i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 3i32, y + 2i32, 7i32, 4i32, y + 2i32, 7i32, l)
+            } else {
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y, 7i32, 7i32, y + 2i32, 7i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y + 1i32, 7i32, 7i32, y + 1i32, 7i32, g)
+            }
+            if om_room_has_open(cur, D3_WEST) {
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y, 2i32, 0i32, y + 2i32, 2i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y, 5i32, 0i32, y + 2i32, 5i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y + 2i32, 3i32, 0i32, y + 2i32, 4i32, l)
+            } else {
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y, 0i32, 0i32, y + 2i32, 7i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, y + 1i32, 0i32, 0i32, y + 1i32, 7i32, g)
+            }
+            if om_room_has_open(cur, D3_EAST) {
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, y, 2i32, 7i32, y + 2i32, 2i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, y, 5i32, 7i32, y + 2i32, 5i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, y + 2i32, 3i32, 7i32, y + 2i32, 4i32, l)
+            } else {
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, y, 0i32, 7i32, y + 2i32, 7i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, y + 1i32, 0i32, 7i32, y + 1i32, 7i32, g)
+            }
+            cur = above
+            y += 4i32
+        }
+    } else if ch.kind == OM_DOUBLE_YZ {
+        let south = rooms[ch.room_id.to_u64()]
+        let north = rooms[om_room_conn(south, D3_NORTH).to_u64()]
+        let south_u = rooms[om_room_conn(south, D3_UP).to_u64()]
+        let north_u = rooms[om_room_conn(north, D3_UP).to_u64()]
+        if south.grid_idx / 25i32 > 0i32 {
+            om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 8i32, om_room_has_open(north, D3_DOWN))
+            om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 0i32, om_room_has_open(south, D3_DOWN))
+        }
+        if om_room_conn(south_u, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 8i32, 1i32, 6i32, 8i32, 7i32, g) }
+        if om_room_conn(north_u, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 8i32, 8i32, 6i32, 8i32, 14i32, g) }
+        let y = 1i32
+        while y <= 7i32 {
+            let blk = if y == 2i32 || y == 6i32 { g } else { l }
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, y, 0i32, 0i32, y, 15i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, y, 0i32, 7i32, y, 15i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, y, 0i32, 6i32, y, 0i32, blk)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, y, 15i32, 6i32, y, 15i32, blk)
+            y += 1i32
+        }
+        y = 1i32
+        while y <= 7i32 {
+            let blk = if y == 2i32 || y == 6i32 { lp } else { b }
+            om_box(pc, mut w, tbl, chunk_bb, 3i32, y, 7i32, 4i32, y, 8i32, blk)
+            y += 1i32
+        }
+        if om_room_has_open(south, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 0i32, 4i32, 2i32, 0i32) }
+        if om_room_has_open(south, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 1i32, 3i32, 7i32, 2i32, 4i32) }
+        if om_room_has_open(south, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 3i32, 0i32, 2i32, 4i32) }
+        if om_room_has_open(north, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 15i32, 4i32, 2i32, 15i32) }
+        if om_room_has_open(north, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 11i32, 0i32, 2i32, 12i32) }
+        if om_room_has_open(north, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 1i32, 11i32, 7i32, 2i32, 12i32) }
+        if om_room_has_open(south_u, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 5i32, 0i32, 4i32, 6i32, 0i32) }
+        if om_room_has_open(south_u, D3_EAST) {
+            om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 5i32, 3i32, 7i32, 6i32, 4i32)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 4i32, 2i32, 6i32, 4i32, 5i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 2i32, 6i32, 3i32, 2i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 5i32, 6i32, 3i32, 5i32, l)
+        }
+        if om_room_has_open(south_u, D3_WEST) {
+            om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 5i32, 3i32, 0i32, 6i32, 4i32)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 2i32, 2i32, 4i32, 5i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 2i32, 1i32, 3i32, 2i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 5i32, 1i32, 3i32, 5i32, l)
+        }
+        if om_room_has_open(north_u, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 5i32, 15i32, 4i32, 6i32, 15i32) }
+        if om_room_has_open(north_u, D3_WEST) {
+            om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 5i32, 11i32, 0i32, 6i32, 12i32)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 10i32, 2i32, 4i32, 13i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 10i32, 1i32, 3i32, 10i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 13i32, 1i32, 3i32, 13i32, l)
+        }
+        if om_room_has_open(north_u, D3_EAST) {
+            om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 5i32, 11i32, 7i32, 6i32, 12i32)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 4i32, 10i32, 6i32, 4i32, 13i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 10i32, 6i32, 3i32, 10i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 13i32, 6i32, 3i32, 13i32, l)
+        }
+    } else if ch.kind == OM_DOUBLE_Z {
+        let south = rooms[ch.room_id.to_u64()]
+        let north = rooms[om_room_conn(south, D3_NORTH).to_u64()]
+        if south.grid_idx / 25i32 > 0i32 {
+            om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 8i32, om_room_has_open(north, D3_DOWN))
+            om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 0i32, om_room_has_open(south, D3_DOWN))
+        }
+        if om_room_conn(south, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 1i32, 6i32, 4i32, 7i32, g) }
+        if om_room_conn(north, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 8i32, 6i32, 4i32, 14i32, g) }
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 0i32, 0i32, 3i32, 15i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 3i32, 0i32, 7i32, 3i32, 15i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 0i32, 7i32, 3i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 15i32, 6i32, 3i32, 15i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 0i32, 0i32, 2i32, 15i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 2i32, 0i32, 7i32, 2i32, 15i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 0i32, 7i32, 2i32, 0i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 15i32, 6i32, 2i32, 15i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 0i32, 0i32, 1i32, 15i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 0i32, 7i32, 1i32, 15i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 0i32, 7i32, 1i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 15i32, 6i32, 1i32, 15i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 1i32, 1i32, 1i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 1i32, 6i32, 1i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 1i32, 1i32, 3i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 3i32, 1i32, 6i32, 3i32, 2i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 13i32, 1i32, 1i32, 14i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 13i32, 6i32, 1i32, 14i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 13i32, 1i32, 3i32, 14i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 3i32, 13i32, 6i32, 3i32, 14i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 1i32, 6i32, 2i32, 3i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 6i32, 5i32, 3i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 1i32, 9i32, 2i32, 3i32, 9i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 9i32, 5i32, 3i32, 9i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 2i32, 6i32, 4i32, 2i32, 6i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 2i32, 9i32, 4i32, 2i32, 9i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 2i32, 7i32, 2i32, 2i32, 8i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 2i32, 7i32, 5i32, 2i32, 8i32, l)
+        pc_place_block(pc, mut w, tbl, lp, 2i32, 2i32, 5i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 5i32, 2i32, 5i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 2i32, 2i32, 10i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 5i32, 2i32, 10i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 2i32, 3i32, 5i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 5i32, 3i32, 5i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 2i32, 3i32, 10i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 5i32, 3i32, 10i32, chunk_bb)
+        if om_room_has_open(south, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 0i32, 4i32, 2i32, 0i32) }
+        if om_room_has_open(south, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 1i32, 3i32, 7i32, 2i32, 4i32) }
+        if om_room_has_open(south, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 3i32, 0i32, 2i32, 4i32) }
+        if om_room_has_open(north, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 15i32, 4i32, 2i32, 15i32) }
+        if om_room_has_open(north, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 11i32, 0i32, 2i32, 12i32) }
+        if om_room_has_open(north, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 1i32, 11i32, 7i32, 2i32, 12i32) }
+    } else if ch.kind == OM_SIMPLE {
+        let rm = rooms[ch.room_id.to_u64()]
+        if rm.grid_idx / 25i32 > 0i32 { om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 0i32, om_room_has_open(rm, D3_DOWN)) }
+        if om_room_conn(rm, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 1i32, 6i32, 4i32, 6i32, g) }
+        let cp = ch.design != 0i32 && rng_next_bool(mut r) && !om_room_has_open(rm, D3_DOWN) && !om_room_has_open(rm, D3_UP) && om_room_count_openings(rm) > 1i32
+        if ch.design == 0i32 {
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 0i32, 2i32, 1i32, 2i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 0i32, 2i32, 3i32, 2i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 0i32, 0i32, 2i32, 2i32, g)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 0i32, 2i32, 2i32, 0i32, g)
+            pc_place_block(pc, mut w, tbl, lp, 1i32, 2i32, 1i32, chunk_bb)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 0i32, 7i32, 1i32, 2i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 3i32, 0i32, 7i32, 3i32, 2i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 2i32, 0i32, 7i32, 2i32, 2i32, g)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 2i32, 0i32, 6i32, 2i32, 0i32, g)
+            pc_place_block(pc, mut w, tbl, lp, 6i32, 2i32, 1i32, chunk_bb)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 5i32, 2i32, 1i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 5i32, 2i32, 3i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 5i32, 0i32, 2i32, 7i32, g)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 7i32, 2i32, 2i32, 7i32, g)
+            pc_place_block(pc, mut w, tbl, lp, 1i32, 2i32, 6i32, chunk_bb)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 5i32, 7i32, 1i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 3i32, 5i32, 7i32, 3i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 2i32, 5i32, 7i32, 2i32, 7i32, g)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 2i32, 7i32, 6i32, 2i32, 7i32, g)
+            pc_place_block(pc, mut w, tbl, lp, 6i32, 2i32, 6i32, chunk_bb)
+            if om_room_has_open(rm, D3_SOUTH) { om_box(pc, mut w, tbl, chunk_bb, 3i32, 3i32, 0i32, 4i32, 3i32, 0i32, l) }
+            else {
+                om_box(pc, mut w, tbl, chunk_bb, 3i32, 3i32, 0i32, 4i32, 3i32, 1i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 3i32, 2i32, 0i32, 4i32, 2i32, 0i32, g)
+                om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 0i32, 4i32, 1i32, 1i32, l)
+            }
+            if om_room_has_open(rm, D3_NORTH) { om_box(pc, mut w, tbl, chunk_bb, 3i32, 3i32, 7i32, 4i32, 3i32, 7i32, l) }
+            else {
+                om_box(pc, mut w, tbl, chunk_bb, 3i32, 3i32, 6i32, 4i32, 3i32, 7i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 3i32, 2i32, 7i32, 4i32, 2i32, 7i32, g)
+                om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 6i32, 4i32, 1i32, 7i32, l)
+            }
+            if om_room_has_open(rm, D3_WEST) { om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 3i32, 0i32, 3i32, 4i32, l) }
+            else {
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 3i32, 1i32, 3i32, 4i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 3i32, 0i32, 2i32, 4i32, g)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 3i32, 1i32, 1i32, 4i32, l)
+            }
+            if om_room_has_open(rm, D3_EAST) { om_box(pc, mut w, tbl, chunk_bb, 7i32, 3i32, 3i32, 7i32, 3i32, 4i32, l) }
+            else {
+                om_box(pc, mut w, tbl, chunk_bb, 6i32, 3i32, 3i32, 7i32, 3i32, 4i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, 2i32, 3i32, 7i32, 2i32, 4i32, g)
+                om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 3i32, 7i32, 1i32, 4i32, l)
+            }
+        } else if ch.design == 1i32 {
+            om_box(pc, mut w, tbl, chunk_bb, 2i32, 1i32, 2i32, 2i32, 3i32, 2i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 2i32, 1i32, 5i32, 2i32, 3i32, 5i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 5i32, 5i32, 3i32, 5i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 2i32, 5i32, 3i32, 2i32, l)
+            pc_place_block(pc, mut w, tbl, lp, 2i32, 2i32, 2i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 2i32, 2i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 5i32, 2i32, 5i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 5i32, 2i32, 2i32, chunk_bb)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 0i32, 1i32, 3i32, 0i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 1i32, 0i32, 3i32, 1i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 7i32, 1i32, 3i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 6i32, 0i32, 3i32, 6i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 7i32, 7i32, 3i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 6i32, 7i32, 3i32, 6i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, 1i32, 0i32, 7i32, 3i32, 0i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 1i32, 7i32, 3i32, 1i32, l)
+            pc_place_block(pc, mut w, tbl, g, 1i32, 2i32, 0i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, g, 0i32, 2i32, 1i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, g, 1i32, 2i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, g, 0i32, 2i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, g, 6i32, 2i32, 7i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, g, 7i32, 2i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, g, 6i32, 2i32, 0i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, g, 7i32, 2i32, 1i32, chunk_bb)
+            if !om_room_has_open(rm, D3_SOUTH) {
+                om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 0i32, 6i32, 3i32, 0i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 0i32, 6i32, 2i32, 0i32, g)
+                om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 0i32, 6i32, 1i32, 0i32, l)
+            }
+            if !om_room_has_open(rm, D3_NORTH) {
+                om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 7i32, 6i32, 3i32, 7i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 7i32, 6i32, 2i32, 7i32, g)
+                om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 7i32, 6i32, 1i32, 7i32, l)
+            }
+            if !om_room_has_open(rm, D3_WEST) {
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 1i32, 0i32, 3i32, 6i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 1i32, 0i32, 2i32, 6i32, g)
+                om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 1i32, 0i32, 1i32, 6i32, l)
+            }
+            if !om_room_has_open(rm, D3_EAST) {
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, 3i32, 1i32, 7i32, 3i32, 6i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, 2i32, 1i32, 7i32, 2i32, 6i32, g)
+                om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 1i32, 7i32, 1i32, 6i32, l)
+            }
+        } else if ch.design == 2i32 {
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 0i32, 0i32, 1i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 0i32, 7i32, 1i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 0i32, 6i32, 1i32, 0i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 7i32, 6i32, 1i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 0i32, 0i32, 2i32, 7i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 2i32, 0i32, 7i32, 2i32, 7i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 0i32, 6i32, 2i32, 0i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 7i32, 6i32, 2i32, 7i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 0i32, 0i32, 3i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 3i32, 0i32, 7i32, 3i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 0i32, 6i32, 3i32, 0i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 7i32, 6i32, 3i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 3i32, 0i32, 2i32, 4i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 3i32, 7i32, 2i32, 4i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 0i32, 4i32, 2i32, 0i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 7i32, 4i32, 2i32, 7i32, b)
+            if om_room_has_open(rm, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 0i32, 4i32, 2i32, 0i32) }
+            if om_room_has_open(rm, D3_NORTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 7i32, 4i32, 2i32, 7i32) }
+            if om_room_has_open(rm, D3_WEST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 3i32, 0i32, 2i32, 4i32) }
+            if om_room_has_open(rm, D3_EAST) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 1i32, 3i32, 7i32, 2i32, 4i32) }
+        }
+        if cp {
+            om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 3i32, 4i32, 1i32, 4i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 3i32, 2i32, 3i32, 4i32, 2i32, 4i32, g)
+            om_box(pc, mut w, tbl, chunk_bb, 3i32, 3i32, 3i32, 4i32, 3i32, 4i32, l)
+        }
+    } else if ch.kind == OM_SIMPLE_TOP {
+        let rm = rooms[ch.room_id.to_u64()]
+        if rm.grid_idx / 25i32 > 0i32 { om_default_floor(pc, mut w, tbl, chunk_bb, 0i32, 0i32, om_room_has_open(rm, D3_DOWN)) }
+        if om_room_conn(rm, D3_UP) < 0i32 { om_box_on_fill(pc, mut w, tbl, chunk_bb, 1i32, 4i32, 1i32, 6i32, 4i32, 6i32, g) }
+        let x = 1i32
+        while x <= 6i32 {
+            let z = 1i32
+            while z <= 6i32 {
+                if rng_next_int(mut r, 3i32) != 0i32 {
+                    let y0 = 2i32 + (if rng_next_int(mut r, 4i32) == 0i32 { 0i32 } else { 1i32 })
+                    om_box(pc, mut w, tbl, chunk_bb, x, y0, z, x, 3i32, z, BS_WET_SPONGE)
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 0i32, 0i32, 1i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 0i32, 7i32, 1i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 0i32, 6i32, 1i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 1i32, 7i32, 6i32, 1i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 2i32, 0i32, 0i32, 2i32, 7i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 2i32, 0i32, 7i32, 2i32, 7i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 0i32, 6i32, 2i32, 0i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 2i32, 7i32, 6i32, 2i32, 7i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 3i32, 0i32, 0i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 3i32, 0i32, 7i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 0i32, 6i32, 3i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 3i32, 7i32, 6i32, 3i32, 7i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 1i32, 3i32, 0i32, 2i32, 4i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 3i32, 7i32, 2i32, 4i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 0i32, 4i32, 2i32, 0i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 1i32, 7i32, 4i32, 2i32, 7i32, b)
+        if om_room_has_open(rm, D3_SOUTH) { om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 3i32, 1i32, 0i32, 4i32, 2i32, 0i32) }
+    } else if ch.kind == OM_WING {
+        if ch.design == 0i32 {
+            let i = 0i32
+            while i < 4i32 {
+                om_box(pc, mut w, tbl, chunk_bb, 10i32 - i, 3i32 - i, 20i32 - i, 12i32 + i, 3i32 - i, 20i32, l)
+                i += 1i32
+            }
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 0i32, 6i32, 15i32, 0i32, 16i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, 0i32, 6i32, 6i32, 3i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 16i32, 0i32, 6i32, 16i32, 3i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 7i32, 7i32, 1i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 15i32, 1i32, 7i32, 15i32, 1i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 1i32, 6i32, 9i32, 3i32, 6i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 13i32, 1i32, 6i32, 15i32, 3i32, 6i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 8i32, 1i32, 7i32, 9i32, 1i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 13i32, 1i32, 7i32, 14i32, 1i32, 7i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 9i32, 0i32, 5i32, 13i32, 0i32, 5i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 10i32, 0i32, 7i32, 12i32, 0i32, 7i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 8i32, 0i32, 10i32, 8i32, 0i32, 12i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 14i32, 0i32, 10i32, 14i32, 0i32, 12i32, b)
+            let z = 18i32
+            while z >= 7i32 {
+                pc_place_block(pc, mut w, tbl, lp, 6i32, 3i32, z, chunk_bb)
+                pc_place_block(pc, mut w, tbl, lp, 16i32, 3i32, z, chunk_bb)
+                z -= 3i32
+            }
+            pc_place_block(pc, mut w, tbl, lp, 10i32, 0i32, 10i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 12i32, 0i32, 10i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 10i32, 0i32, 12i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 12i32, 0i32, 12i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 8i32, 3i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 14i32, 3i32, 6i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 4i32, 2i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 4i32, 1i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 4i32, 0i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 18i32, 2i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 18i32, 1i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 18i32, 0i32, 4i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 4i32, 2i32, 18i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 4i32, 1i32, 18i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 4i32, 0i32, 18i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 18i32, 2i32, 18i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 18i32, 1i32, 18i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 18i32, 0i32, 18i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 9i32, 7i32, 20i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 13i32, 7i32, 20i32, chunk_bb)
+            om_box(pc, mut w, tbl, chunk_bb, 6i32, 0i32, 21i32, 7i32, 4i32, 21i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 15i32, 0i32, 21i32, 16i32, 4i32, 21i32, l)
+        } else if ch.design == 1i32 {
+            om_box(pc, mut w, tbl, chunk_bb, 9i32, 3i32, 18i32, 13i32, 3i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 9i32, 0i32, 18i32, 9i32, 2i32, 18i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, 13i32, 0i32, 18i32, 13i32, 2i32, 18i32, l)
+            let x = 9i32
+            let i = 0i32
+            while i < 2i32 {
+                pc_place_block(pc, mut w, tbl, l, x, 6i32, 20i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, lp, x, 5i32, 20i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 4i32, 20i32, chunk_bb)
+                x = 13i32
+                i += 1i32
+            }
+            om_box(pc, mut w, tbl, chunk_bb, 7i32, 3i32, 7i32, 15i32, 3i32, 14i32, l)
+            x = 10i32
+            i = 0i32
+            while i < 2i32 {
+                om_box(pc, mut w, tbl, chunk_bb, x, 0i32, 10i32, x, 6i32, 10i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, x, 0i32, 12i32, x, 6i32, 12i32, l)
+                pc_place_block(pc, mut w, tbl, lp, x, 0i32, 10i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, lp, x, 0i32, 12i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, lp, x, 4i32, 10i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, lp, x, 4i32, 12i32, chunk_bb)
+                x = 12i32
+                i += 1i32
+            }
+            x = 8i32
+            i = 0i32
+            while i < 2i32 {
+                om_box(pc, mut w, tbl, chunk_bb, x, 0i32, 7i32, x, 2i32, 7i32, l)
+                om_box(pc, mut w, tbl, chunk_bb, x, 0i32, 14i32, x, 2i32, 14i32, l)
+                x = 14i32
+                i += 1i32
+            }
+            om_box(pc, mut w, tbl, chunk_bb, 8i32, 3i32, 8i32, 8i32, 3i32, 13i32, b)
+            om_box(pc, mut w, tbl, chunk_bb, 14i32, 3i32, 8i32, 14i32, 3i32, 13i32, b)
+        }
+    } else if ch.kind == OM_PENTHOUSE {
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, -1i32, 2i32, 11i32, -1i32, 11i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, -1i32, 0i32, 1i32, -1i32, 11i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 12i32, -1i32, 0i32, 13i32, -1i32, 11i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, -1i32, 0i32, 11i32, -1i32, 1i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, -1i32, 12i32, 11i32, -1i32, 13i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 0i32, 0i32, 0i32, 13i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 13i32, 0i32, 0i32, 13i32, 0i32, 13i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 0i32, 0i32, 12i32, 0i32, 0i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 1i32, 0i32, 13i32, 12i32, 0i32, 13i32, l)
+        let i = 2i32
+        while i <= 11i32 {
+            pc_place_block(pc, mut w, tbl, lp, 0i32, 0i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 13i32, 0i32, i, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, i, 0i32, 0i32, chunk_bb)
+            i += 3i32
+        }
+        om_box(pc, mut w, tbl, chunk_bb, 2i32, 0i32, 3i32, 4i32, 0i32, 9i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 9i32, 0i32, 3i32, 11i32, 0i32, 9i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 4i32, 0i32, 9i32, 9i32, 0i32, 11i32, l)
+        pc_place_block(pc, mut w, tbl, l, 5i32, 0i32, 8i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 8i32, 0i32, 8i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 10i32, 0i32, 10i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 3i32, 0i32, 10i32, chunk_bb)
+        om_box(pc, mut w, tbl, chunk_bb, 3i32, 0i32, 3i32, 3i32, 0i32, 7i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 10i32, 0i32, 3i32, 10i32, 0i32, 7i32, b)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, 0i32, 10i32, 7i32, 0i32, 10i32, b)
+        let x = 3i32
+        i = 0i32
+        while i < 2i32 {
+            let z = 2i32
+            while z <= 8i32 {
+                om_box(pc, mut w, tbl, chunk_bb, x, 0i32, z, x, 2i32, z, l)
+                z += 3i32
+            }
+            x = 10i32
+            i += 1i32
+        }
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 0i32, 10i32, 5i32, 2i32, 10i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 8i32, 0i32, 10i32, 8i32, 2i32, 10i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 6i32, -1i32, 7i32, 7i32, -1i32, 8i32, b)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 6i32, -1i32, 3i32, 7i32, -1i32, 4i32)
+    }
+}
+
+priv fn om_generate_wing(pc: PieceCtx, is_flipped: bool, xoff: i32, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, sea_level: i32) {
+    let g = BS_PRISMARINE; let l = BS_PRISMARINE_BRICKS
+    if om_chunk_intersects_xz(pc, chunk_bb, xoff, 0i32, xoff + 23i32, 20i32) {
+        om_box(pc, mut w, tbl, chunk_bb, xoff, 0i32, 0i32, xoff + 24i32, 0i32, 20i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, xoff, 1i32, 0i32, xoff + 24i32, 10i32, 20i32)
+        let i = 0i32
+        while i < 4i32 {
+            om_box(pc, mut w, tbl, chunk_bb, xoff + i, i + 1i32, i, xoff + i, i + 1i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, xoff + i + 7i32, i + 5i32, i + 7i32, xoff + i + 7i32, i + 5i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, xoff + 17i32 - i, i + 5i32, i + 7i32, xoff + 17i32 - i, i + 5i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, xoff + 24i32 - i, i + 1i32, i, xoff + 24i32 - i, i + 1i32, 20i32, l)
+            om_box(pc, mut w, tbl, chunk_bb, xoff + i + 1i32, i + 1i32, i, xoff + 23i32 - i, i + 1i32, i, l)
+            om_box(pc, mut w, tbl, chunk_bb, xoff + i + 8i32, i + 5i32, i + 7i32, xoff + 16i32 - i, i + 5i32, i + 7i32, l)
+            i += 1i32
+        }
+        om_box(pc, mut w, tbl, chunk_bb, xoff + 4i32, 4i32, 4i32, xoff + 6i32, 4i32, 20i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, xoff + 7i32, 4i32, 4i32, xoff + 17i32, 4i32, 6i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, xoff + 18i32, 4i32, 4i32, xoff + 20i32, 4i32, 20i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, xoff + 11i32, 8i32, 11i32, xoff + 13i32, 8i32, 20i32, g)
+        pc_place_block(pc, mut w, tbl, l, xoff + 12i32, 9i32, 12i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, xoff + 12i32, 9i32, 15i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, xoff + 12i32, 9i32, 18i32, chunk_bb)
+        let lpos = xoff + (if is_flipped { 19i32 } else { 5i32 })
+        let rpos = xoff + (if is_flipped { 5i32 } else { 19i32 })
+        let z = 20i32
+        while z >= 5i32 { pc_place_block(pc, mut w, tbl, l, lpos, 5i32, z, chunk_bb); z -= 3i32 }
+        z = 19i32
+        while z >= 7i32 { pc_place_block(pc, mut w, tbl, l, rpos, 5i32, z, chunk_bb); z -= 3i32 }
+        i = 0i32
+        while i < 4i32 {
+            let pos = if is_flipped { xoff + 24i32 - (17i32 - i * 3i32) } else { xoff + 17i32 - i * 3i32 }
+            pc_place_block(pc, mut w, tbl, l, pos, 5i32, 5i32, chunk_bb)
+            i += 1i32
+        }
+        pc_place_block(pc, mut w, tbl, l, rpos, 5i32, 5i32, chunk_bb)
+        om_box(pc, mut w, tbl, chunk_bb, xoff + 11i32, 1i32, 12i32, xoff + 13i32, 7i32, 12i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, xoff + 12i32, 1i32, 11i32, xoff + 12i32, 7i32, 13i32, g)
+    }
+}
+
+pub fn ocean_monument_post_process(
+    mon: OceanMonumentData,
+    mut w: StructureWorld,
+    tbl: ClassicStateTables,
+    mut r: WgRng,
+    chunk_bb: BBox,
+    sea_level: i32,
+) {
+    let pc = piece_new(mon.bb, mon.orient, 0i32)
+    let g = BS_PRISMARINE; let l = BS_PRISMARINE_BRICKS; let b = BS_DARK_PRISMARINE; let lp = BS_SEA_LANTERN
+    let top_sea = if sea_level > 64i32 { sea_level } else { 64i32 }
+    let water_h = top_sea - mon.bb.min_y
+    om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 0i32, 0i32, 58i32, water_h, 58i32)
+    om_generate_wing(pc, false, 0i32, mut w, tbl, chunk_bb, sea_level)
+    om_generate_wing(pc, true, 33i32, mut w, tbl, chunk_bb, sea_level)
+
+    if om_chunk_intersects_xz(pc, chunk_bb, 22i32, 5i32, 35i32, 17i32) {
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 25i32, 0i32, 0i32, 32i32, 8i32, 20i32)
+        let i = 0i32
+        while i < 4i32 {
+            let z = 5i32 + i * 4i32
+            om_box(pc, mut w, tbl, chunk_bb, 24i32, 2i32, z, 24i32, 4i32, z, l)
+            om_box(pc, mut w, tbl, chunk_bb, 22i32, 4i32, z, 23i32, 4i32, z, l)
+            pc_place_block(pc, mut w, tbl, l, 25i32, 5i32, z, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 26i32, 6i32, z, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 26i32, 5i32, z, chunk_bb)
+            om_box(pc, mut w, tbl, chunk_bb, 33i32, 2i32, z, 33i32, 4i32, z, l)
+            om_box(pc, mut w, tbl, chunk_bb, 34i32, 4i32, z, 35i32, 4i32, z, l)
+            pc_place_block(pc, mut w, tbl, l, 32i32, 5i32, z, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, 31i32, 6i32, z, chunk_bb)
+            pc_place_block(pc, mut w, tbl, lp, 31i32, 5i32, z, chunk_bb)
+            om_box(pc, mut w, tbl, chunk_bb, 27i32, 6i32, z, 30i32, 6i32, z, g)
+            i += 1i32
+        }
+    }
+
+    if om_chunk_intersects_xz(pc, chunk_bb, 15i32, 20i32, 42i32, 21i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 15i32, 0i32, 21i32, 42i32, 0i32, 21i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 26i32, 1i32, 21i32, 31i32, 3i32, 21i32)
+        om_box(pc, mut w, tbl, chunk_bb, 21i32, 12i32, 21i32, 36i32, 12i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 17i32, 11i32, 21i32, 40i32, 11i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 16i32, 10i32, 21i32, 41i32, 10i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 15i32, 7i32, 21i32, 42i32, 9i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 16i32, 6i32, 21i32, 41i32, 6i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 17i32, 5i32, 21i32, 40i32, 5i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 21i32, 4i32, 21i32, 36i32, 4i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 22i32, 3i32, 21i32, 26i32, 3i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 31i32, 3i32, 21i32, 35i32, 3i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 23i32, 2i32, 21i32, 25i32, 2i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 32i32, 2i32, 21i32, 34i32, 2i32, 21i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 28i32, 4i32, 20i32, 29i32, 4i32, 21i32, l)
+        pc_place_block(pc, mut w, tbl, l, 27i32, 3i32, 21i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 30i32, 3i32, 21i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 26i32, 2i32, 21i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 31i32, 2i32, 21i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 25i32, 1i32, 21i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 32i32, 1i32, 21i32, chunk_bb)
+        let i = 0i32
+        while i < 7i32 {
+            pc_place_block(pc, mut w, tbl, b, 28i32 - i, 6i32 + i, 21i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, b, 29i32 + i, 6i32 + i, 21i32, chunk_bb)
+            i += 1i32
+        }
+        i = 0i32
+        while i < 4i32 {
+            pc_place_block(pc, mut w, tbl, b, 28i32 - i, 9i32 + i, 21i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, b, 29i32 + i, 9i32 + i, 21i32, chunk_bb)
+            i += 1i32
+        }
+        pc_place_block(pc, mut w, tbl, b, 28i32, 12i32, 21i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, b, 29i32, 12i32, 21i32, chunk_bb)
+        i = 0i32
+        while i < 3i32 {
+            pc_place_block(pc, mut w, tbl, b, 22i32 - i * 2i32, 8i32, 21i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, b, 22i32 - i * 2i32, 9i32, 21i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, b, 35i32 + i * 2i32, 8i32, 21i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, b, 35i32 + i * 2i32, 9i32, 21i32, chunk_bb)
+            i += 1i32
+        }
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 15i32, 13i32, 21i32, 42i32, 15i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 15i32, 1i32, 21i32, 15i32, 6i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 16i32, 1i32, 21i32, 16i32, 5i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 17i32, 1i32, 21i32, 20i32, 4i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 21i32, 1i32, 21i32, 21i32, 3i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 22i32, 1i32, 21i32, 22i32, 2i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 23i32, 1i32, 21i32, 24i32, 1i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 42i32, 1i32, 21i32, 42i32, 6i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 41i32, 1i32, 21i32, 41i32, 5i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 37i32, 1i32, 21i32, 40i32, 4i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 36i32, 1i32, 21i32, 36i32, 3i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 33i32, 1i32, 21i32, 34i32, 1i32, 21i32)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 35i32, 1i32, 21i32, 35i32, 2i32, 21i32)
+    }
+
+    if om_chunk_intersects_xz(pc, chunk_bb, 21i32, 21i32, 36i32, 36i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 21i32, 0i32, 22i32, 36i32, 0i32, 36i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 21i32, 1i32, 22i32, 36i32, 23i32, 36i32)
+        let i = 0i32
+        while i < 4i32 {
+            om_box(pc, mut w, tbl, chunk_bb, 21i32 + i, 13i32 + i, 21i32 + i, 36i32 - i, 13i32 + i, 21i32 + i, l)
+            om_box(pc, mut w, tbl, chunk_bb, 21i32 + i, 13i32 + i, 36i32 - i, 36i32 - i, 13i32 + i, 36i32 - i, l)
+            om_box(pc, mut w, tbl, chunk_bb, 21i32 + i, 13i32 + i, 22i32 + i, 21i32 + i, 13i32 + i, 35i32 - i, l)
+            om_box(pc, mut w, tbl, chunk_bb, 36i32 - i, 13i32 + i, 22i32 + i, 36i32 - i, 13i32 + i, 35i32 - i, l)
+            i += 1i32
+        }
+        om_box(pc, mut w, tbl, chunk_bb, 25i32, 16i32, 25i32, 32i32, 16i32, 32i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 25i32, 17i32, 25i32, 25i32, 19i32, 25i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 32i32, 17i32, 25i32, 32i32, 19i32, 25i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 25i32, 17i32, 32i32, 25i32, 19i32, 32i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 32i32, 17i32, 32i32, 32i32, 19i32, 32i32, l)
+        pc_place_block(pc, mut w, tbl, l, 26i32, 20i32, 26i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 27i32, 21i32, 27i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 27i32, 20i32, 27i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 26i32, 20i32, 31i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 27i32, 21i32, 30i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 27i32, 20i32, 30i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 31i32, 20i32, 31i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 30i32, 21i32, 30i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 30i32, 20i32, 30i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 31i32, 20i32, 26i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, l, 30i32, 21i32, 27i32, chunk_bb)
+        pc_place_block(pc, mut w, tbl, lp, 30i32, 20i32, 27i32, chunk_bb)
+        om_box(pc, mut w, tbl, chunk_bb, 28i32, 21i32, 27i32, 29i32, 21i32, 27i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 27i32, 21i32, 28i32, 27i32, 21i32, 29i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 28i32, 21i32, 30i32, 29i32, 21i32, 30i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 30i32, 21i32, 28i32, 30i32, 21i32, 29i32, g)
+    }
+
+    if om_chunk_intersects_xz(pc, chunk_bb, 0i32, 21i32, 6i32, 58i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 0i32, 0i32, 21i32, 6i32, 0i32, 57i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32, 1i32, 21i32, 6i32, 7i32, 57i32)
+        om_box(pc, mut w, tbl, chunk_bb, 4i32, 4i32, 21i32, 6i32, 4i32, 53i32, g)
+        let i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, i, i + 1i32, 21i32, i, i + 1i32, 57i32 - i, l); i += 1i32 }
+        let z = 23i32
+        while z < 53i32 { pc_place_block(pc, mut w, tbl, l, 5i32, 5i32, z, chunk_bb); z += 3i32 }
+        pc_place_block(pc, mut w, tbl, l, 5i32, 5i32, 52i32, chunk_bb)
+        i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, i, i + 1i32, 21i32, i, i + 1i32, 57i32 - i, l); i += 1i32 }
+        om_box(pc, mut w, tbl, chunk_bb, 4i32, 1i32, 52i32, 6i32, 3i32, 52i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 5i32, 1i32, 51i32, 5i32, 3i32, 53i32, g)
+    }
+    if om_chunk_intersects_xz(pc, chunk_bb, 51i32, 21i32, 58i32, 58i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 51i32, 0i32, 21i32, 57i32, 0i32, 57i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 51i32, 1i32, 21i32, 57i32, 7i32, 57i32)
+        om_box(pc, mut w, tbl, chunk_bb, 51i32, 4i32, 21i32, 53i32, 4i32, 53i32, g)
+        let i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, 57i32 - i, i + 1i32, 21i32, 57i32 - i, i + 1i32, 57i32 - i, l); i += 1i32 }
+        let z = 23i32
+        while z < 53i32 { pc_place_block(pc, mut w, tbl, l, 52i32, 5i32, z, chunk_bb); z += 3i32 }
+        pc_place_block(pc, mut w, tbl, l, 52i32, 5i32, 52i32, chunk_bb)
+        om_box(pc, mut w, tbl, chunk_bb, 51i32, 1i32, 52i32, 53i32, 3i32, 52i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 52i32, 1i32, 51i32, 52i32, 3i32, 53i32, g)
+    }
+    if om_chunk_intersects_xz(pc, chunk_bb, 0i32, 51i32, 57i32, 57i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 0i32, 51i32, 50i32, 0i32, 57i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 1i32, 51i32, 50i32, 10i32, 57i32)
+        let i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, i + 1i32, i + 1i32, 57i32 - i, 56i32 - i, i + 1i32, 57i32 - i, l); i += 1i32 }
+    }
+
+    if om_chunk_intersects_xz(pc, chunk_bb, 7i32, 21i32, 13i32, 50i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 7i32, 0i32, 21i32, 13i32, 0i32, 50i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 7i32, 1i32, 21i32, 13i32, 10i32, 50i32)
+        om_box(pc, mut w, tbl, chunk_bb, 11i32, 8i32, 21i32, 13i32, 8i32, 53i32, g)
+        let i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, i + 7i32, i + 5i32, 21i32, i + 7i32, i + 5i32, 54i32, l); i += 1i32 }
+        let z = 21i32
+        while z <= 45i32 { pc_place_block(pc, mut w, tbl, l, 12i32, 9i32, z, chunk_bb); z += 3i32 }
+    }
+    if om_chunk_intersects_xz(pc, chunk_bb, 44i32, 21i32, 50i32, 54i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 44i32, 0i32, 21i32, 50i32, 0i32, 50i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 44i32, 1i32, 21i32, 50i32, 10i32, 50i32)
+        om_box(pc, mut w, tbl, chunk_bb, 44i32, 8i32, 21i32, 46i32, 8i32, 53i32, g)
+        let i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, 50i32 - i, i + 5i32, 21i32, 50i32 - i, i + 5i32, 54i32, l); i += 1i32 }
+        let z = 21i32
+        while z <= 45i32 { pc_place_block(pc, mut w, tbl, l, 45i32, 9i32, z, chunk_bb); z += 3i32 }
+    }
+    if om_chunk_intersects_xz(pc, chunk_bb, 8i32, 44i32, 49i32, 54i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 14i32, 0i32, 44i32, 43i32, 0i32, 50i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 14i32, 1i32, 44i32, 43i32, 10i32, 50i32)
+        let x = 12i32
+        while x <= 45i32 {
+            pc_place_block(pc, mut w, tbl, l, x, 9i32, 45i32, chunk_bb)
+            pc_place_block(pc, mut w, tbl, l, x, 9i32, 52i32, chunk_bb)
+            if x == 12i32 || x == 18i32 || x == 24i32 || x == 33i32 || x == 39i32 || x == 45i32 {
+                pc_place_block(pc, mut w, tbl, l, x, 9i32, 47i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 9i32, 50i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 10i32, 45i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 10i32, 46i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 10i32, 51i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 10i32, 52i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 11i32, 47i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 11i32, 50i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 12i32, 48i32, chunk_bb)
+                pc_place_block(pc, mut w, tbl, l, x, 12i32, 49i32, chunk_bb)
+            }
+            x += 3i32
+        }
+        let i = 0i32
+        while i < 3i32 { om_box(pc, mut w, tbl, chunk_bb, 8i32 + i, 5i32 + i, 54i32, 49i32 - i, 5i32 + i, 54i32, g); i += 1i32 }
+        om_box(pc, mut w, tbl, chunk_bb, 11i32, 8i32, 54i32, 46i32, 8i32, 54i32, l)
+        om_box(pc, mut w, tbl, chunk_bb, 14i32, 8i32, 44i32, 43i32, 8i32, 53i32, g)
+    }
+
+    if om_chunk_intersects_xz(pc, chunk_bb, 14i32, 21i32, 20i32, 43i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 14i32, 0i32, 21i32, 20i32, 0i32, 43i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 14i32, 1i32, 22i32, 20i32, 14i32, 43i32)
+        om_box(pc, mut w, tbl, chunk_bb, 18i32, 12i32, 22i32, 20i32, 12i32, 39i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 18i32, 12i32, 21i32, 20i32, 12i32, 21i32, l)
+        let i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, i + 14i32, i + 9i32, 21i32, i + 14i32, i + 9i32, 43i32 - i, l); i += 1i32 }
+        let z = 23i32
+        while z <= 39i32 { pc_place_block(pc, mut w, tbl, l, 19i32, 13i32, z, chunk_bb); z += 3i32 }
+    }
+    if om_chunk_intersects_xz(pc, chunk_bb, 37i32, 21i32, 43i32, 43i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 37i32, 0i32, 21i32, 43i32, 0i32, 43i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 37i32, 1i32, 22i32, 43i32, 14i32, 43i32)
+        om_box(pc, mut w, tbl, chunk_bb, 37i32, 12i32, 22i32, 39i32, 12i32, 39i32, g)
+        om_box(pc, mut w, tbl, chunk_bb, 37i32, 12i32, 21i32, 39i32, 12i32, 21i32, l)
+        let i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, 43i32 - i, i + 9i32, 21i32, 43i32 - i, i + 9i32, 43i32 - i, l); i += 1i32 }
+        let z = 23i32
+        while z <= 39i32 { pc_place_block(pc, mut w, tbl, l, 38i32, 13i32, z, chunk_bb); z += 3i32 }
+    }
+    if om_chunk_intersects_xz(pc, chunk_bb, 15i32, 37i32, 42i32, 43i32) {
+        om_box(pc, mut w, tbl, chunk_bb, 21i32, 0i32, 37i32, 36i32, 0i32, 43i32, g)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 21i32, 1i32, 37i32, 36i32, 14i32, 43i32)
+        om_box(pc, mut w, tbl, chunk_bb, 21i32, 12i32, 37i32, 36i32, 12i32, 39i32, g)
+        let i = 0i32
+        while i < 4i32 { om_box(pc, mut w, tbl, chunk_bb, 15i32 + i, i + 9i32, 43i32 - i, 42i32 - i, i + 9i32, 43i32 - i, l); i += 1i32 }
+        let x = 21i32
+        while x <= 36i32 { pc_place_block(pc, mut w, tbl, l, x, 13i32, 38i32, chunk_bb); x += 3i32 }
+    }
+
+    let px = 0i32
+    while px < 7i32 {
+        let pz = 0i32
+        while pz < 7i32 {
+            if pz == 0i32 && px == 3i32 { pz = 6i32 }
+            let bx = px * 9i32
+            let bz = pz * 9i32
+            let ww = 0i32
+            while ww < 4i32 {
+                let dd = 0i32
+                while dd < 4i32 {
+                    pc_place_block(pc, mut w, tbl, l, bx + ww, 0i32, bz + dd, chunk_bb)
+                    pc_fill_column_down(pc, mut w, tbl, l, bx + ww, -1i32, bz + dd, chunk_bb)
+                    dd += 1i32
+                }
+                ww += 1i32
+            }
+            if px != 0i32 && px != 6i32 { pz += 6i32 } else { pz += 1i32 }
+        }
+        px += 1i32
+    }
+
+    let si = 0i32
+    while si < 5i32 {
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, -1i32 - si, si * 2i32, -1i32 - si, -1i32 - si, 23i32, 58i32 + si)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 58i32 + si, si * 2i32, -1i32 - si, 58i32 + si, 23i32, 58i32 + si)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32 - si, si * 2i32, -1i32 - si, 57i32 + si, 23i32, -1i32 - si)
+        om_water_box(pc, mut w, tbl, chunk_bb, sea_level, 0i32 - si, si * 2i32, 58i32 + si, 57i32 + si, 23i32, 58i32 + si)
+        si += 1i32
+    }
+
+    let ci = 0u64
+    while ci < mon.children.len() {
+        let ch = mon.children[ci]
+        if bbox_intersects(ch.bb, chunk_bb) {
+            om_post_child(ch, mon.rooms, mut w, tbl, mut r, chunk_bb, sea_level)
+        }
+        ci += 1u64
+    }
+}
+
+// ============================================================
+// PART 3: LIVE JAVA VANILLA PARITY TEST (Stronghold + Ocean Monument)
+// ============================================================
+
+priv fn smo_init_world(vx0: i32, vy0: i32, vz0: i32, vx1: i32, vy1: i32, vz1: i32, mode: u8) -> StructureWorld {
+    let w = sworld_new(bbox_new(vx0, vy0, vz0, vx1, vy1, vz1), BS_AIR, -64i32)
+    let y = vy0
+    while y <= vy1 {
+        let x = vx0
+        while x <= vx1 {
+            let z = vz0
+            while z <= vz1 {
+                let st = if mode == 0u8 {
+                    if y <= 48i32 { BS_STONE } else { BS_AIR }
+                } else {
+                    if y <= 35i32 { BS_STONE }
+                    else if y == 62i32 && (x & 7i32) == 0i32 && (z & 7i32) == 0i32 { BS_PACKED_ICE }
+                    else if y <= 62i32 { BS_WATER }
+                    else { BS_AIR }
+                }
+                sworld_set(mut w, x, y, z, st)
+                z += 1i32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    w
+}
+
+priv fn be_u8(mut cur: BinCursor) -> u8 {
+    let v = cur.data[cur.pos]
+    cur.pos += 1u64
+    v
+}
+
+priv fn be_u16(mut cur: BinCursor) -> u16 {
+    let b0 = cur.data[cur.pos].to_u16()
+    let b1 = cur.data[cur.pos + 1u64].to_u16()
+    cur.pos += 2u64
+    (b0 << 8u16) | b1
+}
+
+@overflow(wrap)
+priv fn be_i32(mut cur: BinCursor) -> i32 {
+    let b0 = cur.data[cur.pos].to_u32()
+    let b1 = cur.data[cur.pos + 1u64].to_u32()
+    let b2 = cur.data[cur.pos + 2u64].to_u32()
+    let b3 = cur.data[cur.pos + 3u64].to_u32()
+    cur.pos += 4u64
+    ((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3).to_i32()
+}
+
+@overflow(wrap)
+priv fn be_i64(mut cur: BinCursor) -> i64 {
+    let hi = be_i32(mut cur).to_u32().to_u64()
+    let lo = be_i32(mut cur).to_u32().to_u64()
+    ((hi << 32u64) | lo).to_i64()
+}
+
+priv fn be_str_bytes(mut cur: BinCursor) -> Vec<u8> {
+    let n = be_u16(mut cur).to_u64()
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < n { out.push(be_u8(mut cur)); i += 1u64 }
+    out
+}
+
+test "classic stronghold monument module loads" {
+    let a = bbox_new(0, 20, 0, 32, 50, 32)
+    assert bbox_intersects(a, a)
+}

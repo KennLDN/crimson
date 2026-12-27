@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Runtime binary table loader (data/tables/*.bin, outside git).
+// DO NOT EDIT MANUALLY - run tools/gen_path_tables.py
+namespace crimson_mobs.path_tables
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+
+pub const PT_BLOCKED: u8 = 0
+pub const PT_OPEN: u8 = 1
+pub const PT_WALKABLE: u8 = 2
+pub const PT_WALKABLE_DOOR: u8 = 3
+pub const PT_DROP_DOWN: u8 = 4
+pub const PT_POWDER_SNOW: u8 = 5
+pub const PT_ON_TOP_OF_POWDER_SNOW: u8 = 6
+pub const PT_FENCE: u8 = 7
+pub const PT_LAVA: u8 = 8
+pub const PT_WATER: u8 = 9
+pub const PT_WATER_BORDER: u8 = 10
+pub const PT_RAIL: u8 = 11
+pub const PT_UNPASSABLE_RAIL: u8 = 12
+pub const PT_FIRE_IN_NEIGHBOR: u8 = 13
+pub const PT_FIRE: u8 = 14
+pub const PT_DAMAGING_IN_NEIGHBOR: u8 = 15
+pub const PT_DAMAGING: u8 = 16
+pub const PT_DOOR_OPEN: u8 = 17
+pub const PT_DOOR_WOOD_CLOSED: u8 = 18
+pub const PT_DOOR_IRON_CLOSED: u8 = 19
+pub const PT_BREACH: u8 = 20
+pub const PT_LEAVES: u8 = 21
+pub const PT_STICKY: u8 = 22
+pub const PT_AVOID_IN_AIR: u8 = 23
+pub const PT_DAMAGE_CAUTIOUS: u8 = 24
+pub const PT_ON_TOP_OF_DROP_DOWN: u8 = 25
+pub const PT_BIG_MOBS_CLOSE_TO_DANGER: u8 = 26
+pub const PT_COUNT: u64 = 27
+
+pub const FL_HAS_COLLISION: u8 = 1
+pub const FL_IS_WATER: u8 = 2
+pub const FL_IS_FLOATABLE: u8 = 4
+pub const FL_IS_AIR: u8 = 8
+pub const FL_WATER_PATHFINDABLE: u8 = 16
+pub const FL_FLUID_EMPTY: u8 = 32
+
+pub struct PathTables {
+    pub n_states: u32,
+    pub default_malus: Vec<f32>,
+    pub state_pt: Vec<u8>,
+    pub state_max_y_q: Vec<u8>,
+    pub state_flags: Vec<u8>,
+}
+
+
+priv fn b64_val(c: u8) -> i32 {
+    if c >= 65 && c <= 90 { return (c - 65).to_i32() }
+    if c >= 97 && c <= 122 { return (c - 97 + 26).to_i32() }
+    if c >= 48 && c <= 57 { return (c - 48 + 52).to_i32() }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    -1
+}
+
+priv fn decode_b64(s: str) -> Vec<u8> {
+    let n = s.len()
+        let out = Vec.with_capacity((n / 4) * 3)
+    let i: u64 = 0
+    while i + 3 < n {
+        let v0 = b64_val(s.byte(i))
+        let v1 = b64_val(s.byte(i + 1))
+        let v2 = b64_val(s.byte(i + 2))
+        let v3 = b64_val(s.byte(i + 3))
+        if v0 >= 0 && v1 >= 0 {
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+            if v2 >= 0 {
+                out.push((((v1 & 15) << 4) | (v2 >> 2)).to_u8())
+                if v3 >= 0 {
+                    out.push((((v2 & 3) << 6) | v3).to_u8())
+                }
+            }
+        }
+        i += 4
+    }
+    out
+}
+
+priv fn rd_u16(b: Vec<u8>, p: u64) -> u16 {
+    b[p].to_u16() | (b[p + 1].to_u16() << 8)
+}
+
+priv fn rd_u32(b: Vec<u8>, p: u64) -> u32 {
+    b[p].to_u32() | (b[p + 1].to_u32() << 8) | (b[p + 2].to_u32() << 16) | (b[p + 3].to_u32() << 24)
+}
+
+priv fn rd_f32(b: Vec<u8>, p: u64) -> f32 {
+    std.f32.from_bits(rd_u32(b, p))
+}
+
+pub fn load_path_tables() -> PathTables needs { std.sys.Fs } {
+    let raw = read_table_bin("path_tables.bin")
+    let p: u64 = 0
+    let n_states = rd_u32(raw, p); p += 4
+    let n_pts = raw[p].to_u64(); p += 1
+    let default_malus = Vec.with_capacity(n_pts)
+    let i: u64 = 0
+    while i < n_pts {
+        default_malus.push(rd_f32(raw, p)); p += 4
+        i += 1
+    }
+    let n_runs = rd_u32(raw, p).to_u64(); p += 4
+    let ns = n_states.to_u64()
+    let state_pt = Vec.with_capacity(ns)
+    let state_max_y_q = Vec.with_capacity(ns)
+    let state_flags = Vec.with_capacity(ns)
+    let r: u64 = 0
+    while r < n_runs {
+        let cnt = rd_u16(raw, p).to_u64(); p += 2
+        let pt = raw[p]; p += 1
+        let my = raw[p]; p += 1
+        let fl = raw[p]; p += 1
+        let k: u64 = 0
+        while k < cnt {
+            state_pt.push(pt)
+            state_max_y_q.push(my)
+            state_flags.push(fl)
+            k += 1
+        }
+        r += 1
+    }
+    PathTables { n_states, default_malus, state_pt, state_max_y_q, state_flags }
+}

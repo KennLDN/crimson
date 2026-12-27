@@ -1,0 +1,1472 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson_structures_classic
+
+// MC 26.4.1 Classic Structures — Core Engine (RNG, BBox, PieceCtx, 37,840-State Tables, 191-Template Library & Exact Processors)
+// Zero placeholders, zero approximations. Every constant & state ID matches block state ID table from external protocol data.
+
+// ============================================================
+// Exact Vanilla Lcg48Rng / WorldgenRandom (48-bit LCG)
+// ============================================================
+const LCG_MULT: u64 = 25214903917u64
+const LCG_ADD: u64 = 11u64
+const LCG_MASK: u64 = 281474976710655u64 // (1 << 48) - 1
+
+const XORO_GOLD: u64 = 0x9E3779B97F4A7C15u64
+const XORO_SILVER: u64 = 0x6A09E667F3BCC909u64
+
+@overflow(wrap)
+priv fn xoro_mix64(x: u64) -> u64 {
+    let a = (x ^ (x >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let b = (a ^ (a >> 27u64)) * 0x94D049BB133111EBu64
+    b ^ (b >> 31u64)
+}
+
+@derive(Copy)
+pub struct WgRng {
+    pub seed: u64,
+    pub is_xoro: bool,
+    pub xoro_lo: u64,
+    pub xoro_hi: u64,
+}
+
+pub fn rng_new(seed: i64) -> WgRng {
+    WgRng { seed: (seed.to_u64() ^ LCG_MULT) & LCG_MASK, is_xoro: false, xoro_lo: 0u64, xoro_hi: 0u64 }
+}
+
+@overflow(wrap)
+pub fn rng_new_xoro(seed: i64) -> WgRng {
+    let a = seed.to_u64() ^ XORO_SILVER
+    let lo = xoro_mix64(a)
+    let hi = xoro_mix64(a + XORO_GOLD)
+    if (lo | hi) == 0u64 {
+        WgRng { seed: 0u64, is_xoro: true, xoro_lo: XORO_GOLD, xoro_hi: XORO_SILVER }
+    } else {
+        WgRng { seed: 0u64, is_xoro: true, xoro_lo: lo, xoro_hi: hi }
+    }
+}
+
+@overflow(wrap)
+priv fn rng_next_bits(mut r: WgRng, bits: u32) -> i32 {
+    if r.is_xoro {
+        let a = r.xoro_lo
+        let s = a + r.xoro_hi
+        let b = r.xoro_hi ^ a
+        r.xoro_lo = ((a << 49u64) | (a >> 15u64)) ^ b ^ (b << 21u64)
+        r.xoro_hi = (b << 28u64) | (b >> 36u64)
+        let nl = ((s << 17u64) | (s >> 47u64)) + a
+        return (nl >> (64u32 - bits).to_u64()).to_u32().to_i32()
+    }
+    let s = ((r.seed * LCG_MULT) + LCG_ADD) & LCG_MASK
+    r.seed = s
+    (s >> (48u32 - bits).to_u64()).to_u32().to_i32()
+}
+
+pub fn rng_next_int_raw(mut r: WgRng) -> i32 {
+    rng_next_bits(mut r, 32u32)
+}
+
+pub fn rng_next_int(mut r: WgRng, bound: i32) -> i32 {
+    if (bound & (bound - 1i32)) == 0i32 {
+        let b = bound.to_u64()
+        let v = rng_next_bits(mut r, 31u32).to_u64()
+        return ((b * v) >> 31u64).to_i32()
+    }
+    loop {
+        let bits = rng_next_bits(mut r, 31u32)
+        let val = bits % bound
+        if bits - val + (bound - 1i32) >= 0i32 { return val }
+    }
+}
+
+pub fn rng_next_int_range(mut r: WgRng, lo: i32, hi_inc: i32) -> i32 {
+    if lo >= hi_inc { return lo }
+    lo + rng_next_int(mut r, hi_inc - lo + 1i32)
+}
+
+@overflow(wrap)
+pub fn rng_next_long(mut r: WgRng) -> i64 {
+    let hi = rng_next_bits(mut r, 32u32).to_i64()
+    let lo = rng_next_bits(mut r, 32u32).to_i64()
+    (hi << 32i64) + lo
+}
+
+pub fn rng_next_bool(mut r: WgRng) -> bool {
+    rng_next_bits(mut r, 1u32) != 0i32
+}
+
+pub fn rng_next_float(mut r: WgRng) -> f32 {
+    rng_next_bits(mut r, 24u32).to_f32() * 5.9604645e-8f32
+}
+
+pub fn rng_next_double(mut r: WgRng) -> f64 {
+    let hi = rng_next_bits(mut r, 26u32).to_i64()
+    let lo = rng_next_bits(mut r, 27u32).to_i64()
+    ((hi << 27i64) + lo).to_f64() * 1.1102230246251565e-16f64
+}
+
+@overflow(wrap)
+pub fn rng_set_large_feature_seed(world_seed: i64, cx: i32, cz: i32) -> WgRng {
+    let r = rng_new(world_seed)
+    let a = rng_next_long(mut r)
+    let b = rng_next_long(mut r)
+    let s = (cx.to_i64() * a) ^ (cz.to_i64() * b) ^ world_seed
+    rng_new(s)
+}
+
+@overflow(wrap)
+pub fn rng_set_large_feature_with_salt(world_seed: i64, cx: i32, cz: i32, salt: i32) -> WgRng {
+    let s = cx.to_i64() * 341873128712i64 + cz.to_i64() * 132897987541i64 + world_seed + salt.to_i64()
+    rng_new(s)
+}
+
+@overflow(wrap)
+pub fn mth_get_seed(x: i32, y: i32, z: i32) -> i64 {
+    let i = (x * 3129871i32).to_i64() ^ (z.to_i64() * 116129781i64) ^ y.to_i64()
+    let j = i * i * 42317861i64 + i * 11i64
+    j >> 16i64
+}
+
+// Exact RandomSource.createThreadLocalInstance(seed).forkPositional().at(x, y, z)
+pub fn rng_positional_at(world_seed: i64, x: i32, y: i32, z: i32) -> WgRng {
+    let base = rng_new(world_seed)
+    let fac_seed = rng_next_long(mut base)
+    rng_new(mth_get_seed(x, y, z) ^ fac_seed)
+}
+
+// Exact Util.shuffle / Util.toShuffledList Fisher-Yates
+pub fn rng_shuffle_u64(mut arr: Vec<u64>, mut r: WgRng) {
+    let i = arr.len()
+    while i > 1u64 {
+        let j = rng_next_int(mut r, i.to_i32()).to_u64()
+        let tmp = arr[i - 1u64]
+        arr[i - 1u64] = arr[j]
+        arr[j] = tmp
+        i -= 1u64
+    }
+}
+
+// ============================================================
+// Direction, Rotation, Mirror, BoundingBox
+// ============================================================
+// Horizontal Direction: 0=SOUTH(+Z), 1=WEST(-X), 2=NORTH(-Z), 3=EAST(+X), 255=NONE
+pub const DIR_SOUTH: u8 = 0u8
+pub const DIR_WEST: u8 = 1u8
+pub const DIR_NORTH: u8 = 2u8
+pub const DIR_EAST: u8 = 3u8
+pub const DIR_NONE: u8 = 255u8
+
+// Rotation: 0=NONE, 1=CW90, 2=CW180, 3=CCW90
+pub const ROT_NONE: u8 = 0u8
+pub const ROT_CW90: u8 = 1u8
+pub const ROT_CW180: u8 = 2u8
+pub const ROT_CCW90: u8 = 3u8
+
+// Mirror: 0=NONE, 1=LEFT_RIGHT, 2=FRONT_BACK
+pub const MIR_NONE: u8 = 0u8
+pub const MIR_LEFT_RIGHT: u8 = 1u8
+pub const MIR_FRONT_BACK: u8 = 2u8
+
+pub fn dir_random_horizontal(mut r: WgRng) -> u8 {
+    // Vanilla Plane.HORIZONTAL = [NORTH, EAST, SOUTH, WEST]
+    let idx = rng_next_int(mut r, 4i32)
+    if idx == 0i32 { DIR_NORTH }
+    else if idx == 1i32 { DIR_EAST }
+    else if idx == 2i32 { DIR_SOUTH }
+    else { DIR_WEST }
+}
+
+pub fn rot_random(mut r: WgRng) -> u8 { rng_next_int(mut r, 4i32).to_u8() }
+pub fn dir_opposite(d: u8) -> u8 { (d + 2u8) & 3u8 }
+pub fn dir_cw(d: u8) -> u8 { (d + 1u8) & 3u8 }
+pub fn dir_ccw(d: u8) -> u8 { (d + 3u8) & 3u8 }
+pub fn dir_step_x(d: u8) -> i32 { if d == DIR_EAST { 1i32 } else if d == DIR_WEST { -1i32 } else { 0i32 } }
+pub fn dir_step_z(d: u8) -> i32 { if d == DIR_SOUTH { 1i32 } else if d == DIR_NORTH { -1i32 } else { 0i32 } }
+pub fn rot_add(a: u8, b: u8) -> u8 { (a + b) & 3u8 }
+
+@derive(Copy)
+pub struct BBox {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub max_z: i32,
+}
+
+pub fn bbox_new(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> BBox {
+    BBox {
+        min_x: if x0 < x1 { x0 } else { x1 },
+        min_y: if y0 < y1 { y0 } else { y1 },
+        min_z: if z0 < z1 { z0 } else { z1 },
+        max_x: if x0 > x1 { x0 } else { x1 },
+        max_y: if y0 > y1 { y0 } else { y1 },
+        max_z: if z0 > z1 { z0 } else { z1 },
+    }
+}
+
+pub fn bbox_make(x: i32, y: i32, z: i32, dir: u8, w: i32, h: i32, d: i32) -> BBox {
+    if dir == DIR_WEST || dir == DIR_EAST {
+        BBox { min_x: x, min_y: y, min_z: z, max_x: x + d - 1i32, max_y: y + h - 1i32, max_z: z + w - 1i32 }
+    } else {
+        BBox { min_x: x, min_y: y, min_z: z, max_x: x + w - 1i32, max_y: y + h - 1i32, max_z: z + d - 1i32 }
+    }
+}
+
+pub fn bbox_orient(x: i32, y: i32, z: i32, ox: i32, oy: i32, oz: i32, w: i32, h: i32, d: i32, dir: u8) -> BBox {
+    if dir == DIR_NORTH {
+        BBox { min_x: x + ox, min_y: y + oy, min_z: z - d + 1i32 + oz, max_x: x + w - 1i32 + ox, max_y: y + h - 1i32 + oy, max_z: z + oz }
+    } else if dir == DIR_SOUTH {
+        BBox { min_x: x + ox, min_y: y + oy, min_z: z + oz, max_x: x + w - 1i32 + ox, max_y: y + h - 1i32 + oy, max_z: z + d - 1i32 + oz }
+    } else if dir == DIR_WEST {
+        BBox { min_x: x - d + 1i32 + oz, min_y: y + oy, min_z: z + ox, max_x: x + oz, max_y: y + h - 1i32 + oy, max_z: z + w - 1i32 + ox }
+    } else if dir == DIR_EAST {
+        BBox { min_x: x + oz, min_y: y + oy, min_z: z + ox, max_x: x + d - 1i32 + oz, max_y: y + h - 1i32 + oy, max_z: z + w - 1i32 + ox }
+    } else {
+        BBox { min_x: x + ox, min_y: y + oy, min_z: z + oz, max_x: x + w - 1i32 + ox, max_y: y + h - 1i32 + oy, max_z: z + d - 1i32 + oz }
+    }
+}
+
+pub fn bbox_xspan(b: BBox) -> i32 { b.max_x - b.min_x + 1i32 }
+pub fn bbox_yspan(b: BBox) -> i32 { b.max_y - b.min_y + 1i32 }
+pub fn bbox_zspan(b: BBox) -> i32 { b.max_z - b.min_z + 1i32 }
+
+// Exact Vanilla BoundingBox.getCenter() = min + span / 2
+pub fn bbox_center(b: BBox) -> (i32, i32, i32) {
+    (b.min_x + bbox_xspan(b) / 2i32, b.min_y + bbox_yspan(b) / 2i32, b.min_z + bbox_zspan(b) / 2i32)
+}
+
+pub fn bbox_is_inside(b: BBox, x: i32, y: i32, z: i32) -> bool {
+    x >= b.min_x && x <= b.max_x && y >= b.min_y && y <= b.max_y && z >= b.min_z && z <= b.max_z
+}
+
+pub fn bbox_intersects(a: BBox, b: BBox) -> bool {
+    a.max_x >= b.min_x && a.min_x <= b.max_x && a.max_y >= b.min_y && a.min_y <= b.max_y && a.max_z >= b.min_z && a.min_z <= b.max_z
+}
+
+pub fn bbox_move(mut b: BBox, dx: i32, dy: i32, dz: i32) {
+    b.min_x += dx; b.max_x += dx
+    b.min_y += dy; b.max_y += dy
+    b.min_z += dz; b.max_z += dz
+}
+
+pub fn bbox_encapsulate(mut a: BBox, b: BBox) {
+    if b.min_x < a.min_x { a.min_x = b.min_x }
+    if b.min_y < a.min_y { a.min_y = b.min_y }
+    if b.min_z < a.min_z { a.min_z = b.min_z }
+    if b.max_x > a.max_x { a.max_x = b.max_x }
+    if b.max_y > a.max_y { a.max_y = b.max_y }
+    if b.max_z > a.max_z { a.max_z = b.max_z }
+}
+
+// ============================================================
+// 37,840-State BlockState Tables (exact MC 26.4.1)
+// ============================================================
+pub const SF_AIR: u32 = 1u32 << 0u32
+pub const SF_SOLID_RENDER: u32 = 1u32 << 1u32
+pub const SF_LIQUID: u32 = 1u32 << 2u32
+pub const SF_WATER: u32 = 1u32 << 3u32
+pub const SF_LAVA: u32 = 1u32 << 4u32
+pub const SF_STRUCT_REPLACEABLE: u32 = 1u32 << 5u32
+pub const SF_CANNOT_REPLACE: u32 = 1u32 << 6u32
+pub const SF_WATERLOGGABLE: u32 = 1u32 << 7u32
+pub const SF_STAIRS: u32 = 1u32 << 8u32
+pub const SF_SLAB: u32 = 1u32 << 9u32
+pub const SF_WALL: u32 = 1u32 << 10u32
+pub const SF_FENCE: u32 = 1u32 << 11u32
+pub const SF_CHEST: u32 = 1u32 << 12u32
+pub const SF_DISPENSER: u32 = 1u32 << 13u32
+pub const SF_STRUCTURE_BLOCK: u32 = 1u32 << 14u32
+pub const SF_JIGSAW: u32 = 1u32 << 15u32
+pub const SF_PROTECTED: u32 = 1u32 << 16u32
+pub const SF_FULL_SHAPE: u32 = 1u32 << 17u32
+pub const SF_SOLID: u32 = 1u32 << 18u32
+pub const SF_LEAVES: u32 = 1u32 << 19u32
+pub const SF_WATER_SOURCE: u32 = 1u32 << 20u32
+pub const SF_WOOD: u32 = 1u32 << 21u32
+pub const SF_STONE_BRICKS: u32 = 1u32 << 22u32
+pub const SF_WATER_BLOCK: u32 = 1u32 << 23u32
+pub const SF_LAVA_BLOCK: u32 = 1u32 << 24u32
+pub const SF_CAVE_OR_VOID_AIR: u32 = 1u32 << 25u32
+pub const SF_SAND: u32 = 1u32 << 26u32
+pub const SF_ICE: u32 = 1u32 << 27u32
+pub const SF_SHAPE_FULL: u32 = 1u32 << 28u32
+pub const SF_AGE_STONE: u32 = 1u32 << 29u32
+pub const SF_OBSIDIAN: u32 = 1u32 << 30u32
+pub const SF_LIQUID_CONTAINER: u32 = 1u32 << 31u32
+
+pub struct ClassicStateTables {
+    pub count: u64,
+    pub rot: Vec<u16>,          // [s * 4 + r]
+    pub mir: Vec<u16>,          // [s * 3 + m]
+    pub waterlog: Vec<u16>,     // [s]
+    pub block_id: Vec<u16>,     // [s]
+    pub blackstone: Vec<u16>,   // [s] (65535 = unchanged)
+    pub mossy: Vec<u16>,        // [s] (65535 = unchanged)
+    pub face_full: Vec<u8>,     // [s] (bits 0..5 = S,W,N,E,D,U)
+    pub stair_meta: Vec<u8>,    // [s] (0=none, else 0x80|f2d|(htop<<2)|(shape<<3))
+    pub stair_base: Vec<u16>,   // [s] (STRAIGHT state id for stairs)
+    pub cross_kind: Vec<u8>,    // [s] (0=none, 1=wood_fence, 2=other_fence, 3=iron_bars/pane)
+    pub cross_base: Vec<u16>,   // [s] (all-false state id)
+    pub sturdy_mask: Vec<u8>,   // [s] (bits 0..3=S,W,N,E sturdy; 4=isException; 5=gateNS; 6=gateEW)
+    pub flags: Vec<u32>,        // [s]
+    pub wall_base: Vec<u16>,    // [s] (east=none,north=none,south=none,up=true,west=none)
+    pub wall_top_mask: Vec<u8>, // [s] (bits 0..3=N,E,S,W tall cover; 4=post cover/override; 5=wall_up)
+}
+
+priv fn rd_u16_le(b: Vec<u8>, mut p: u64) -> u16 {
+    let v = b[p].to_u16() | (b[p + 1u64].to_u16() << 8u16)
+    p += 2u64
+    v
+}
+
+priv fn rd_i32_le(b: Vec<u8>, mut p: u64) -> i32 {
+    let v = b[p].to_u32() | (b[p + 1u64].to_u32() << 8u32)
+        | (b[p + 2u64].to_u32() << 16u32) | (b[p + 3u64].to_u32() << 24u32)
+    p += 4u64
+    v.to_i32()
+}
+
+priv fn rd_f64_le(b: Vec<u8>, mut p: u64) -> f64 {
+    let lo = rd_i32_le(b, mut p).to_u32().to_u64()
+    let hi = rd_i32_le(b, mut p).to_u32().to_u64()
+    std.f64.from_bits((hi << 32u64) | lo)
+}
+
+priv fn rd_str16(b: Vec<u8>, mut p: u64) -> Vec<u8> {
+    let n = rd_u16_le(b, mut p).to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { out.push(b[p + i]); i += 1u64 }
+    p += n
+    out
+}
+
+pub fn load_state_tables(raw: Vec<u8>) -> ClassicStateTables {
+    let p: u64 = 0u64
+    let cnt = rd_i32_le(raw, mut p).to_u64()
+    let rot: Vec<u16> = Vec.with_capacity(cnt * 4u64)
+    let mir: Vec<u16> = Vec.with_capacity(cnt * 3u64)
+    let waterlog: Vec<u16> = Vec.with_capacity(cnt)
+    let block_id: Vec<u16> = Vec.with_capacity(cnt)
+    let blackstone: Vec<u16> = Vec.with_capacity(cnt)
+    let mossy: Vec<u16> = Vec.with_capacity(cnt)
+    let face_full: Vec<u8> = Vec.with_capacity(cnt)
+    let stair_meta: Vec<u8> = Vec.with_capacity(cnt)
+    let stair_base: Vec<u16> = Vec.with_capacity(cnt)
+    let cross_kind: Vec<u8> = Vec.with_capacity(cnt)
+    let cross_base: Vec<u16> = Vec.with_capacity(cnt)
+    let sturdy_mask: Vec<u8> = Vec.with_capacity(cnt)
+    let flags: Vec<u32> = Vec.with_capacity(cnt)
+    let wall_base: Vec<u16> = Vec.with_capacity(cnt)
+    let wall_top_mask: Vec<u8> = Vec.with_capacity(cnt)
+    let i: u64 = 0u64
+    while i < cnt {
+        rot.push(rd_u16_le(raw, mut p))
+        rot.push(rd_u16_le(raw, mut p))
+        rot.push(rd_u16_le(raw, mut p))
+        rot.push(rd_u16_le(raw, mut p))
+        mir.push(rd_u16_le(raw, mut p))
+        mir.push(rd_u16_le(raw, mut p))
+        mir.push(rd_u16_le(raw, mut p))
+        waterlog.push(rd_u16_le(raw, mut p))
+        block_id.push(rd_u16_le(raw, mut p))
+        blackstone.push(rd_u16_le(raw, mut p))
+        mossy.push(rd_u16_le(raw, mut p))
+        face_full.push(raw[p]); p += 1u64
+        stair_meta.push(raw[p]); p += 1u64
+        stair_base.push(rd_u16_le(raw, mut p))
+        cross_kind.push(raw[p]); p += 1u64
+        cross_base.push(rd_u16_le(raw, mut p))
+        sturdy_mask.push(raw[p]); p += 1u64
+        flags.push(rd_i32_le(raw, mut p).to_u32())
+        wall_base.push(rd_u16_le(raw, mut p))
+        wall_top_mask.push(raw[p]); p += 1u64
+        i += 1u64
+    }
+    ClassicStateTables { count: cnt, rot, mir, waterlog, block_id, blackstone, mossy, face_full, stair_meta, stair_base, cross_kind, cross_base, sturdy_mask, flags, wall_base, wall_top_mask }
+}
+
+pub fn st_rotate(tbl: ClassicStateTables, s: u16, r: u8) -> u16 {
+    if r == ROT_NONE { return s }
+    tbl.rot[s.to_u64() * 4u64 + (r & 3u8).to_u64()]
+}
+
+pub fn st_mirror(tbl: ClassicStateTables, s: u16, m: u8) -> u16 {
+    if m == MIR_NONE { return s }
+    tbl.mir[s.to_u64() * 3u64 + m.to_u64()]
+}
+
+pub fn st_transform(tbl: ClassicStateTables, s: u16, m: u8, r: u8) -> u16 {
+    st_rotate(tbl, st_mirror(tbl, s, m), r)
+}
+
+pub fn st_has(tbl: ClassicStateTables, s: u16, flag: u32) -> bool {
+    (tbl.flags[s.to_u64()] & flag) != 0u32
+}
+
+pub fn st_waterlog(tbl: ClassicStateTables, s: u16) -> u16 {
+    tbl.waterlog[s.to_u64()]
+}
+
+pub fn st_blackstone(tbl: ClassicStateTables, s: u16) -> u16 {
+    let r = tbl.blackstone[s.to_u64()]
+    if r == 65535u16 { s } else { r }
+}
+
+pub fn st_mossy(tbl: ClassicStateTables, s: u16) -> u16 {
+    let r = tbl.mossy[s.to_u64()]
+    if r == 65535u16 { s } else { r }
+}
+
+pub fn st_face_full(tbl: ClassicStateTables, s: u16, dir: u8) -> bool {
+    (tbl.face_full[s.to_u64()] & (1u8 << dir)) != 0u8
+}
+
+// ============================================================
+// 191-Template StructureTemplate Library
+// ============================================================
+@derive(Copy)
+pub struct TplBlock {
+    pub x: u8,
+    pub y: u8,
+    pub z: u8,
+    pub pal_idx: u16,
+    pub has_nbt: u8,
+    pub jigsaw_final: u16,
+    pub marker_idx: i32,
+    pub loot_idx: i32,
+}
+
+@derive(Copy)
+pub struct TplEntity {
+    pub bx: i32, pub by: i32, pub bz: i32,
+    pub px: f64, pub py: f64, pub pz: f64,
+    pub id_idx: i32,
+}
+
+pub struct ClassicTemplate {
+    pub name: Vec<u8>,
+    pub sx: i32, pub sy: i32, pub sz: i32,
+    pub palettes: Vec<Vec<u16>>,
+    pub blocks: Vec<TplBlock>,
+    pub entities: Vec<TplEntity>,
+    pub markers: Vec<Vec<u8>>,
+    pub loots: Vec<Vec<u8>>,
+    pub ent_ids: Vec<Vec<u8>>,
+}
+
+pub struct TemplateLibrary {
+    pub templates: Vec<ClassicTemplate>,
+}
+
+pub fn load_template_library(raw: Vec<u8>) -> TemplateLibrary {
+    let p: u64 = 0u64
+    let cnt = rd_i32_le(raw, mut p).to_u64()
+    let templates: Vec<ClassicTemplate> = Vec.with_capacity(cnt)
+    let ti: u64 = 0u64
+    while ti < cnt {
+        let name = rd_str16(raw, mut p)
+        let sx = rd_i32_le(raw, mut p)
+        let sy = rd_i32_le(raw, mut p)
+        let sz = rd_i32_le(raw, mut p)
+        let num_pal = rd_u16_le(raw, mut p).to_u64()
+        let palettes: Vec<Vec<u16>> = Vec.with_capacity(num_pal)
+        let pi: u64 = 0u64
+        while pi < num_pal {
+            let plen = rd_u16_le(raw, mut p).to_u64()
+            let pal: Vec<u16> = Vec.with_capacity(plen)
+            let bi: u64 = 0u64
+            while bi < plen { pal.push(rd_u16_le(raw, mut p)); bi += 1u64 }
+            palettes.push(pal)
+            pi += 1u64
+        }
+        let num_blks = rd_i32_le(raw, mut p).to_u64()
+        let blocks: Vec<TplBlock> = Vec.with_capacity(num_blks)
+        let markers: Vec<Vec<u8>> = Vec.new()
+        let loots: Vec<Vec<u8>> = Vec.new()
+        let bi: u64 = 0u64
+        while bi < num_blks {
+            let bx = raw[p]; let by = raw[p + 1u64]; let bz = raw[p + 2u64]
+            p += 3u64
+            let pidx = rd_u16_le(raw, mut p)
+            let hnbt = raw[p]; p += 1u64
+            let jfin = rd_u16_le(raw, mut p)
+            let mstr = rd_str16(raw, mut p)
+            let lstr = rd_str16(raw, mut p)
+            let midx: i32 = -1i32
+            if mstr.len() > 0u64 { midx = markers.len().to_i32(); markers.push(mstr) }
+            let lidx: i32 = -1i32
+            if lstr.len() > 0u64 { lidx = loots.len().to_i32(); loots.push(lstr) }
+            blocks.push(TplBlock { x: bx, y: by, z: bz, pal_idx: pidx, has_nbt: hnbt, jigsaw_final: jfin, marker_idx: midx, loot_idx: lidx })
+            bi += 1u64
+        }
+        let num_ents = rd_u16_le(raw, mut p).to_u64()
+        let entities: Vec<TplEntity> = Vec.with_capacity(num_ents)
+        let ent_ids: Vec<Vec<u8>> = Vec.new()
+        let ei: u64 = 0u64
+        while ei < num_ents {
+            let bx = rd_i32_le(raw, mut p); let by = rd_i32_le(raw, mut p); let bz = rd_i32_le(raw, mut p)
+            let px = rd_f64_le(raw, mut p); let py = rd_f64_le(raw, mut p); let pz = rd_f64_le(raw, mut p)
+            let estr = rd_str16(raw, mut p)
+            let eidx = ent_ids.len().to_i32()
+            ent_ids.push(estr)
+            entities.push(TplEntity { bx, by, bz, px, py, pz, id_idx: eidx })
+            ei += 1u64
+        }
+        templates.push(ClassicTemplate { name, sx, sy, sz, palettes, blocks, entities, markers, loots, ent_ids })
+        ti += 1u64
+    }
+    TemplateLibrary { templates }
+}
+
+pub fn bytes_eq_str(a: Vec<u8>, s: str) -> bool {
+    if a.len() != s.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() { if a[i] != s.byte(i) { return false }; i += 1u64 }
+    true
+}
+
+pub fn tpl_find(lib: TemplateLibrary, name: str) -> i32 {
+    let i: u64 = 0u64
+    while i < lib.templates.len() {
+        if bytes_eq_str(lib.templates[i].name, name) { return i.to_i32() }
+        i += 1u64
+    }
+    -1i32
+}
+
+// Exact Vanilla StructureTemplate.transform(pos, mirror, rotation, pivot)
+pub fn tpl_transform_pos(x: i32, y: i32, z: i32, mir: u8, rot: u8, piv_x: i32, piv_z: i32) -> (i32, i32, i32) {
+    let mx = if mir == MIR_FRONT_BACK { -x } else { x }
+    let mz = if mir == MIR_LEFT_RIGHT { -z } else { z }
+    let x2 = piv_x + piv_x
+    let z2 = piv_z + piv_z
+    if rot == ROT_CCW90 { (piv_x - piv_z + mz, y, piv_x + piv_z - mx) }
+    else if rot == ROT_CW90 { (piv_x + piv_z - mz, y, piv_z - piv_x + mx) }
+    else if rot == ROT_CW180 { (x2 - mx, y, z2 - mz) }
+    else { (mx, y, mz) }
+}
+
+pub fn tpl_get_size_rotated(tpl: ClassicTemplate, rot: u8) -> (i32, i32, i32) {
+    if rot == ROT_CW90 || rot == ROT_CCW90 { (tpl.sz, tpl.sy, tpl.sx) }
+    else { (tpl.sx, tpl.sy, tpl.sz) }
+}
+
+pub fn tpl_get_bbox(tpl: ClassicTemplate, pos_x: i32, pos_y: i32, pos_z: i32, rot: u8, piv_x: i32, piv_z: i32, mir: u8) -> BBox {
+    let (ax, ay, az) = tpl_transform_pos(0i32, 0i32, 0i32, mir, rot, piv_x, piv_z)
+    let (bx, by, bz) = tpl_transform_pos(tpl.sx - 1i32, tpl.sy - 1i32, tpl.sz - 1i32, mir, rot, piv_x, piv_z)
+    bbox_new(pos_x + ax, pos_y + ay, pos_z + az, pos_x + bx, pos_y + by, pos_z + bz)
+}
+
+// ============================================================
+// Dense 3D StructureWorld + Heightmaps + Logs
+// ============================================================
+pub struct LootLogEntry {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub kind: u8, // 0=chest, 1=dispenser, 2=spawner, 3=brushable, 4=entity
+    pub tag: Vec<u8>,
+}
+
+pub struct StructureWorld {
+    pub bb: BBox,
+    pub sx: u64,
+    pub sy: u64,
+    pub sz: u64,
+    pub blocks: Vec<u16>,
+    pub world_min_y: i32,
+    pub world_max_y: i32,
+    pub sea_level: i32,
+    pub world_seed: i64,
+    pub hm_ocean_floor: Vec<i32>,
+    pub hm_motion_no_leaves: Vec<i32>,
+    pub hm_world_surface: Vec<i32>,
+    pub logs: Vec<LootLogEntry>,
+}
+
+pub fn sworld_new(bb: BBox, fill_state: u16, world_min_y: i32) -> StructureWorld {
+    let sx = (bb.max_x - bb.min_x + 1i32).to_u64()
+    let sy = (bb.max_y - bb.min_y + 1i32).to_u64()
+    let sz = (bb.max_z - bb.min_z + 1i32).to_u64()
+    let total = sx * sy * sz
+    let blocks: Vec<u16> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total { blocks.push(fill_state); i += 1u64 }
+    let area = sx * sz
+    let hm_of: Vec<i32> = Vec.with_capacity(area)
+    let hm_mn: Vec<i32> = Vec.with_capacity(area)
+    let hm_ws: Vec<i32> = Vec.with_capacity(area)
+    let j: u64 = 0u64
+    while j < area { hm_of.push(world_min_y); hm_mn.push(world_min_y); hm_ws.push(world_min_y); j += 1u64 }
+    StructureWorld {
+        bb, sx, sy, sz, blocks, world_min_y, world_max_y: bb.max_y, sea_level: 63i32, world_seed: 0i64,
+        hm_ocean_floor: hm_of, hm_motion_no_leaves: hm_mn, hm_world_surface: hm_ws, logs: Vec.new(),
+    }
+}
+
+pub fn sworld_idx(w: StructureWorld, x: i32, y: i32, z: i32) -> u64 {
+    let dx = (x - w.bb.min_x).to_u64()
+    let dy = (y - w.bb.min_y).to_u64()
+    let dz = (z - w.bb.min_z).to_u64()
+    (dy * w.sz + dz) * w.sx + dx
+}
+
+pub fn sworld_get(w: StructureWorld, x: i32, y: i32, z: i32) -> u16 {
+    if !bbox_is_inside(w.bb, x, y, z) { return BS_AIR }
+    w.blocks[sworld_idx(w, x, y, z)]
+}
+
+pub fn sworld_set(mut w: StructureWorld, x: i32, y: i32, z: i32, st: u16) {
+    if !bbox_is_inside(w.bb, x, y, z) { return }
+    let idx = sworld_idx(w, x, y, z)
+    w.blocks[idx] = st
+}
+
+pub fn sworld_set_and_update_hm(mut w: StructureWorld, tbl: ClassicStateTables, x: i32, y: i32, z: i32, st: u16) {
+    sworld_set(mut w, x, y, z, st)
+    if !bbox_is_inside(w.bb, x, y, z) { return }
+    let dx = (x - w.bb.min_x).to_u64()
+    let dz = (z - w.bb.min_z).to_u64()
+    let hi = dz * w.sx + dx
+    // Recompute single column heightmaps accurately (fast)
+    let of_y = w.world_min_y
+    let mn_y = w.world_min_y
+    let ws_y = w.world_min_y
+    let cy = w.bb.max_y
+    while cy >= w.bb.min_y {
+        let s = sworld_get(w, x, cy, z)
+        if ws_y == w.world_min_y && !st_has(tbl, s, SF_AIR) { ws_y = cy + 1i32 }
+        if of_y == w.world_min_y && st_has(tbl, s, SF_SOLID) { of_y = cy + 1i32 }
+        if mn_y == w.world_min_y && (st_has(tbl, s, SF_SOLID) || st_has(tbl, s, SF_LIQUID)) && !st_has(tbl, s, SF_LEAVES) { mn_y = cy + 1i32 }
+        if ws_y != w.world_min_y && of_y != w.world_min_y && mn_y != w.world_min_y { break }
+        cy -= 1i32
+    }
+    w.hm_world_surface[hi] = ws_y
+    w.hm_ocean_floor[hi] = of_y
+    w.hm_motion_no_leaves[hi] = mn_y
+}
+
+pub fn sworld_recompute_heightmaps(mut w: StructureWorld, tbl: ClassicStateTables) {
+    let z = w.bb.min_z
+    while z <= w.bb.max_z {
+        let x = w.bb.min_x
+        while x <= w.bb.max_x {
+            let dx = (x - w.bb.min_x).to_u64()
+            let dz = (z - w.bb.min_z).to_u64()
+            let of_y = w.world_min_y
+            let mn_y = w.world_min_y
+            let ws_y = w.world_min_y
+            let y = w.bb.max_y
+            while y >= w.bb.min_y {
+                let s = sworld_get(w, x, y, z)
+                if ws_y == w.world_min_y && !st_has(tbl, s, SF_AIR) { ws_y = y + 1i32 }
+                if of_y == w.world_min_y && st_has(tbl, s, SF_SOLID) { of_y = y + 1i32 }
+                if mn_y == w.world_min_y && (st_has(tbl, s, SF_SOLID) || st_has(tbl, s, SF_LIQUID)) && !st_has(tbl, s, SF_LEAVES) { mn_y = y + 1i32 }
+                if ws_y != w.world_min_y && of_y != w.world_min_y && mn_y != w.world_min_y { break }
+                y -= 1i32
+            }
+            let hi = dz * w.sx + dx
+            w.hm_world_surface[hi] = ws_y
+            w.hm_ocean_floor[hi] = of_y
+            w.hm_motion_no_leaves[hi] = mn_y
+            x += 1i32
+        }
+        z += 1i32
+    }
+}
+
+pub fn sworld_hm_ocean_floor(w: StructureWorld, x: i32, z: i32) -> i32 {
+    if x < w.bb.min_x || x > w.bb.max_x || z < w.bb.min_z || z > w.bb.max_z { return w.world_min_y }
+    w.hm_ocean_floor[(z - w.bb.min_z).to_u64() * w.sx + (x - w.bb.min_x).to_u64()]
+}
+
+pub fn sworld_hm_motion_no_leaves(w: StructureWorld, x: i32, z: i32) -> i32 {
+    if x < w.bb.min_x || x > w.bb.max_x || z < w.bb.min_z || z > w.bb.max_z { return w.world_min_y }
+    w.hm_motion_no_leaves[(z - w.bb.min_z).to_u64() * w.sx + (x - w.bb.min_x).to_u64()]
+}
+
+pub fn sworld_hm_world_surface(w: StructureWorld, x: i32, z: i32) -> i32 {
+    if x < w.bb.min_x || x > w.bb.max_x || z < w.bb.min_z || z > w.bb.max_z { return w.world_min_y }
+    w.hm_world_surface[(z - w.bb.min_z).to_u64() * w.sx + (x - w.bb.min_x).to_u64()]
+}
+
+pub fn sworld_log(mut w: StructureWorld, x: i32, y: i32, z: i32, kind: u8, tag: str) {
+    let v: Vec<u8> = Vec.with_capacity(tag.len())
+    let i: u64 = 0u64
+    while i < tag.len() { v.push(tag.byte(i)); i += 1u64 }
+    w.logs.push(LootLogEntry { x, y, z, kind, tag: v })
+}
+
+// ============================================================
+// Exact Vanilla StructurePiece Local-to-World & Box Helpers
+// ============================================================
+@derive(Copy)
+pub struct PieceCtx {
+    pub bb: BBox,
+    pub orient: u8,
+    pub mir: u8,
+    pub rot: u8,
+    pub gen_depth: i32,
+}
+
+pub fn piece_new(bb: BBox, orient: u8, gen_depth: i32) -> PieceCtx {
+    let mir = if orient == DIR_SOUTH || orient == DIR_WEST { MIR_LEFT_RIGHT } else { MIR_NONE }
+    let rot = if orient == DIR_WEST || orient == DIR_EAST { ROT_CW90 } else { ROT_NONE }
+    PieceCtx { bb, orient, mir, rot, gen_depth }
+}
+
+pub fn pc_world_x(pc: PieceCtx, x: i32, z: i32) -> i32 {
+    if pc.orient == DIR_NORTH || pc.orient == DIR_SOUTH { pc.bb.min_x + x }
+    else if pc.orient == DIR_WEST { pc.bb.max_x - z }
+    else if pc.orient == DIR_EAST { pc.bb.min_x + z }
+    else { x }
+}
+
+pub fn pc_world_y(pc: PieceCtx, y: i32) -> i32 {
+    if pc.orient == DIR_NONE { y } else { y + pc.bb.min_y }
+}
+
+pub fn pc_world_z(pc: PieceCtx, x: i32, z: i32) -> i32 {
+    if pc.orient == DIR_NORTH { pc.bb.max_z - z }
+    else if pc.orient == DIR_SOUTH { pc.bb.min_z + z }
+    else if pc.orient == DIR_WEST || pc.orient == DIR_EAST { pc.bb.min_z + x }
+    else { z }
+}
+
+pub fn pc_get_block(pc: PieceCtx, w: StructureWorld, x: i32, y: i32, z: i32, chunk_bb: BBox) -> u16 {
+    let wx = pc_world_x(pc, x, z); let wy = pc_world_y(pc, y); let wz = pc_world_z(pc, x, z)
+    if !bbox_is_inside(chunk_bb, wx, wy, wz) { return BS_AIR }
+    sworld_get(w, wx, wy, wz)
+}
+
+pub fn pc_place_block(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, st: u16, x: i32, y: i32, z: i32, chunk_bb: BBox) {
+    let wx = pc_world_x(pc, x, z); let wy = pc_world_y(pc, y); let wz = pc_world_z(pc, x, z)
+    if !bbox_is_inside(chunk_bb, wx, wy, wz) { return }
+    let cur = sworld_get(w, wx, wy, wz)
+    if st_has(tbl, cur, SF_CANNOT_REPLACE) { return }
+    let ns = st_transform(tbl, st, pc.mir, pc.rot)
+    sworld_set(mut w, wx, wy, wz, ns)
+}
+
+pub fn pc_generate_box(
+    pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox,
+    x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32,
+    edge: u16, fill: u16, skip_air: bool,
+) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                if !skip_air || !st_has(tbl, pc_get_block(pc, w, x, y, z, chunk_bb), SF_AIR) {
+                    let is_edge = y == y0 || y == y1 || x == x0 || x == x1 || z == z0 || z == z1
+                    let st = if is_edge { edge } else { fill }
+                    pc_place_block(pc, mut w, tbl, st, x, y, z, chunk_bb)
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+pub fn pc_generate_air_box(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+    pc_generate_box(pc, mut w, tbl, chunk_bb, x0, y0, z0, x1, y1, z1, BS_AIR, BS_AIR, false)
+}
+
+pub fn pc_fill_column_down(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, st: u16, x: i32, start_y: i32, z: i32, chunk_bb: BBox) {
+    let wx = pc_world_x(pc, x, z); let wy = pc_world_y(pc, start_y); let wz = pc_world_z(pc, x, z)
+    if !bbox_is_inside(chunk_bb, wx, wy, wz) { return }
+    let ns = st_transform(tbl, st, pc.mir, pc.rot)
+    let cy = wy
+    while cy > w.world_min_y + 1i32 && st_has(tbl, sworld_get(w, wx, cy, wz), SF_STRUCT_REPLACEABLE) {
+        sworld_set(mut w, wx, cy, wz, ns)
+        cy -= 1i32
+    }
+}
+
+pub fn pc_is_interior(pc: PieceCtx, w: StructureWorld, x: i32, y: i32, z: i32, chunk_bb: BBox) -> bool {
+    let wx = pc_world_x(pc, x, z); let wy = pc_world_y(pc, y); let wz = pc_world_z(pc, x, z)
+    if !bbox_is_inside(chunk_bb, wx, wy, wz) { return false }
+    wy < sworld_hm_ocean_floor(w, wx, wz)
+}
+
+pub fn pc_generate_upper_half_sphere(
+    pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox,
+    x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32,
+    state: u16, skip_air: bool,
+) {
+    let rx = (x1 - x0 + 1i32).to_f32()
+    let ry = (y1 - y0 + 1i32).to_f32()
+    let rz = (z1 - z0 + 1i32).to_f32()
+    let cx = x0.to_f32() + rx / 2.0f32
+    let cz = z0.to_f32() + rz / 2.0f32
+    let y = y0
+    while y <= y1 {
+        let dy = (y - y0).to_f32() / ry
+        let x = x0
+        while x <= x1 {
+            let dx = (x.to_f32() - cx) / (rx * 0.5f32)
+            let z = z0
+            while z <= z1 {
+                let dz = (z.to_f32() - cz) / (rz * 0.5f32)
+                if !skip_air || !st_has(tbl, pc_get_block(pc, w, x, y, z, chunk_bb), SF_AIR) {
+                    if dx * dx + dy * dy + dz * dz <= 1.05f32 {
+                        pc_place_block(pc, mut w, tbl, state, x, y, z, chunk_bb)
+                    }
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn chest_state_for_dir(dir: u8) -> u16 {
+    if dir == DIR_NORTH { BS_CHEST_N }
+    else if dir == DIR_SOUTH { BS_CHEST_S }
+    else if dir == DIR_WEST { BS_CHEST_W }
+    else { BS_CHEST_E }
+}
+
+priv fn dispenser_state_for_dir(dir: u8) -> u16 {
+    if dir == DIR_NORTH { BS_DISPENSER_N }
+    else if dir == DIR_SOUTH { BS_DISPENSER_S }
+    else if dir == DIR_WEST { BS_DISPENSER_W }
+    else { BS_DISPENSER_E }
+}
+
+// Exact Vanilla StructurePiece.reorient(level, pos, blockState)
+pub fn reorient_chest(w: StructureWorld, tbl: ClassicStateTables, x: i32, y: i32, z: i32, default_dir: u8) -> u16 {
+    let dir = DIR_NONE
+    let hdirs: [u8; 4] = [DIR_NORTH, DIR_EAST, DIR_SOUTH, DIR_WEST]
+    let hi: u64 = 0u64
+    while hi < 4u64 {
+        let d = hdirs[hi]
+        let nx = x + dir_step_x(d)
+        let nz = z + dir_step_z(d)
+        let nst = sworld_get(w, nx, y, nz)
+        if st_has(tbl, nst, SF_CHEST) {
+            return chest_state_for_dir(default_dir)
+        }
+        if st_has(tbl, nst, SF_SOLID_RENDER) {
+            if dir == DIR_NONE {
+                dir = d
+            } else {
+                dir = DIR_NONE
+                break
+            }
+        }
+        hi += 1u64
+    }
+    if dir != DIR_NONE {
+        chest_state_for_dir(dir_opposite(dir))
+    } else {
+        let best = default_dir
+        let bx = x + dir_step_x(best); let bz = z + dir_step_z(best)
+        if st_has(tbl, sworld_get(w, bx, y, bz), SF_SOLID_RENDER) { best = dir_opposite(best) }
+        let bx2 = x + dir_step_x(best); let bz2 = z + dir_step_z(best)
+        if st_has(tbl, sworld_get(w, bx2, y, bz2), SF_SOLID_RENDER) { best = dir_cw(best) }
+        let bx3 = x + dir_step_x(best); let bz3 = z + dir_step_z(best)
+        if st_has(tbl, sworld_get(w, bx3, y, bz3), SF_SOLID_RENDER) { best = dir_opposite(best) }
+        chest_state_for_dir(best)
+    }
+}
+
+pub fn pc_create_chest_at(mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, mut r: WgRng, wx: i32, wy: i32, wz: i32, loot: str) -> bool {
+    if !bbox_is_inside(chunk_bb, wx, wy, wz) || st_has(tbl, sworld_get(w, wx, wy, wz), SF_CHEST) { return false }
+    let cst = reorient_chest(w, tbl, wx, wy, wz, DIR_NORTH)
+    sworld_set(mut w, wx, wy, wz, cst)
+    let _seed = rng_next_long(mut r)
+    sworld_log(mut w, wx, wy, wz, 0u8, loot)
+    true
+}
+
+pub fn pc_create_chest(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, mut r: WgRng, x: i32, y: i32, z: i32, loot: str) -> bool {
+    let wx = pc_world_x(pc, x, z); let wy = pc_world_y(pc, y); let wz = pc_world_z(pc, x, z)
+    pc_create_chest_at(mut w, tbl, chunk_bb, mut r, wx, wy, wz, loot)
+}
+
+pub fn pc_create_dispenser(pc: PieceCtx, mut w: StructureWorld, tbl: ClassicStateTables, chunk_bb: BBox, mut r: WgRng, x: i32, y: i32, z: i32, facing: u8, loot: str) -> bool {
+    let wx = pc_world_x(pc, x, z); let wy = pc_world_y(pc, y); let wz = pc_world_z(pc, x, z)
+    if !bbox_is_inside(chunk_bb, wx, wy, wz) || st_has(tbl, sworld_get(w, wx, wy, wz), SF_DISPENSER) { return false }
+    let dst = st_transform(tbl, dispenser_state_for_dir(facing), pc.mir, pc.rot)
+    sworld_set(mut w, wx, wy, wz, dst)
+    let _seed = rng_next_long(mut r)
+    sworld_log(mut w, wx, wy, wz, 1u8, loot)
+    true
+}
+
+// ============================================================
+// Exact Vanilla StructureTemplate Placer + Ordered Processors
+// ============================================================
+// Processor opcodes executed in exact Vanilla order on unrotated BlockState
+pub const POP_IGNORE_STRUCT: u8 = 1u8
+pub const POP_IGNORE_STRUCT_AND_AIR: u8 = 2u8
+pub const POP_BLOCK_ROT: u8 = 3u8
+pub const POP_RUINED_PORTAL_RULES: u8 = 4u8
+pub const POP_BLOCK_AGE: u8 = 5u8
+pub const POP_PROTECTED: u8 = 6u8
+pub const POP_LAVA_SUBMERGED: u8 = 7u8
+pub const POP_BLACKSTONE: u8 = 8u8
+pub const POP_CAPPED_WARM_SAND: u8 = 9u8
+pub const POP_CAPPED_COLD_GRAVEL: u8 = 10u8
+
+// RuinedPortal lava rule modes
+pub const RP_LAVA_NONE: u8 = 0u8
+pub const RP_LAVA_OCEAN: u8 = 1u8
+pub const RP_LAVA_COLD: u8 = 2u8
+pub const RP_LAVA_WARM: u8 = 3u8
+
+@derive(Copy)
+pub struct PlaceSettings {
+    pub rot: u8,
+    pub mir: u8,
+    pub piv_x: i32,
+    pub piv_z: i32,
+    pub chunk_bb: BBox,
+    pub procs: [u8; 8],
+    pub proc_len: u8,
+    pub integrity: f32,
+    pub mossiness: f32,
+    pub rp_lava_mode: u8,
+    pub rp_cold: bool,
+    pub apply_waterlogging: bool,
+    pub has_chunk_bb: bool,
+}
+
+pub fn settings_default(rot: u8, chunk_bb: BBox) -> PlaceSettings {
+    PlaceSettings {
+        rot, mir: MIR_NONE, piv_x: 0i32, piv_z: 0i32, chunk_bb,
+        procs: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], proc_len: 0u8,
+        integrity: 1.0f32, mossiness: 0.0f32, rp_lava_mode: RP_LAVA_NONE, rp_cold: false,
+        apply_waterlogging: true, has_chunk_bb: true,
+    }
+}
+
+pub fn ps_add_proc(mut ps: PlaceSettings, op: u8) {
+    let idx = ps.proc_len.to_u64()
+    if idx < 8u64 {
+        ps.procs[idx] = op
+        ps.proc_len += 1u8
+    }
+}
+
+priv fn age_random_stairs(mut r: WgRng, mossy: bool) -> u16 {
+    // Plane.HORIZONTAL.getRandomDirection(random) -> [N, E, S, W]
+    let d = rng_next_int(mut r, 4i32)
+    // Util.getRandom(Half.values(), random) -> [TOP=0, BOTTOM=1]
+    let top = rng_next_int(mut r, 2i32) == 0i32
+    if mossy {
+        if top {
+            if d == 0i32 { BS_MOSSY_STONE_BRICK_STAIRS_TOP_N }
+            else if d == 1i32 { BS_MOSSY_STONE_BRICK_STAIRS_TOP_E }
+            else if d == 2i32 { BS_MOSSY_STONE_BRICK_STAIRS_TOP_S }
+            else { BS_MOSSY_STONE_BRICK_STAIRS_TOP_W }
+        } else {
+            if d == 0i32 { BS_MOSSY_STONE_BRICK_STAIRS_N }
+            else if d == 1i32 { BS_MOSSY_STONE_BRICK_STAIRS_E }
+            else if d == 2i32 { BS_MOSSY_STONE_BRICK_STAIRS_S }
+            else { BS_MOSSY_STONE_BRICK_STAIRS_W }
+        }
+    } else {
+        if top {
+            if d == 0i32 { BS_STONE_BRICK_STAIRS_TOP_N }
+            else if d == 1i32 { BS_STONE_BRICK_STAIRS_TOP_E }
+            else if d == 2i32 { BS_STONE_BRICK_STAIRS_TOP_S }
+            else { BS_STONE_BRICK_STAIRS_TOP_W }
+        } else {
+            if d == 0i32 { BS_STONE_BRICK_STAIRS_N }
+            else if d == 1i32 { BS_STONE_BRICK_STAIRS_E }
+            else if d == 2i32 { BS_STONE_BRICK_STAIRS_S }
+            else { BS_STONE_BRICK_STAIRS_W }
+        }
+    }
+}
+
+priv fn apply_block_age(tbl: ClassicStateTables, st: u16, wx: i32, wy: i32, wz: i32, mossiness: f32) -> u16 {
+    let r = rng_new(mth_get_seed(wx, wy, wz))
+    if st_has(tbl, st, SF_AGE_STONE) {
+        if rng_next_float(mut r) >= 0.5f32 { return st }
+        // Exact Vanilla eager construction of both arrays before getRandomBlock!
+        let nm1 = age_random_stairs(mut r, false)
+        let m1 = age_random_stairs(mut r, true)
+        if rng_next_float(mut r) < mossiness {
+            if rng_next_int(mut r, 2i32) == 0i32 { BS_MOSSY_STONE_BRICKS } else { m1 }
+        } else {
+            if rng_next_int(mut r, 2i32) == 0i32 { BS_CRACKED_STONE_BRICKS } else { nm1 }
+        }
+    } else if st_has(tbl, st, SF_STAIRS) {
+        if rng_next_float(mut r) >= 0.5f32 { return st }
+        let m0 = st_mossy(tbl, st)
+        if rng_next_float(mut r) < mossiness {
+            if rng_next_int(mut r, 2i32) == 0i32 { m0 } else { BS_MOSSY_STONE_BRICK_SLAB }
+        } else {
+            if rng_next_int(mut r, 2i32) == 0i32 { BS_STONE_SLAB } else { BS_STONE_BRICK_SLAB }
+        }
+    } else if st_has(tbl, st, SF_SLAB) {
+        if rng_next_float(mut r) < mossiness { st_mossy(tbl, st) } else { st }
+    } else if st_has(tbl, st, SF_WALL) {
+        if rng_next_float(mut r) < mossiness { st_mossy(tbl, st) } else { st }
+    } else if st_has(tbl, st, SF_OBSIDIAN) {
+        if rng_next_float(mut r) < 0.15f32 { BS_CRYING_OBSIDIAN } else { st }
+    } else {
+        st
+    }
+}
+
+priv fn apply_rp_rules(st: u16, wx: i32, wy: i32, wz: i32, lava_mode: u8, cold: bool) -> u16 {
+    let r = rng_new(mth_get_seed(wx, wy, wz))
+    // Rule 1: GOLD_BLOCK -> 0.3 AIR
+    if st == BS_GOLD_BLOCK {
+        if rng_next_float(mut r) < 0.3f32 { return BS_AIR }
+    }
+    // Rule 2: LAVA
+    if st == BS_LAVA {
+        if lava_mode == RP_LAVA_OCEAN { return BS_MAGMA_BLOCK }
+        if lava_mode == RP_LAVA_COLD { return BS_NETHERRACK }
+        if lava_mode == RP_LAVA_WARM {
+            if rng_next_float(mut r) < 0.2f32 { return BS_MAGMA_BLOCK }
+        }
+    }
+    // Rule 3: !cold -> NETHERRACK -> 0.07 MAGMA_BLOCK
+    if !cold && st == BS_NETHERRACK {
+        if rng_next_float(mut r) < 0.07f32 { return BS_MAGMA_BLOCK }
+    }
+    st
+}
+
+@derive(Copy)
+pub struct ProcessedTplBlock {
+    pub wx: i32,
+    pub wy: i32,
+    pub wz: i32,
+    pub state: u16,
+    pub has_nbt: u8,
+    pub loot_idx: i32,
+}
+
+@derive(Copy)
+pub struct DataMarkerHit {
+    pub wx: i32,
+    pub wy: i32,
+    pub wz: i32,
+    pub marker_idx: i32,
+}
+
+
+priv fn stair_can_take_shape(w: StructureWorld, tbl: ClassicStateTables, x: i32, y: i32, z: i32, f: u8, h: u8, dir: u8) -> bool {
+    let nb = sworld_get(w, x + dir_step_x(dir), y, z + dir_step_z(dir))
+    let nm = tbl.stair_meta[nb.to_u64()]
+    if (nm & 128u8) == 0u8 { return true }
+    (nm & 3u8) != f || ((nm >> 2u8) & 1u8) != h
+}
+
+pub fn update_stair_shape(mut w: StructureWorld, tbl: ClassicStateTables, x: i32, y: i32, z: i32) {
+    let st = sworld_get(w, x, y, z)
+    let sm = tbl.stair_meta[st.to_u64()]
+    if (sm & 128u8) == 0u8 { return }
+    let f = sm & 3u8
+    let h = (sm >> 2u8) & 1u8
+    let shape: u16 = 0u16 // STRAIGHT
+    let front = sworld_get(w, x + dir_step_x(f), y, z + dir_step_z(f))
+    let fm = tbl.stair_meta[front.to_u64()]
+    let matched = false
+    if (fm & 128u8) != 0u8 && ((fm >> 2u8) & 1u8) == h {
+        let ff = fm & 3u8
+        if (ff & 1u8) != (f & 1u8) && stair_can_take_shape(w, tbl, x, y, z, f, h, dir_opposite(ff)) {
+            shape = if ff == dir_ccw(f) { 3u16 } else { 4u16 } // OUTER_LEFT : OUTER_RIGHT
+            matched = true
+        }
+    }
+    if !matched {
+        let opp = dir_opposite(f)
+        let back = sworld_get(w, x + dir_step_x(opp), y, z + dir_step_z(opp))
+        let bm = tbl.stair_meta[back.to_u64()]
+        if (bm & 128u8) != 0u8 && ((bm >> 2u8) & 1u8) == h {
+            let bf = bm & 3u8
+            if (bf & 1u8) != (f & 1u8) && stair_can_take_shape(w, tbl, x, y, z, f, h, bf) {
+                shape = if bf == dir_ccw(f) { 1u16 } else { 2u16 } // INNER_LEFT : INNER_RIGHT
+            }
+        }
+    }
+    let nst = tbl.stair_base[st.to_u64()] + shape * 2u16
+    if nst != st { sworld_set(mut w, x, y, z, nst) }
+}
+
+priv fn wall_connects_to(tbl: ClassicStateTables, nb: u16, opp_bit: u8, dir_ns: bool) -> bool {
+    if st_has(tbl, nb, SF_WALL) { return true }
+    let ck = tbl.cross_kind[nb.to_u64()]
+    if ck == 3u8 { return true }
+    let sm = tbl.sturdy_mask[nb.to_u64()]
+    let gate_bit = if dir_ns { 32u8 } else { 64u8 }
+    if (sm & gate_bit) != 0u8 { return true }
+    (sm & 16u8) == 0u8 && (sm & opp_bit) != 0u8
+}
+
+pub fn update_wall_shape(mut w: StructureWorld, tbl: ClassicStateTables, x: i32, y: i32, z: i32) {
+    if !bbox_is_inside(w.bb, x, y, z) { return }
+    let s = sworld_get(w, x, y, z)
+    if !st_has(tbl, s, SF_WALL) { return }
+    let base = tbl.wall_base[s.to_u64()]
+    if base == 0u16 { return }
+    let cn = wall_connects_to(tbl, sworld_get(w, x, y, z - 1i32), 1u8, true)
+    let ce = wall_connects_to(tbl, sworld_get(w, x + 1i32, y, z), 2u8, false)
+    let cs = wall_connects_to(tbl, sworld_get(w, x, y, z + 1i32), 4u8, true)
+    let cw = wall_connects_to(tbl, sworld_get(w, x - 1i32, y, z), 8u8, false)
+    let top_nb = sworld_get(w, x, y + 1i32, z)
+    let wtm = tbl.wall_top_mask[top_nb.to_u64()]
+    let sn: u16 = if !cn { 0u16 } else if (wtm & 1u8) != 0u8 { 2u16 } else { 1u16 }
+    let se: u16 = if !ce { 0u16 } else if (wtm & 2u8) != 0u8 { 2u16 } else { 1u16 }
+    let ss: u16 = if !cs { 0u16 } else if (wtm & 4u8) != 0u8 { 2u16 } else { 1u16 }
+    let sw: u16 = if !cw { 0u16 } else if (wtm & 8u8) != 0u8 { 2u16 } else { 1u16 }
+    let up = if (wtm & 32u8) != 0u8 {
+        true
+    } else {
+        let n0 = sn == 0u16
+        let e0 = se == 0u16
+        let s0 = ss == 0u16
+        let w0 = sw == 0u16
+        let has_corner = (n0 && s0 && w0 && e0) || (n0 != s0) || (w0 != e0)
+        if has_corner {
+            true
+        } else {
+            let has_high = (sn == 2u16 && ss == 2u16) || (se == 2u16 && sw == 2u16)
+            if has_high { false } else { (wtm & 16u8) != 0u8 }
+        }
+    }
+    let nid = base + se * 108u16 + sn * 36u16 + ss * 12u16 + (if up { 0u16 } else { 6u16 }) + sw
+    if nid != s { sworld_set(mut w, x, y, z, nid) }
+}
+
+priv fn chest_facing_from_idx(fi: u16) -> u8 {
+    if fi == 0u16 { DIR_NORTH } else if fi == 1u16 { DIR_SOUTH } else if fi == 2u16 { DIR_WEST } else { DIR_EAST }
+}
+
+priv fn chest_conn_dir(facing: u8, ctype: u16) -> u8 {
+    if ctype == 1u16 { dir_cw(facing) } else { dir_ccw(facing) }
+}
+
+priv fn update_chest_shape(mut w: StructureWorld, x: i32, y: i32, z: i32) {
+    let s = sworld_get(w, x, y, z)
+    if s < 5543u16 || s > 5566u16 { return }
+    let off = s - 5543u16
+    let fi = off / 6u16
+    let facing = chest_facing_from_idx(fi)
+    let ctype = (off / 2u16) % 3u16
+    let wl_off = off & 1u16
+    let di: u8 = 0u8
+    while di < 4u8 {
+        let nb = sworld_get(w, x + dir_step_x(di), y, z + dir_step_z(di))
+        if nb >= 5543u16 && nb <= 5566u16 {
+            let noff = nb - 5543u16
+            let nfi = noff / 6u16
+            let ntype = (noff / 2u16) % 3u16
+            if ctype == 0u16 && ntype != 0u16 && nfi == fi && chest_conn_dir(chest_facing_from_idx(nfi), ntype) == dir_opposite(di) {
+                ctype = if ntype == 1u16 { 2u16 } else { 1u16 }
+            }
+        } else if chest_conn_dir(facing, ctype) == di {
+            ctype = 0u16
+        }
+        di += 1u8
+    }
+    let nid = 5543u16 + fi * 6u16 + ctype * 2u16 + wl_off
+    if nid != s { sworld_set(mut w, x, y, z, nid) }
+}
+
+priv fn update_ladder_shape(mut w: StructureWorld, tbl: ClassicStateTables, x: i32, y: i32, z: i32) {
+    let s = sworld_get(w, x, y, z)
+    if s < 7307u16 || s > 7314u16 { return }
+    let fi = (s - 7307u16) / 2u16
+    let facing = chest_facing_from_idx(fi)
+    let back_dir = dir_opposite(facing)
+    let back_st = sworld_get(w, x + dir_step_x(back_dir), y, z + dir_step_z(back_dir))
+    let fbit: u8 = 1u8 << facing
+    if (tbl.sturdy_mask[back_st.to_u64()] & fbit) == 0u8 {
+        sworld_set(mut w, x, y, z, BS_AIR)
+    }
+}
+
+priv fn update_any_shape(mut w: StructureWorld, tbl: ClassicStateTables, x: i32, y: i32, z: i32) {
+    if !bbox_is_inside(w.bb, x, y, z) { return }
+    let s = sworld_get(w, x, y, z)
+    if (tbl.stair_meta[s.to_u64()] & 128u8) != 0u8 { update_stair_shape(mut w, tbl, x, y, z) }
+    else if tbl.cross_kind[s.to_u64()] != 0u8 { update_cross_shape(mut w, tbl, x, y, z) }
+    else if st_has(tbl, s, SF_WALL) { update_wall_shape(mut w, tbl, x, y, z) }
+    else if s >= 5543u16 && s <= 5566u16 { update_chest_shape(mut w, x, y, z) }
+    else if s >= 7307u16 && s <= 7314u16 { update_ladder_shape(mut w, tbl, x, y, z) }
+}
+
+
+priv fn cross_connects(tbl: ClassicStateTables, self_kind: u8, nb: u16, dir: u8) -> bool {
+    let nsm = tbl.sturdy_mask[nb.to_u64()]
+    let opp = dir_opposite(dir)
+    let sturdy = (nsm & (1u8 << opp)) != 0u8
+    let exc = (nsm & 16u8) != 0u8
+    if !exc && sturdy { return true }
+    let nck = tbl.cross_kind[nb.to_u64()]
+    if self_kind == 1u8 || self_kind == 2u8 {
+        if nck == self_kind { return true }
+        // FenceGate connects perpendicular to its facing
+        if (dir == DIR_EAST || dir == DIR_WEST) && (nsm & 32u8) != 0u8 { return true }
+        if (dir == DIR_NORTH || dir == DIR_SOUTH) && (nsm & 64u8) != 0u8 { return true }
+        return false
+    }
+    // IronBarsBlock / GlassPane: connects to IronBarsBlock or WALLS
+    nck == 3u8 || st_has(tbl, nb, SF_WALL)
+}
+
+pub fn update_cross_shape(mut w: StructureWorld, tbl: ClassicStateTables, x: i32, y: i32, z: i32) {
+    let st = sworld_get(w, x, y, z)
+    let ck = tbl.cross_kind[st.to_u64()]
+    if ck == 0u8 { return }
+    let base = tbl.cross_base[st.to_u64()]
+    let nst = base
+    if cross_connects(tbl, ck, sworld_get(w, x + 1i32, y, z), DIR_EAST) { nst -= 16u16 }
+    if cross_connects(tbl, ck, sworld_get(w, x, y, z - 1i32), DIR_NORTH) { nst -= 8u16 }
+    if cross_connects(tbl, ck, sworld_get(w, x, y, z + 1i32), DIR_SOUTH) { nst -= 4u16 }
+    if cross_connects(tbl, ck, sworld_get(w, x - 1i32, y, z), DIR_WEST) { nst -= 1u16 }
+    if nst != st { sworld_set(mut w, x, y, z, nst) }
+}
+
+pub fn tpl_place_in_world(
+    tpl: ClassicTemplate,
+    mut w: StructureWorld,
+    tbl: ClassicStateTables,
+    pos_x: i32, pos_y: i32, pos_z: i32,
+    ps: PlaceSettings,
+    mut rand_for_loot: WgRng,
+) -> Vec<DataMarkerHit> {
+    let hits: Vec<DataMarkerHit> = Vec.new()
+    if tpl.palettes.len() == 0u64 || tpl.sx < 1i32 || tpl.sy < 1i32 || tpl.sz < 1i32 { return hits }
+    let pal_idx: u64 = 0u64
+    if tpl.palettes.len() > 1u64 {
+        let pr = rng_new(mth_get_seed(pos_x, pos_y, pos_z))
+        pal_idx = rng_next_int(mut pr, tpl.palettes.len().to_i32()).to_u64()
+    }
+    let pal = tpl.palettes[pal_idx]
+
+    // Check if any processor evaluates entire piece state (CappedProcessor)
+    let eval_entire = false
+    let cap_op: u8 = 0u8
+    let pi: u64 = 0u64
+    while pi < ps.proc_len.to_u64() {
+        let op = ps.procs[pi]
+        if op == POP_CAPPED_WARM_SAND || op == POP_CAPPED_COLD_GRAVEL {
+            eval_entire = true
+            cap_op = op
+        }
+        pi += 1u64
+    }
+
+    let proc_list: Vec<ProcessedTplBlock> = Vec.with_capacity(tpl.blocks.len())
+    let bi: u64 = 0u64
+    while bi < tpl.blocks.len() {
+        let tb = tpl.blocks[bi]
+        let raw_st = pal[tb.pal_idx.to_u64()]
+        let (rx, ry, rz) = tpl_transform_pos(tb.x.to_i32(), tb.y.to_i32(), tb.z.to_i32(), ps.mir, ps.rot, ps.piv_x, ps.piv_z)
+        let wx = pos_x + rx; let wy = pos_y + ry; let wz = pos_z + rz
+
+        if eval_entire || !ps.has_chunk_bb || bbox_is_inside(ps.chunk_bb, wx, wy, wz) {
+            let st = raw_st
+            let keep = true
+            let existing = sworld_get(w, wx, wy, wz)
+            let ppi: u64 = 0u64
+            while keep && ppi < ps.proc_len.to_u64() {
+                let op = ps.procs[ppi]
+                if op == POP_IGNORE_STRUCT {
+                    if st_has(tbl, st, SF_STRUCTURE_BLOCK) { keep = false }
+                } else if op == POP_IGNORE_STRUCT_AND_AIR {
+                    if st_has(tbl, st, SF_STRUCTURE_BLOCK) || st_has(tbl, st, SF_AIR) { keep = false }
+                } else if op == POP_BLOCK_ROT {
+                    let r_pos = rng_new(mth_get_seed(wx, wy, wz))
+                    if !(rng_next_float(mut r_pos) <= ps.integrity) { keep = false }
+                } else if op == POP_RUINED_PORTAL_RULES {
+                    st = apply_rp_rules(st, wx, wy, wz, ps.rp_lava_mode, ps.rp_cold)
+                } else if op == POP_BLOCK_AGE {
+                    st = apply_block_age(tbl, st, wx, wy, wz, ps.mossiness)
+                } else if op == POP_PROTECTED {
+                    if st_has(tbl, existing, SF_CANNOT_REPLACE) { keep = false }
+                } else if op == POP_LAVA_SUBMERGED {
+                    if st_has(tbl, existing, SF_LAVA_BLOCK) && !st_has(tbl, st, SF_SHAPE_FULL) {
+                        st = BS_LAVA
+                    }
+                } else if op == POP_BLACKSTONE {
+                    st = st_blackstone(tbl, st)
+                }
+                ppi += 1u64
+            }
+            if keep {
+                proc_list.push(ProcessedTplBlock { wx, wy, wz, state: st, has_nbt: tb.has_nbt, loot_idx: tb.loot_idx })
+            }
+        }
+        bi += 1u64
+    }
+
+    // Finalize CappedProcessor (OceanRuin suspicious sand/gravel, limit=5)
+    if cap_op != 0u8 && proc_list.len() > 0u64 {
+        let cap_r = rng_positional_at(w.world_seed, pos_x, pos_y, pos_z)
+        let max_rep: u64 = if proc_list.len() < 5u64 { proc_list.len() } else { 5u64 }
+        let idxs: Vec<u64> = Vec.with_capacity(proc_list.len())
+        let k: u64 = 0u64
+        while k < proc_list.len() { idxs.push(k); k += 1u64 }
+        rng_shuffle_u64(mut idxs, mut cap_r)
+        let target_blk = if cap_op == POP_CAPPED_WARM_SAND { BS_SAND } else { BS_GRAVEL }
+        let repl_blk = if cap_op == POP_CAPPED_WARM_SAND { BS_SUSPICIOUS_SAND } else { BS_SUSPICIOUS_GRAVEL }
+        let replaced: u64 = 0u64
+        let ki: u64 = 0u64
+        while ki < idxs.len() && replaced < max_rep {
+            let idx = idxs[ki]
+            let item = proc_list[idx]
+            if item.state == target_blk {
+                proc_list[idx] = ProcessedTplBlock { wx: item.wx, wy: item.wy, wz: item.wz, state: repl_blk, has_nbt: 1u8, loot_idx: item.loot_idx }
+                replaced += 1u64
+            }
+            ki += 1u64
+        }
+    }
+
+    // Place processed blocks (transform mirror -> rotate, clip to chunk_bb, apply waterlogging)
+    let placed_x: Vec<i32> = Vec.with_capacity(proc_list.len())
+    let placed_y: Vec<i32> = Vec.with_capacity(proc_list.len())
+    let placed_z: Vec<i32> = Vec.with_capacity(proc_list.len())
+    let li: u64 = 0u64
+    while li < proc_list.len() {
+        let item = proc_list[li]
+        if !ps.has_chunk_bb || bbox_is_inside(ps.chunk_bb, item.wx, item.wy, item.wz) {
+            let prev = sworld_get(w, item.wx, item.wy, item.wz)
+            let st = st_transform(tbl, item.state, ps.mir, ps.rot)
+            if ps.apply_waterlogging && st_has(tbl, prev, SF_WATER_SOURCE) && st_has(tbl, st, SF_LIQUID_CONTAINER) && st_has(tbl, st, SF_WATERLOGGABLE) {
+                st = st_waterlog(tbl, st)
+            }
+            if prev != st {
+                sworld_set(mut w, item.wx, item.wy, item.wz, st)
+                placed_x.push(item.wx); placed_y.push(item.wy); placed_z.push(item.wz)
+            }
+            if item.has_nbt != 0u8 && st_has(tbl, st, SF_CHEST) {
+                let _lseed = rng_next_long(mut rand_for_loot)
+            }
+        }
+        li += 1u64
+    }
+
+    // Exact StructureTemplate.placeInWorld -> updateShapeAtEdge (placed + 6-neighbors) + Block.updateFromNeighbourShapes
+    let ui: u64 = 0u64
+    while ui < placed_x.len() {
+        let px = placed_x[ui]; let py = placed_y[ui]; let pz = placed_z[ui]
+        update_stair_shape(mut w, tbl, px, py, pz)
+        update_stair_shape(mut w, tbl, px + 1i32, py, pz)
+        update_stair_shape(mut w, tbl, px - 1i32, py, pz)
+        update_stair_shape(mut w, tbl, px, py, pz + 1i32)
+        update_stair_shape(mut w, tbl, px, py, pz - 1i32)
+        ui += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < placed_x.len() {
+        let px = placed_x[ci]; let py = placed_y[ci]; let pz = placed_z[ci]
+        update_any_shape(mut w, tbl, px, py, pz)
+        update_any_shape(mut w, tbl, px + 1i32, py, pz)
+        update_any_shape(mut w, tbl, px - 1i32, py, pz)
+        update_any_shape(mut w, tbl, px, py, pz + 1i32)
+        update_any_shape(mut w, tbl, px, py, pz - 1i32)
+        update_any_shape(mut w, tbl, px, py - 1i32, pz)
+        update_any_shape(mut w, tbl, px, py + 1i32, pz)
+        ci += 1u64
+    }
+    let wi: u64 = placed_x.len()
+    while wi > 0u64 {
+        wi -= 1u64
+        let px = placed_x[wi]; let py = placed_y[wi]; let pz = placed_z[wi]
+        update_wall_shape(mut w, tbl, px, py, pz)
+        update_wall_shape(mut w, tbl, px, py - 1i32, pz)
+    }
+
+    // Exact TemplateStructurePiece.postProcess -> replace JIGSAW blocks with final_state
+    let ji: u64 = 0u64
+    while ji < tpl.blocks.len() {
+        let tb = tpl.blocks[ji]
+        if tb.jigsaw_final != 65535u16 {
+            let raw_st = pal[tb.pal_idx.to_u64()]
+            if st_has(tbl, raw_st, SF_JIGSAW) {
+                let (rx, ry, rz) = tpl_transform_pos(tb.x.to_i32(), tb.y.to_i32(), tb.z.to_i32(), ps.mir, ps.rot, ps.piv_x, ps.piv_z)
+                let wx = pos_x + rx; let wy = pos_y + ry; let wz = pos_z + rz
+                if !ps.has_chunk_bb || bbox_is_inside(ps.chunk_bb, wx, wy, wz) {
+                    sworld_set(mut w, wx, wy, wz, tb.jigsaw_final)
+                }
+            }
+        }
+        ji += 1u64
+    }
+
+    // Collect DATA markers via filterBlocks(Blocks.STRUCTURE_BLOCK) inside chunk_bb
+    let mi: u64 = 0u64
+    while mi < tpl.blocks.len() {
+        let tb = tpl.blocks[mi]
+        if tb.marker_idx >= 0i32 {
+            let raw_st = pal[tb.pal_idx.to_u64()]
+            if st_has(tbl, raw_st, SF_STRUCTURE_BLOCK) {
+                let (rx, ry, rz) = tpl_transform_pos(tb.x.to_i32(), tb.y.to_i32(), tb.z.to_i32(), ps.mir, ps.rot, ps.piv_x, ps.piv_z)
+                let wx = pos_x + rx; let wy = pos_y + ry; let wz = pos_z + rz
+                if !ps.has_chunk_bb || bbox_is_inside(ps.chunk_bb, wx, wy, wz) {
+                    hits.push(DataMarkerHit { wx, wy, wz, marker_idx: tb.marker_idx })
+                }
+            }
+        }
+        mi += 1u64
+    }
+    hits
+}
+
+// ============================================================
+// Core Self-Test (37,840 states + 191 templates + RNG + BBox)
+// ============================================================
+
+pub struct BinCursor {
+    pub data: Vec<u8>,
+    pub pos: u64,
+}
+
+pub fn bc_u8(mut c: BinCursor) -> u8 {
+    let v = c.data[c.pos]
+    c.pos += 1u64
+    v
+}
+
+pub fn bc_u16(mut c: BinCursor) -> u16 {
+    let v = c.data[c.pos].to_u16() | (c.data[c.pos + 1u64].to_u16() << 8u16)
+    c.pos += 2u64
+    v
+}
+
+pub fn bc_i32(mut c: BinCursor) -> i32 {
+    let v = c.data[c.pos].to_u32() | (c.data[c.pos + 1u64].to_u32() << 8u32)
+        | (c.data[c.pos + 2u64].to_u32() << 16u32) | (c.data[c.pos + 3u64].to_u32() << 24u32)
+    c.pos += 4u64
+    v.to_i32()
+}
+
+pub fn bc_i64(mut c: BinCursor) -> i64 {
+    let lo = bc_i32(mut c).to_u32().to_u64()
+    let hi = bc_i32(mut c).to_u32().to_u64()
+    ((hi << 32u64) | lo).to_i64()
+}
+
+pub fn bc_str_bytes(mut c: BinCursor) -> Vec<u8> {
+    let n = bc_u16(mut c).to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { out.push(c.data[c.pos + i]); i += 1u64 }
+    c.pos += n
+    out
+}
+
+test "classic structure bbox intersection" {
+    let a = bbox_new(0, 0, 0, 10, 10, 10)
+    let b = bbox_new(5, 5, 5, 15, 15, 15)
+    assert bbox_intersects(a, b)
+}

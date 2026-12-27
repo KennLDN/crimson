@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.server
+
+// Zero-Downtime Restart & Crash-Surviving Protocol 779 Gate (`./crimson --gate`)
+// Holds client TCP sockets on the public port across `/crimson restart`, binary upgrades,
+// and sudden backend crashes (`kill -9`), parking Play clients in Protocol 779 Configuration
+// re-entry (`CB 121 start_configuration` -> `SB 16 configuration_acknowledged` -> `CB 4 keep_alive`)
+// until the fresh backend boots, then re-attaching seamlessly without disconnecting!
+
+const GATE_LISTEN_TOKEN: u64 = 1u64
+const GATE_SIGNAL_TOKEN: u64 = 2u64
+const GATE_CLIENT_BIT: u64 = 0x1000_0000_0000_0000u64
+const GATE_BACKEND_BIT: u64 = 0x2000_0000_0000_0000u64
+
+const G_HANDSHAKE: i32 = 0
+const G_STATUS: i32 = 1
+const G_LOGIN: i32 = 2
+const G_CONFIG: i32 = 3
+const G_PLAY: i32 = 4
+const G_WAIT_CONFIG_ACK: i32 = 5
+const G_HELD_IN_CONFIG: i32 = 6
+const G_REATTACH_LOGIN: i32 = 7
+
+struct GateClient {
+    id: u64,
+    c_fd: i32,
+    b_fd: i32,
+    state: i32,
+    proto_ver: i32,
+    comp_thr: i32,
+    pending_comp: i32,
+    b_comp_thr: i32,
+    b_pending_comp: i32,
+    username: str,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    c_in: std.bytes.Bytes,
+    c_out: std.bytes.Bytes,
+    b_in: std.bytes.Bytes,
+    b_out: std.bytes.Bytes,
+    last_ka_ns: u64,
+    closed: bool,
+}
+
+fn gate_hex_digit(v: u64) -> u8 {
+    if v < 10u64 { (48u64 + v).to_u8() } else { (87u64 + v).to_u8() }
+}
+
+fn gate_uuid_to_hex(hi: u64, lo: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..16u64 {
+        let sh = (15u64 - i) * 4u64
+        b.push_byte(gate_hex_digit((hi >> sh) & 15u64))
+    }
+    for i in 0u64..16u64 {
+        let sh = (15u64 - i) * 4u64
+        b.push_byte(gate_hex_digit((lo >> sh) & 15u64))
+    }
+    std.text.from_utf8_slice(b.view_of()) ?? "00000000000000000000000000000000"
+}
+
+fn gate_push_argv_str(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+    out.push(0u8)
+}
+
+fn gate_spawn_backend(exe: str, backend_port: u16, secret: str) -> i32 needs { PluginBridge } {
+    let argv: Vec<u8> = Vec.with_capacity(256u64)
+    gate_push_argv_str(mut argv, exe)
+    gate_push_argv_str(mut argv, "--backend-port")
+    gate_push_argv_str(mut argv, "$backend_port")
+    gate_push_argv_str(mut argv, "--gate-secret")
+    gate_push_argv_str(mut argv, secret)
+    PluginBridge.gate_spawn(argv.view_of())
+}
+
+fn gate_connect_backend(port: u16) -> Option<i32> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F00_0001u32), port)
+    let to = std.os.Timespec { sec: 0i64, nsec: 120_000_000i64 }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(addr, .Some(to))?)
+    } catch { _ => .None }
+    if move fd_opt is .Some(f) {
+        let ok_nb = try { std.sys.Net.set_nonblocking(f, true)?; true } catch { _ => false }
+        if !ok_nb {
+            std.sys.Net.close_quiet(move f)
+            return .None
+        }
+        return .Some(std.os.into_raw(move f))
+    }
+    .None
+}
+
+fn gate_probe_backend(port: u16) -> bool needs { std.sys.Net } {
+    if gate_connect_backend(port) is .Some(fd) {
+        close_fd(fd)
+        return true
+    }
+    false
+}
+
+fn gate_write_buf(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if fd < 0 || buf.len() == 0u64 { return true }
+    let f = std.os.from_raw(fd)
+    let sent: i64 = try {
+        let n = std.sys.Net.send_from(f, buf, 0u64)?
+        n.to_i64()
+    } catch {
+        err => {
+            if err.kind == .WouldBlock { 0i64 } else { -1i64 }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    if sent < 0i64 { return false }
+    if sent > 0i64 {
+        buf.consume(sent.to_u64())
+    }
+    true
+}
+
+fn gate_read_buf(fd: i32, mut into: std.bytes.Bytes) -> i32 needs { std.sys.Net } {
+    // returns: 1 = read some bytes, 0 = would block, -1 = eof/error
+    if fd < 0 { return -1 }
+    let f = std.os.from_raw(fd)
+    let rc: i32 = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 32768u64)?
+        if n == 0u64 { -1 } else { 1 }
+    } catch {
+        err => {
+            if err.kind == .WouldBlock { 0 } else { -1 }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    rc
+}
+
+fn gate_sync_interest(mut poll: std.sys.Poller, fd: i32, token: u64, want_write: bool) needs { std.sys.Poll } {
+    if fd < 0 { return }
+    let intr = if want_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let _ = watch_token(mut poll, fd, token, intr)
+}
+
+fn gate_close_backend_fd(mut poll: std.sys.Poller, mut cl: GateClient) needs { std.sys.Poll, std.sys.Net } {
+    if cl.b_fd >= 0 {
+        std.sys.Poll.deregister(mut poll, cl.b_fd) ?? ()
+        close_fd(cl.b_fd)
+        cl.b_fd = -1
+    }
+    cl.b_in.clear()
+    cl.b_out.clear()
+}
+
+fn gate_build_reattach_handshake(
+    mut out: std.bytes.Bytes,
+    mut tx: crimson.packets.PacketTx,
+    proto_ver: i32,
+    port: u16,
+    username: str,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    secret: str,
+) {
+    let uhex = gate_uuid_to_hex(uuid_hi, uuid_lo)
+    let hb = std.bytes.Bytes.with_capacity(128u64)
+    // host\0ip\0uuid_hex\0gate_secret
+    let h0 = "127.0.0.1"
+    for i in 0u64..h0.len() { hb.push_byte(h0.byte(i)) }
+    hb.push_byte(0u8)
+    for i in 0u64..h0.len() { hb.push_byte(h0.byte(i)) }
+    hb.push_byte(0u8)
+    for i in 0u64..uhex.len() { hb.push_byte(uhex.byte(i)) }
+    hb.push_byte(0u8)
+    for i in 0u64..secret.len() { hb.push_byte(secret.byte(i)) }
+    let hstr = std.text.from_utf8_slice(hb.view_of()) ?? "127.0.0.1"
+
+    // Handshake (SB 0, uncompressed)
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 0)
+    crimson.proto.push_varint(mut tx.body, proto_ver)
+    crimson.proto.push_str(mut tx.body, hstr)
+    tx.body.push_u16_be(port)
+    crimson.proto.push_varint(mut tx.body, 2)
+    tx.emit(mut out, -1)
+
+    // LoginStart / hello (SB 0, uncompressed)
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 0)
+    crimson.proto.push_str(mut tx.body, username)
+    tx.body.push_u64_be(uuid_hi)
+    tx.body.push_u64_be(uuid_lo)
+    tx.emit(mut out, -1)
+}
+
+fn gate_send_login_ack(mut out: std.bytes.Bytes, mut tx: crimson.packets.PacketTx) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 3)
+    tx.emit(mut out, -1)
+}
+
+fn gate_recompress_frame(
+    raw_payload: [u8],
+    in_thr: i32,
+    out_thr: i32,
+    mut out: std.bytes.Bytes,
+    mut tx: crimson.packets.PacketTx,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+) {
+    let dec: Option<crimson.proto.DecodedFrame> = try {
+        .Some(crimson.proto.decode_compressed_frame(raw_payload, in_thr, mut isc, mut ibuf)?)
+    } catch { _ => .None }
+    match dec {
+        .Some(.Slice { start, end }) => {
+            tx.body.clear()
+            for i in start..end { tx.body.push_byte(raw_payload[i]) }
+            tx.emit(mut out, out_thr)
+        },
+        .Some(.Inflated) => {
+            tx.body.clear()
+            for i in 0u64..ibuf.len() { tx.body.push_byte(ibuf[i]) }
+            tx.emit(mut out, out_thr)
+        },
+        .None => (),
+    }
+}
+
+fn gate_peek_pid(
+    raw_payload: [u8],
+    thr: i32,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+) -> (i32, bool, u64, u64) {
+    // Returns (pid, is_inflated, pstart, pend)
+    let dec: Option<crimson.proto.DecodedFrame> = try {
+        .Some(crimson.proto.decode_compressed_frame(raw_payload, thr, mut isc, mut ibuf)?)
+    } catch { _ => .None }
+    match dec {
+        .Some(.Slice { start, end }) => {
+            let sub = raw_payload[start..end]
+            let r = crimson.proto.Reader.new()
+            let pid = try { crimson.proto.read_varint(sub, mut r)? } catch { _ => -1 }
+            (pid, false, start + r.pos, end)
+        },
+        .Some(.Inflated) => {
+            let r = crimson.proto.Reader.new()
+            let pid = try { crimson.proto.read_varint(ibuf.view_of(), mut r)? } catch { _ => -1 }
+            (pid, true, r.pos, ibuf.len())
+        },
+        .None => (-1, false, 0u64, 0u64),
+    }
+}
+
+fn gate_process_client_in(
+    mut cl: GateClient,
+    mut tx: crimson.packets.PacketTx,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+    now_ns: u64,
+) {
+    if cl.state == G_STATUS {
+        if cl.c_in.len() > 0u64 && cl.b_fd >= 0 {
+            cl.b_out.push_bytes(cl.c_in.view_of())
+            cl.c_in.clear()
+        }
+        return
+    }
+    let consumed = loop (at: u64 = 0u64) {
+        if cl.closed { break at }
+        match crimson.proto.try_read_frame(cl.c_in, at) {
+            .Ready { payload_start, payload_end, next_pos } => {
+                let raw = cl.c_in.view_range(payload_start, payload_end)
+                let frame_slice = cl.c_in.view_range(at, next_pos)
+                if cl.state == G_HANDSHAKE {
+                    let r = crimson.proto.Reader.new()
+                    let pid = try { crimson.proto.read_varint(raw, mut r)? } catch { _ => -1 }
+                    if pid == 0 {
+                        let pv = try { crimson.proto.read_varint(raw, mut r)? } catch { _ => 779 }
+                        let _h = try { crimson.proto.read_str(raw, mut r, 4096)? } catch { _ => "" }
+                        let _p = try { crimson.proto.read_u16_be(raw, mut r)? } catch { _ => 25565u16 }
+                        let intent = try { crimson.proto.read_varint(raw, mut r)? } catch { _ => 1 }
+                        cl.proto_ver = pv
+                        if intent == 1 {
+                            cl.state = G_STATUS
+                        } else if intent == 2 || intent == 3 {
+                            cl.state = G_LOGIN
+                        } else {
+                            cl.closed = true
+                        }
+                    }
+                    if cl.b_fd >= 0 { cl.b_out.push_bytes(frame_slice) }
+                } else if cl.state == G_LOGIN {
+                    let (pid, is_inf, body_s, body_e) = gate_peek_pid(raw, cl.comp_thr, mut isc, mut ibuf)
+                    if pid == 0 {
+                        let bv = if is_inf { ibuf.view_of()[body_s..body_e] } else { raw[body_s..body_e] }
+                        let r = crimson.proto.Reader.new()
+                        let uname = try { crimson.proto.read_str(bv, mut r, 64)? } catch { _ => "" }
+                        let uhi = try { crimson.proto.read_u64_be(bv, mut r)? } catch { _ => 0u64 }
+                        let ulo = try { crimson.proto.read_u64_be(bv, mut r)? } catch { _ => 0u64 }
+                        if uname.len() > 0u64 {
+                            cl.username = uname
+                            cl.uuid_hi = uhi
+                            cl.uuid_lo = ulo
+                        }
+                    } else if pid == 3 {
+                        // SB 3 login_acknowledged -> transition to Config and activate compression!
+                        if cl.b_fd >= 0 { cl.b_out.push_bytes(frame_slice) }
+                        cl.comp_thr = cl.pending_comp
+                        cl.b_comp_thr = cl.pending_comp
+                        cl.state = G_CONFIG
+                        continue(next_pos)
+                    }
+                    if cl.b_fd >= 0 { cl.b_out.push_bytes(frame_slice) }
+                } else if cl.state == G_CONFIG {
+                    let (pid, _, _, _) = gate_peek_pid(raw, cl.comp_thr, mut isc, mut ibuf)
+                    if cl.b_fd >= 0 {
+                        if cl.comp_thr == cl.b_comp_thr {
+                            cl.b_out.push_bytes(frame_slice)
+                        } else {
+                            gate_recompress_frame(raw, cl.comp_thr, cl.b_comp_thr, mut cl.b_out, mut tx, mut isc, mut ibuf)
+                        }
+                    }
+                    if pid == 3 {
+                        // SB 3 finish_configuration -> entering Play!
+                        cl.state = G_PLAY
+                    }
+                } else if cl.state == G_PLAY {
+                    if cl.b_fd >= 0 {
+                        if cl.comp_thr == cl.b_comp_thr {
+                            cl.b_out.push_bytes(frame_slice)
+                        } else {
+                            gate_recompress_frame(raw, cl.comp_thr, cl.b_comp_thr, mut cl.b_out, mut tx, mut isc, mut ibuf)
+                        }
+                    }
+                } else if cl.state == G_WAIT_CONFIG_ACK {
+                    // Waiting for client SB 16 (configuration_acknowledged)
+                    let (pid, _, _, _) = gate_peek_pid(raw, cl.comp_thr, mut isc, mut ibuf)
+                    if pid == 16 {
+                        cl.state = G_HELD_IN_CONFIG
+                        cl.last_ka_ns = now_ns
+                    }
+                } else if cl.state == G_HELD_IN_CONFIG || cl.state == G_REATTACH_LOGIN {
+                    // Swallow Config keep_alive / client_info / known_packs while backend is restarting
+                    let _ = gate_peek_pid(raw, cl.comp_thr, mut isc, mut ibuf)
+                }
+                continue(next_pos)
+            },
+            .NeedMore => break at,
+            .Invalid => { cl.closed = true; break at },
+        }
+    }
+    if consumed > 0u64 { cl.c_in.consume(consumed) }
+}
+
+fn gate_process_backend_in(
+    mut cl: GateClient,
+    mut tx: crimson.packets.PacketTx,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+) {
+    if cl.state == G_STATUS {
+        if cl.b_in.len() > 0u64 {
+            cl.c_out.push_bytes(cl.b_in.view_of())
+            cl.b_in.clear()
+        }
+        return
+    }
+    let consumed = loop (at: u64 = 0u64) {
+        if cl.closed { break at }
+        match crimson.proto.try_read_frame(cl.b_in, at) {
+            .Ready { payload_start, payload_end, next_pos } => {
+                let raw = cl.b_in.view_range(payload_start, payload_end)
+                let frame_slice = cl.b_in.view_range(at, next_pos)
+                if cl.state == G_LOGIN {
+                    let (pid, is_inf, body_s, body_e) = gate_peek_pid(raw, cl.b_comp_thr, mut isc, mut ibuf)
+                    if pid == 3 {
+                        let bv = if is_inf { ibuf.view_of()[body_s..body_e] } else { raw[body_s..body_e] }
+                        let r = crimson.proto.Reader.new()
+                        cl.pending_comp = try { crimson.proto.read_varint(bv, mut r)? } catch { _ => -1 }
+                    } else if pid == 2 {
+                        let bv = if is_inf { ibuf.view_of()[body_s..body_e] } else { raw[body_s..body_e] }
+                        let r = crimson.proto.Reader.new()
+                        let uhi = try { crimson.proto.read_u64_be(bv, mut r)? } catch { _ => cl.uuid_hi }
+                        let ulo = try { crimson.proto.read_u64_be(bv, mut r)? } catch { _ => cl.uuid_lo }
+                        let uname = try { crimson.proto.read_str(bv, mut r, 64)? } catch { _ => cl.username.clone() }
+                        cl.uuid_hi = uhi
+                        cl.uuid_lo = ulo
+                        if uname.len() > 0u64 { cl.username = uname }
+                    }
+                    cl.c_out.push_bytes(frame_slice)
+                } else if cl.state == G_REATTACH_LOGIN {
+                    // Strip backend Login packets (CB 3 setup_compression, CB 2 login_finished)
+                    // Client is ALREADY in Config with cl.comp_thr!
+                    let (pid, is_inf, body_s, body_e) = gate_peek_pid(raw, cl.b_comp_thr, mut isc, mut ibuf)
+                    if pid == 3 {
+                        let bv = if is_inf { ibuf.view_of()[body_s..body_e] } else { raw[body_s..body_e] }
+                        let r = crimson.proto.Reader.new()
+                        cl.b_pending_comp = try { crimson.proto.read_varint(bv, mut r)? } catch { _ => -1 }
+                    } else if pid == 2 {
+                        // Send uncompressed SB 3 login_acknowledged to backend, activate b_comp_thr, enter G_CONFIG!
+                        gate_send_login_ack(mut cl.b_out, mut tx)
+                        cl.b_comp_thr = cl.b_pending_comp
+                        cl.state = G_CONFIG
+                    } else if pid == 0 {
+                        // Backend login disconnect -> fall back to held config
+                        cl.state = G_HELD_IN_CONFIG
+                    }
+                } else if cl.state == G_CONFIG || cl.state == G_PLAY {
+                    if cl.state == G_PLAY {
+                        let (pid, _, _, _) = gate_peek_pid(raw, cl.b_comp_thr, mut isc, mut ibuf)
+                        if pid == 121 {
+                            cl.state = G_WAIT_CONFIG_ACK
+                        }
+                    }
+                    if cl.comp_thr == cl.b_comp_thr {
+                        cl.c_out.push_bytes(frame_slice)
+                    } else {
+                        gate_recompress_frame(raw, cl.b_comp_thr, cl.comp_thr, mut cl.c_out, mut tx, mut isc, mut ibuf)
+                    }
+                }
+                continue(next_pos)
+            },
+            .NeedMore => break at,
+            .Invalid => break at,
+        }
+    }
+    if consumed > 0u64 { cl.b_in.consume(consumed) }
+}
+
+fn gate_detach_all_for_restart(
+    mut clients: Vec<Option<GateClient>>,
+    mut poll: std.sys.Poller,
+    mut tx: crimson.packets.PacketTx,
+    now_ns: u64,
+    reason: str,
+) needs { std.sys.Poll, std.sys.Net } {
+    for i in 0u64..clients.len() {
+        let held = std.Vec.replace(mut clients, i, .None) ?? .None
+        if held is .Some(cl) {
+            gate_close_backend_fd(mut poll, mut cl)
+            if cl.state == G_PLAY {
+                crimson.packets.write_system_chat(mut cl.c_out, mut tx, cl.comp_thr, reason)
+                crimson.packets.write_play_start_configuration(mut cl.c_out, mut tx, cl.comp_thr)
+                cl.state = G_WAIT_CONFIG_ACK
+                cl.last_ka_ns = now_ns
+                let _ = gate_write_buf(cl.c_fd, mut cl.c_out)
+                gate_sync_interest(mut poll, cl.c_fd, GATE_CLIENT_BIT | cl.id, cl.c_out.len() > 0u64)
+            } else if cl.state == G_CONFIG || cl.state == G_REATTACH_LOGIN {
+                cl.state = G_HELD_IN_CONFIG
+                cl.last_ka_ns = now_ns
+            } else if cl.state == G_WAIT_CONFIG_ACK || cl.state == G_HELD_IN_CONFIG {
+                cl.last_ka_ns = now_ns
+            } else {
+                // Handshake/Status/Login clients drop cleanly
+                cl.closed = true
+                std.sys.Poll.deregister(mut poll, cl.c_fd) ?? ()
+                close_fd(cl.c_fd)
+            }
+            if !cl.closed {
+                let _ = std.Vec.replace(mut clients, i, .Some(move cl)) ?? .None
+            }
+        }
+    }
+}
+
+pub fn run_gate(
+    move cfg: crimson.config.ServerConfig,
+    exe_path: str,
+    sig_w_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Signals, PluginBridge } fails { std.sys.IoError } {
+    let pub_port = cfg.port
+    let backend_port: u16 = if pub_port < 55000u16 { pub_port + 10000u16 } else { pub_port - 10000u16 }
+    let secret = "crimson-gate-internal-779"
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), pub_port),
+        std.sys.ListenOptions {},
+    )?
+    let ok_lnb = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { _ => false }
+    if !ok_lnb { std.sys.Net.close_quiet(move listener); return 1u8 }
+    let listen_fd = std.os.into_raw(move listener)
+
+    let poll = std.sys.Poll.open()?
+    let _ = watch_token(mut poll, listen_fd, GATE_LISTEN_TOKEN, std.sys.Interest.of(.Readable))
+    if sig_w_opt is .Some(sw_ref) {
+        if std.sys.Signals.poll_fd(sw_ref) is .Some(sbfd) {
+            let _ = watch_token(mut poll, sbfd.raw_fd(), GATE_SIGNAL_TOKEN, std.sys.Interest.of(.Readable))
+        }
+    }
+
+    log_line("[crimson/gate] Zero-downtime Gate listening on :$pub_port -> backend 127.0.0.1:$backend_port")
+    let backend_pid = gate_spawn_backend(exe_path, backend_port, secret)
+    if backend_pid <= 0 {
+        log_line("[crimson/gate] Failed to spawn initial backend!")
+        std.sys.Poll.close(mut poll) ?? ()
+        close_fd(listen_fd)
+        return 1u8
+    }
+    log_line("[crimson/gate] Spawned backend PID=$backend_pid")
+
+    let backend_ready = false
+    let next_probe_ns: u64 = 0u64
+    let respawn_at_ns: u64 = 0u64
+    let clients: Vec<Option<GateClient>> = []
+    let tx = crimson.packets.PacketTx.new()
+    let isc = std.compress.deflate.InflateScratch.new()
+    let ibuf: Vec<u8> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256u64)
+    let running = true
+    let ka_seq: i64 = 1i64
+
+    while running {
+        let now = std.sys.Clock.now()
+
+        // 1. Monitor backend child process (graceful restart OR crash!)
+        if backend_pid > 0 {
+            let st = PluginBridge.gate_poll(backend_pid)
+            if st > 0 {
+                let reason = if st == 1075 {
+                    "[crimson/gate] Server restarting — holding your connection..."
+                } else {
+                    "[crimson/gate] Backend crashed (status=$st) — recovering seamlessly..."
+                }
+                log_line("[crimson/gate] Backend PID=$backend_pid exited (status=$st); holding all players in Config and respawning!")
+                backend_pid = -1
+                backend_ready = false
+                gate_detach_all_for_restart(mut clients, mut poll, mut tx, now, reason)
+                respawn_at_ns = now + 150_000_000u64
+            }
+        }
+        if backend_pid <= 0 && respawn_at_ns > 0u64 && now >= respawn_at_ns {
+            respawn_at_ns = 0u64
+            backend_pid = gate_spawn_backend(exe_path, backend_port, secret)
+            log_line("[crimson/gate] Respawned backend PID=$backend_pid")
+            next_probe_ns = now + 200_000_000u64
+        }
+        if backend_pid > 0 && !backend_ready && now >= next_probe_ns {
+            next_probe_ns = now + 150_000_000u64
+            if gate_probe_backend(backend_port) {
+                backend_ready = true
+                log_line("[crimson/gate] Backend PID=$backend_pid is READY on 127.0.0.1:$backend_port")
+            }
+        }
+
+        // 2. Reattach any G_HELD_IN_CONFIG clients once backend is ready + send Config keep-alives!
+        for i in 0u64..clients.len() {
+            let held = std.Vec.replace(mut clients, i, .None) ?? .None
+            if held is .Some(cl) {
+                if cl.state == G_HELD_IN_CONFIG && backend_ready && cl.b_fd < 0 {
+                    if gate_connect_backend(backend_port) is .Some(new_bfd) {
+                        cl.b_fd = new_bfd
+                        cl.b_comp_thr = -1
+                        cl.b_pending_comp = -1
+                        cl.state = G_REATTACH_LOGIN
+                        gate_build_reattach_handshake(
+                            mut cl.b_out, mut tx, cl.proto_ver, backend_port,
+                            cl.username, cl.uuid_hi, cl.uuid_lo, secret,
+                        )
+                        let _ = gate_write_buf(cl.b_fd, mut cl.b_out)
+                        gate_sync_interest(mut poll, cl.b_fd, GATE_BACKEND_BIT | cl.id, cl.b_out.len() > 0u64)
+                        log_line("[crimson/gate] Reattaching '${cl.username}' to fresh backend (b_fd=${cl.b_fd})")
+                    }
+                } else if (cl.state == G_HELD_IN_CONFIG || cl.state == G_REATTACH_LOGIN) && (now - cl.last_ka_ns) >= 4_000_000_000u64 {
+                    cl.last_ka_ns = now
+                    ka_seq += 1i64
+                    crimson.packets.write_config_keep_alive(mut cl.c_out, mut tx, cl.comp_thr, ka_seq)
+                    let _ = gate_write_buf(cl.c_fd, mut cl.c_out)
+                    gate_sync_interest(mut poll, cl.c_fd, GATE_CLIENT_BIT | cl.id, cl.c_out.len() > 0u64)
+                }
+                let _ = std.Vec.replace(mut clients, i, .Some(move cl)) ?? .None
+            }
+        }
+
+        // 3. Poll sockets (50ms timeout so backend monitoring stays crisp)
+        events.clear()
+        let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000u64))?; true } catch { _ => false }
+        let now_ev = std.sys.Clock.now()
+
+        for ei in 0u64..events.len() {
+            let ev = events[ei]
+            if ev.token.raw == GATE_SIGNAL_TOKEN {
+                log_line("[crimson/gate] Received shutdown signal, stopping backend and Gate...")
+                running = false
+                break
+            } else if ev.token.raw == GATE_LISTEN_TOKEN {
+                loop {
+                    let lf = std.os.from_raw(listen_fd)
+                    let acc: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { _ => .None }
+                    let _ = std.os.into_raw(move lf)
+                    let .Some(cf) = move acc else { break }
+                    let ok_nb = try { std.sys.Net.set_nonblocking(cf, true)?; true } catch { _ => false }
+                    if !ok_nb { std.sys.Net.close_quiet(move cf); continue }
+                    let cfd = std.os.into_raw(move cf)
+                    // Connect to backend (if ready)
+                    let bfd = if backend_ready { gate_connect_backend(backend_port) ?? -1 } else { -1 }
+                    if bfd < 0 {
+                        // Retry once quickly if backend just started
+                        let bfd2 = gate_connect_backend(backend_port) ?? -1
+                        if bfd2 < 0 {
+                            close_fd(cfd)
+                            continue
+                        }
+                        bfd = bfd2
+                        backend_ready = true
+                    }
+                    // Find free slot in clients
+                    let cid: u64 = clients.len()
+                    for si in 0u64..clients.len() {
+                        if clients[si] is .None { cid = si; break }
+                    }
+                    let cl = GateClient {
+                        id: cid, c_fd: cfd, b_fd: bfd, state: G_HANDSHAKE,
+                        proto_ver: 779, comp_thr: -1, pending_comp: -1, b_comp_thr: -1, b_pending_comp: -1,
+                        username: "", uuid_hi: 0u64, uuid_lo: 0u64,
+                        c_in: std.bytes.Bytes.with_capacity(4096u64),
+                        c_out: std.bytes.Bytes.with_capacity(4096u64),
+                        b_in: std.bytes.Bytes.with_capacity(4096u64),
+                        b_out: std.bytes.Bytes.with_capacity(4096u64),
+                        last_ka_ns: now_ev, closed: false,
+                    }
+                    if cid == clients.len() {
+                        clients.push(.Some(move cl))
+                    } else {
+                        let _ = std.Vec.replace(mut clients, cid, .Some(move cl)) ?? .None
+                    }
+                    let _ = watch_token(mut poll, cfd, GATE_CLIENT_BIT | cid, std.sys.Interest.of(.Readable))
+                    let _ = watch_token(mut poll, bfd, GATE_BACKEND_BIT | cid, std.sys.Interest.of(.Readable))
+                }
+            } else if (ev.token.raw & GATE_CLIENT_BIT) != 0u64 {
+                let cid = ev.token.raw ^ GATE_CLIENT_BIT
+                if cid < clients.len() {
+                    let held = std.Vec.replace(mut clients, cid, .None) ?? .None
+                    if held is .Some(cl) {
+                        if ev.error || ev.hangup {
+                            cl.closed = true
+                        } else {
+                            if ev.readable {
+                                let r = gate_read_buf(cl.c_fd, mut cl.c_in)
+                                if r < 0 { cl.closed = true }
+                                else if r > 0 {
+                                    gate_process_client_in(mut cl, mut tx, mut isc, mut ibuf, now_ev)
+                                }
+                            }
+                            if !cl.closed && cl.b_fd >= 0 && cl.b_out.len() > 0u64 {
+                                let ok_w = gate_write_buf(cl.b_fd, mut cl.b_out)
+                                if ok_w {
+                                    gate_sync_interest(mut poll, cl.b_fd, GATE_BACKEND_BIT | cl.id, cl.b_out.len() > 0u64)
+                                }
+                            }
+                            if !cl.closed && (ev.writable || cl.c_out.len() > 0u64) {
+                                if !gate_write_buf(cl.c_fd, mut cl.c_out) { cl.closed = true }
+                            }
+                        }
+                        if cl.closed {
+                            gate_close_backend_fd(mut poll, mut cl)
+                            std.sys.Poll.deregister(mut poll, cl.c_fd) ?? ()
+                            close_fd(cl.c_fd)
+                        } else {
+                            gate_sync_interest(mut poll, cl.c_fd, GATE_CLIENT_BIT | cl.id, cl.c_out.len() > 0u64)
+                            let _ = std.Vec.replace(mut clients, cid, .Some(move cl)) ?? .None
+                        }
+                    }
+                }
+            } else if (ev.token.raw & GATE_BACKEND_BIT) != 0u64 {
+                let cid = ev.token.raw ^ GATE_BACKEND_BIT
+                if cid < clients.len() {
+                    let held = std.Vec.replace(mut clients, cid, .None) ?? .None
+                    if held is .Some(cl) {
+                        let b_dead = ev.error || ev.hangup
+                        if !b_dead && ev.readable && cl.b_fd >= 0 {
+                            let r = gate_read_buf(cl.b_fd, mut cl.b_in)
+                            if r < 0 { b_dead = true }
+                            else if r > 0 {
+                                gate_process_backend_in(mut cl, mut tx, mut isc, mut ibuf)
+                            }
+                        }
+                        if !b_dead && cl.b_fd >= 0 && (ev.writable || cl.b_out.len() > 0u64) {
+                            if !gate_write_buf(cl.b_fd, mut cl.b_out) { b_dead = true }
+                        }
+                        if cl.c_out.len() > 0u64 {
+                            if !gate_write_buf(cl.c_fd, mut cl.c_out) { cl.closed = true }
+                        }
+                        if b_dead && !cl.closed {
+                            // Backend socket died (restart or crash!) -> park Play/Config client immediately!
+                            gate_close_backend_fd(mut poll, mut cl)
+                            if cl.state == G_PLAY {
+                                crimson.packets.write_system_chat(mut cl.c_out, mut tx, cl.comp_thr, "[crimson/gate] Server restarting — holding your connection...")
+                                crimson.packets.write_play_start_configuration(mut cl.c_out, mut tx, cl.comp_thr)
+                                cl.state = G_WAIT_CONFIG_ACK
+                                cl.last_ka_ns = now_ev
+                                let _ = gate_write_buf(cl.c_fd, mut cl.c_out)
+                            } else if cl.state == G_CONFIG || cl.state == G_REATTACH_LOGIN {
+                                cl.state = G_HELD_IN_CONFIG
+                                cl.last_ka_ns = now_ev
+                            } else if cl.state != G_WAIT_CONFIG_ACK && cl.state != G_HELD_IN_CONFIG {
+                                cl.closed = true
+                            }
+                        }
+                        if cl.closed {
+                            gate_close_backend_fd(mut poll, mut cl)
+                            std.sys.Poll.deregister(mut poll, cl.c_fd) ?? ()
+                            close_fd(cl.c_fd)
+                        } else {
+                            gate_sync_interest(mut poll, cl.c_fd, GATE_CLIENT_BIT | cl.id, cl.c_out.len() > 0u64)
+                            if cl.b_fd >= 0 {
+                                gate_sync_interest(mut poll, cl.b_fd, GATE_BACKEND_BIT | cl.id, cl.b_out.len() > 0u64)
+                            }
+                            let _ = std.Vec.replace(mut clients, cid, .Some(move cl)) ?? .None
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Graceful Gate shutdown: SIGTERM backend, wait briefly, close all client sockets
+    if backend_pid > 0 {
+        let _ = PluginBridge.gate_kill(backend_pid, 15)
+        for _ in 0u64..40u64 {
+            if PluginBridge.gate_poll(backend_pid) > 0 { break }
+            let dummy_ev: Vec<std.sys.PollEvent> = []
+            let _ = try { std.sys.Poll.wait(mut poll, mut dummy_ev, .Some(100_000_000u64))?; true } catch { _ => false }
+        }
+    }
+    for i in 0u64..clients.len() {
+        let held = std.Vec.replace(mut clients, i, .None) ?? .None
+        if held is .Some(cl) {
+            gate_close_backend_fd(mut poll, mut cl)
+            std.sys.Poll.deregister(mut poll, cl.c_fd) ?? ()
+            close_fd(cl.c_fd)
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    close_fd(listen_fd)
+    0u8
+}

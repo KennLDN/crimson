@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Crimson MC 26.4.1 Mob Navigation (A* PathFinder) & Complete 91-Living-Mob Roster Profiles
+// Wraps crimson_mobs.pathfinding (Walk/Swim/Fly/Amphibious NodeEvaluators)
+// with zero-chunk-generation local grid extraction, strict per-tick budgeting,
+// and authentic Vanilla MC 26.4.1 navigation/environmental profiles for all 91 living mobs.
+namespace crimson.mob_engine
+
+// Missing MC 26.4.1 living mob & projectile entity type IDs (exact BuiltInRegistries.ENTITY_TYPE)
+pub const ENTITY_BREEZE_WIND_CHARGE: i32 = 18
+pub const ENTITY_CAMEL_HUSK: i32 = 20
+pub const ENTITY_DRAGON_FIREBALL: i32 = 38
+pub const ENTITY_EVOKER_FANGS: i32 = 48
+pub const ENTITY_FROSTBITE: i32 = 57
+pub const ENTITY_GIANT: i32 = 61
+pub const ENTITY_ICE_BALL: i32 = 70
+pub const ENTITY_ILLUSIONER: i32 = 71
+pub const ENTITY_LLAMA_SPIT: i32 = 82
+pub const ENTITY_NAUTILUS: i32 = 91
+pub const ENTITY_PARCHED: i32 = 100
+pub const ENTITY_SPLASH_POTION: i32 = 110
+pub const ENTITY_SKELETON_HORSE: i32 = 121
+pub const ENTITY_SNOWBALL: i32 = 125
+pub const ENTITY_SULFUR_CUBE: i32 = 135
+pub const ENTITY_TRIDENT: i32 = 141
+pub const ENTITY_ZOMBIE_HORSE: i32 = 157
+pub const ENTITY_ZOMBIE_NAUTILUS: i32 = 158
+
+pub const LIVING_MOB_COUNT: i32 = 91
+
+/// Returns true for all 91 official MC 26.4.1 living mobs (DefaultAttributes minus player/armor_stand/mannequin).
+pub fn is_living_mob(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_ALLAY
+        || kind == crimson.sim.ENTITY_ARMADILLO
+        || kind == crimson.sim.ENTITY_AXOLOTL
+        || kind == crimson.sim.ENTITY_BAT
+        || kind == crimson.sim.ENTITY_BEE
+        || kind == crimson.sim.ENTITY_BLAZE
+        || kind == crimson.sim.ENTITY_BOGGED
+        || kind == crimson.sim.ENTITY_BREEZE
+        || kind == crimson.sim.ENTITY_CAMEL
+        || kind == ENTITY_CAMEL_HUSK
+        || kind == crimson.sim.ENTITY_CAT
+        || kind == crimson.sim.ENTITY_CAVE_SPIDER
+        || kind == crimson.sim.ENTITY_CHICKEN
+        || kind == crimson.sim.ENTITY_COD
+        || kind == crimson.sim.ENTITY_COPPER_GOLEM
+        || kind == crimson.sim.ENTITY_COW
+        || kind == crimson.sim.ENTITY_CREAKING
+        || kind == crimson.sim.ENTITY_CREEPER
+        || kind == crimson.sim.ENTITY_DOLPHIN
+        || kind == crimson.sim.ENTITY_DONKEY
+        || kind == crimson.sim.ENTITY_DROWNED
+        || kind == crimson.sim.ENTITY_ELDER_GUARDIAN
+        || kind == crimson.sim.ENTITY_ENDERMAN
+        || kind == crimson.sim.ENTITY_ENDERMITE
+        || kind == crimson.sim.ENTITY_ENDER_DRAGON
+        || kind == crimson.sim.ENTITY_EVOKER
+        || kind == crimson.sim.ENTITY_FOX
+        || kind == crimson.sim.ENTITY_FROG
+        || kind == ENTITY_FROSTBITE
+        || kind == crimson.sim.ENTITY_GHAST
+        || kind == crimson.sim.ENTITY_HAPPY_GHAST
+        || kind == ENTITY_GIANT
+        || kind == crimson.sim.ENTITY_GLOW_SQUID
+        || kind == crimson.sim.ENTITY_GOAT
+        || kind == crimson.sim.ENTITY_GUARDIAN
+        || kind == crimson.sim.ENTITY_HOGLIN
+        || kind == crimson.sim.ENTITY_HORSE
+        || kind == crimson.sim.ENTITY_HUSK
+        || kind == ENTITY_ILLUSIONER
+        || kind == crimson.sim.ENTITY_IRON_GOLEM
+        || kind == crimson.sim.ENTITY_LLAMA
+        || kind == crimson.sim.ENTITY_MAGMA_CUBE
+        || kind == crimson.sim.ENTITY_MOOSHROOM
+        || kind == crimson.sim.ENTITY_MULE
+        || kind == ENTITY_NAUTILUS
+        || kind == crimson.sim.ENTITY_OCELOT
+        || kind == crimson.sim.ENTITY_PANDA
+        || kind == ENTITY_PARCHED
+        || kind == crimson.sim.ENTITY_PARROT
+        || kind == crimson.sim.ENTITY_PHANTOM
+        || kind == crimson.sim.ENTITY_PIG
+        || kind == crimson.sim.ENTITY_PIGLIN
+        || kind == crimson.sim.ENTITY_PIGLIN_BRUTE
+        || kind == crimson.sim.ENTITY_PILLAGER
+        || kind == crimson.sim.ENTITY_POLAR_BEAR
+        || kind == crimson.sim.ENTITY_PUFFERFISH
+        || kind == crimson.sim.ENTITY_RABBIT
+        || kind == crimson.sim.ENTITY_RAVAGER
+        || kind == crimson.sim.ENTITY_SALMON
+        || kind == crimson.sim.ENTITY_SHEEP
+        || kind == crimson.sim.ENTITY_SHULKER
+        || kind == crimson.sim.ENTITY_SILVERFISH
+        || kind == crimson.sim.ENTITY_SKELETON
+        || kind == ENTITY_SKELETON_HORSE
+        || kind == crimson.sim.ENTITY_SLIME
+        || kind == crimson.sim.ENTITY_SNIFFER
+        || kind == crimson.sim.ENTITY_SNOW_GOLEM
+        || kind == crimson.sim.ENTITY_SPIDER
+        || kind == crimson.sim.ENTITY_SQUID
+        || kind == crimson.sim.ENTITY_STRAY
+        || kind == crimson.sim.ENTITY_STRIDER
+        || kind == ENTITY_SULFUR_CUBE
+        || kind == crimson.sim.ENTITY_TADPOLE
+        || kind == crimson.sim.ENTITY_TRADER_LLAMA
+        || kind == crimson.sim.ENTITY_TROPICAL_FISH
+        || kind == crimson.sim.ENTITY_TURTLE
+        || kind == crimson.sim.ENTITY_VEX
+        || kind == crimson.sim.ENTITY_VILLAGER
+        || kind == crimson.sim.ENTITY_VINDICATOR
+        || kind == crimson.sim.ENTITY_WANDERING_TRADER
+        || kind == crimson.sim.ENTITY_WARDEN
+        || kind == crimson.sim.ENTITY_WITCH
+        || kind == crimson.sim.ENTITY_WITHER
+        || kind == crimson.sim.ENTITY_WITHER_SKELETON
+        || kind == crimson.sim.ENTITY_WOLF
+        || kind == crimson.sim.ENTITY_ZOGLIN
+        || kind == crimson.sim.ENTITY_ZOMBIE
+        || kind == ENTITY_ZOMBIE_HORSE
+        || kind == ENTITY_ZOMBIE_NAUTILUS
+        || kind == crimson.sim.ENTITY_ZOMBIE_VILLAGER
+        || kind == crimson.sim.ENTITY_ZOMBIFIED_PIGLIN
+}
+
+pub fn mob_is_undead(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_ZOMBIE
+        || kind == crimson.sim.ENTITY_ZOMBIE_VILLAGER
+        || kind == crimson.sim.ENTITY_HUSK
+        || kind == crimson.sim.ENTITY_DROWNED
+        || kind == ENTITY_FROSTBITE
+        || kind == crimson.sim.ENTITY_SKELETON
+        || kind == crimson.sim.ENTITY_STRAY
+        || kind == crimson.sim.ENTITY_BOGGED
+        || kind == ENTITY_PARCHED
+        || kind == crimson.sim.ENTITY_WITHER_SKELETON
+        || kind == crimson.sim.ENTITY_WITHER
+        || kind == crimson.sim.ENTITY_PHANTOM
+        || kind == crimson.sim.ENTITY_ZOMBIFIED_PIGLIN
+        || kind == crimson.sim.ENTITY_ZOGLIN
+        || kind == ENTITY_SKELETON_HORSE
+        || kind == ENTITY_ZOMBIE_HORSE
+        || kind == ENTITY_CAMEL_HUSK
+        || kind == ENTITY_ZOMBIE_NAUTILUS
+        || kind == ENTITY_GIANT
+}
+
+pub fn mob_is_arthropod(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_SPIDER
+        || kind == crimson.sim.ENTITY_CAVE_SPIDER
+        || kind == crimson.sim.ENTITY_SILVERFISH
+        || kind == crimson.sim.ENTITY_ENDERMITE
+        || kind == crimson.sim.ENTITY_BEE
+}
+
+pub fn mob_is_illager(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_PILLAGER
+        || kind == crimson.sim.ENTITY_VINDICATOR
+        || kind == crimson.sim.ENTITY_EVOKER
+        || kind == ENTITY_ILLUSIONER
+}
+
+pub fn mob_is_fire_immune(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_BLAZE
+        || kind == crimson.sim.ENTITY_GHAST
+        || kind == crimson.sim.ENTITY_MAGMA_CUBE
+        || kind == crimson.sim.ENTITY_STRIDER
+        || kind == crimson.sim.ENTITY_WITHER
+        || kind == crimson.sim.ENTITY_WITHER_SKELETON
+        || kind == crimson.sim.ENTITY_ZOMBIFIED_PIGLIN
+        || kind == crimson.sim.ENTITY_ZOGLIN
+        || kind == crimson.sim.ENTITY_ENDER_DRAGON
+        || kind == crimson.sim.ENTITY_WARDEN
+        || kind == crimson.sim.ENTITY_SHULKER
+        || kind == crimson.sim.ENTITY_VEX
+}
+
+pub fn mob_burns_in_daylight(kind: i32, has_helmet: bool, in_water: bool, is_ridden: bool) -> bool {
+    if has_helmet || in_water { return false }
+    if kind == crimson.sim.ENTITY_ZOMBIE
+        || kind == crimson.sim.ENTITY_ZOMBIE_VILLAGER
+        || kind == crimson.sim.ENTITY_DROWNED
+        || kind == ENTITY_FROSTBITE
+        || kind == crimson.sim.ENTITY_SKELETON
+        || kind == crimson.sim.ENTITY_STRAY
+        || kind == crimson.sim.ENTITY_BOGGED
+        || kind == crimson.sim.ENTITY_PHANTOM
+    {
+        return true
+    }
+    if (kind == ENTITY_ZOMBIE_HORSE || kind == ENTITY_ZOMBIE_NAUTILUS) && !is_ridden {
+        return true
+    }
+    false
+}
+
+pub fn mob_is_aquatic_living(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_COD
+        || kind == crimson.sim.ENTITY_SALMON
+        || kind == crimson.sim.ENTITY_TROPICAL_FISH
+        || kind == crimson.sim.ENTITY_PUFFERFISH
+        || kind == crimson.sim.ENTITY_SQUID
+        || kind == crimson.sim.ENTITY_GLOW_SQUID
+        || kind == crimson.sim.ENTITY_DOLPHIN
+        || kind == crimson.sim.ENTITY_GUARDIAN
+        || kind == crimson.sim.ENTITY_ELDER_GUARDIAN
+        || kind == crimson.sim.ENTITY_TADPOLE
+        || kind == ENTITY_NAUTILUS
+        || kind == ENTITY_ZOMBIE_NAUTILUS
+}
+
+pub fn mob_is_flying_living(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_ALLAY
+        || kind == crimson.sim.ENTITY_BAT
+        || kind == crimson.sim.ENTITY_BEE
+        || kind == crimson.sim.ENTITY_BLAZE
+        || kind == crimson.sim.ENTITY_ENDER_DRAGON
+        || kind == crimson.sim.ENTITY_GHAST
+        || kind == crimson.sim.ENTITY_HAPPY_GHAST
+        || kind == crimson.sim.ENTITY_PARROT
+        || kind == crimson.sim.ENTITY_PHANTOM
+        || kind == crimson.sim.ENTITY_VEX
+        || kind == crimson.sim.ENTITY_WITHER
+}
+
+pub fn mob_is_amphibious_living(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_AXOLOTL
+        || kind == crimson.sim.ENTITY_DROWNED
+        || kind == crimson.sim.ENTITY_FROG
+        || kind == crimson.sim.ENTITY_TURTLE
+}
+
+pub fn mob_nav_kind(kind: i32) -> u8 {
+    if mob_is_flying_living(kind) {
+        crimson_mobs.pathfinding.NAV_FLY
+    } else if mob_is_aquatic_living(kind) {
+        crimson_mobs.pathfinding.NAV_SWIM
+    } else if mob_is_amphibious_living(kind) {
+        crimson_mobs.pathfinding.NAV_AMPHIBIOUS
+    } else {
+        crimson_mobs.pathfinding.NAV_GROUND
+    }
+}
+
+@derive(Copy)
+pub struct MobNavProfile {
+    pub nav_kind: u8,
+    pub base_speed: f32,
+    pub follow_range: f32,
+    pub can_open_doors: bool,
+    pub can_break_doors: bool,
+    pub avoids_water: bool,
+    pub lava_walker: bool,
+    pub powder_snow_walker: bool,
+    pub wall_climber: bool,
+    pub phase_flyer: bool,
+    pub immobile: bool,
+    pub fire_immune: bool,
+    pub water_damaged: bool,
+    pub suffocates_on_land: bool,
+    pub is_boss: bool,
+    pub is_rideable: bool,
+}
+
+pub fn mob_nav_profile(kind: i32) -> MobNavProfile {
+    let nav = mob_nav_kind(kind)
+    let speed: f32 = if kind == crimson.sim.ENTITY_CREAKING { 0.38f32 }
+        else if kind == crimson.sim.ENTITY_BREEZE { 0.60f32 }
+        else if kind == crimson.sim.ENTITY_VINDICATOR || kind == crimson.sim.ENTITY_PIGLIN || kind == crimson.sim.ENTITY_PIGLIN_BRUTE { 0.35f32 }
+        else if kind == crimson.sim.ENTITY_RAVAGER || kind == crimson.sim.ENTITY_WARDEN || kind == crimson.sim.ENTITY_SPIDER || kind == crimson.sim.ENTITY_CAVE_SPIDER || kind == crimson.sim.ENTITY_ENDERMAN || kind == crimson.sim.ENTITY_HOGLIN || kind == crimson.sim.ENTITY_ZOGLIN || kind == crimson.sim.ENTITY_WOLF || kind == crimson.sim.ENTITY_CAT || kind == crimson.sim.ENTITY_OCELOT || kind == crimson.sim.ENTITY_FOX || kind == crimson.sim.ENTITY_RABBIT { 0.30f32 }
+        else if kind == crimson.sim.ENTITY_EVOKER || kind == ENTITY_ILLUSIONER || kind == crimson.sim.ENTITY_VILLAGER || kind == crimson.sim.ENTITY_WANDERING_TRADER { 0.50f32 }
+        else if kind == crimson.sim.ENTITY_SHULKER { 0.0f32 }
+        else if kind == crimson.sim.ENTITY_SNIFFER || kind == crimson.sim.ENTITY_ARMADILLO || kind == crimson.sim.ENTITY_PANDA || kind == crimson.sim.ENTITY_TURTLE { 0.15f32 }
+        else if kind == ENTITY_FROSTBITE { 0.21f32 }
+        else if kind == crimson.sim.ENTITY_ZOMBIE || kind == crimson.sim.ENTITY_HUSK || kind == crimson.sim.ENTITY_DROWNED || kind == crimson.sim.ENTITY_ZOMBIE_VILLAGER || kind == crimson.sim.ENTITY_ZOMBIFIED_PIGLIN { 0.23f32 }
+        else { 0.25f32 }
+
+    let follow: f32 = if kind == crimson.sim.ENTITY_GHAST { 64.0f32 }
+        else if kind == crimson.sim.ENTITY_ENDERMAN || kind == crimson.sim.ENTITY_BLAZE { 48.0f32 }
+        else if kind == crimson.sim.ENTITY_ZOMBIE || kind == crimson.sim.ENTITY_HUSK || kind == crimson.sim.ENTITY_DROWNED || kind == crimson.sim.ENTITY_ZOMBIE_VILLAGER || kind == ENTITY_FROSTBITE { 35.0f32 }
+        else if kind == crimson.sim.ENTITY_RAVAGER || kind == crimson.sim.ENTITY_PILLAGER || kind == crimson.sim.ENTITY_VINDICATOR || kind == crimson.sim.ENTITY_EVOKER || kind == crimson.sim.ENTITY_CREAKING || kind == crimson.sim.ENTITY_WARDEN || kind == crimson.sim.ENTITY_WITHER { 32.0f32 }
+        else if kind == crimson.sim.ENTITY_BREEZE { 24.0f32 }
+        else if kind == ENTITY_ILLUSIONER { 18.0f32 }
+        else { 16.0f32 }
+
+    let open_doors = kind == crimson.sim.ENTITY_VILLAGER
+        || kind == crimson.sim.ENTITY_WANDERING_TRADER
+        || kind == crimson.sim.ENTITY_VINDICATOR
+        || kind == crimson.sim.ENTITY_PIGLIN
+        || kind == crimson.sim.ENTITY_PIGLIN_BRUTE
+        || kind == crimson.sim.ENTITY_ZOMBIE
+        || kind == crimson.sim.ENTITY_ZOMBIE_VILLAGER
+        || kind == crimson.sim.ENTITY_HUSK
+        || kind == crimson.sim.ENTITY_COPPER_GOLEM
+    let break_doors = kind == crimson.sim.ENTITY_ZOMBIE
+        || kind == crimson.sim.ENTITY_HUSK
+        || kind == crimson.sim.ENTITY_VINDICATOR
+        || kind == crimson.sim.ENTITY_ZOMBIE_VILLAGER
+    let water_dmg = kind == crimson.sim.ENTITY_ENDERMAN
+        || kind == crimson.sim.ENTITY_BLAZE
+        || kind == crimson.sim.ENTITY_STRIDER
+        || kind == crimson.sim.ENTITY_SNOW_GOLEM
+    let avoids_water = water_dmg || kind == crimson.sim.ENTITY_PIGLIN || kind == crimson.sim.ENTITY_HOGLIN
+    let suffocates_land = kind == crimson.sim.ENTITY_COD
+        || kind == crimson.sim.ENTITY_SALMON
+        || kind == crimson.sim.ENTITY_TROPICAL_FISH
+        || kind == crimson.sim.ENTITY_PUFFERFISH
+        || kind == crimson.sim.ENTITY_SQUID
+        || kind == crimson.sim.ENTITY_GLOW_SQUID
+        || kind == crimson.sim.ENTITY_TADPOLE
+        || kind == ENTITY_NAUTILUS
+        || kind == ENTITY_ZOMBIE_NAUTILUS
+    let rideable = kind == crimson.sim.ENTITY_HORSE
+        || kind == crimson.sim.ENTITY_DONKEY
+        || kind == crimson.sim.ENTITY_MULE
+        || kind == ENTITY_SKELETON_HORSE
+        || kind == ENTITY_ZOMBIE_HORSE
+        || kind == crimson.sim.ENTITY_LLAMA
+        || kind == crimson.sim.ENTITY_TRADER_LLAMA
+        || kind == crimson.sim.ENTITY_CAMEL
+        || kind == ENTITY_CAMEL_HUSK
+        || kind == crimson.sim.ENTITY_PIG
+        || kind == crimson.sim.ENTITY_STRIDER
+        || kind == crimson.sim.ENTITY_HAPPY_GHAST
+        || kind == ENTITY_NAUTILUS
+        || kind == ENTITY_ZOMBIE_NAUTILUS
+
+    MobNavProfile {
+        nav_kind: nav,
+        base_speed: speed,
+        follow_range: follow,
+        can_open_doors: open_doors,
+        can_break_doors: break_doors,
+        avoids_water: avoids_water,
+        lava_walker: kind == crimson.sim.ENTITY_STRIDER,
+        powder_snow_walker: kind == ENTITY_FROSTBITE || kind == crimson.sim.ENTITY_STRAY || kind == crimson.sim.ENTITY_FOX || kind == crimson.sim.ENTITY_RABBIT || kind == crimson.sim.ENTITY_SILVERFISH || kind == crimson.sim.ENTITY_ENDERMITE,
+        wall_climber: kind == crimson.sim.ENTITY_SPIDER || kind == crimson.sim.ENTITY_CAVE_SPIDER,
+        phase_flyer: kind == crimson.sim.ENTITY_VEX || kind == crimson.sim.ENTITY_ENDER_DRAGON,
+        immobile: kind == crimson.sim.ENTITY_SHULKER,
+        fire_immune: mob_is_fire_immune(kind),
+        water_damaged: water_dmg,
+        suffocates_on_land: suffocates_land,
+        is_boss: kind == crimson.sim.ENTITY_ENDER_DRAGON || kind == crimson.sim.ENTITY_WITHER,
+        is_rideable: rideable,
+    }
+}
+
+pub fn build_mob_path_params(
+    pt: crimson_mobs.path_tables.PathTables,
+    kind: i32,
+    width: f32,
+    height: f32,
+    start_x: f32,
+    start_y: f32,
+    start_z: f32,
+) -> crimson_mobs.pathfinding.MobPathParams {
+    let prof = mob_nav_profile(kind)
+    let flags: u8 = crimson_mobs.pathfinding.MOB_FL_CAN_FLOAT
+        | crimson_mobs.pathfinding.MOB_FL_CAN_PASS_DOORS
+        | crimson_mobs.pathfinding.MOB_FL_ON_GROUND
+    if prof.can_open_doors {
+        flags = flags | crimson_mobs.pathfinding.MOB_FL_CAN_OPEN_DOORS
+    }
+    let malus: Vec<f32> = Vec.with_capacity(pt.default_malus.len())
+    for i in 0..pt.default_malus.len() {
+        malus.push(pt.default_malus[i])
+    }
+    // Apply Vanilla per-mob PathType malus overrides:
+    // PathType indices: WATER=8, LAVA=7, POWDER_SNOW=20 (guarded by bounds)
+    if prof.avoids_water && malus.len() > 8u64 {
+        malus[8u64] = -1.0f32
+    }
+    if prof.lava_walker && malus.len() > 7u64 {
+        malus[7u64] = 0.0f32
+    }
+    if prof.powder_snow_walker && malus.len() > 20u64 {
+        malus[20u64] = 0.0f32
+    }
+    let max_fall = if kind == crimson.sim.ENTITY_GOAT || kind == crimson.sim.ENTITY_CAT || kind == crimson.sim.ENTITY_OCELOT || kind == crimson.sim.ENTITY_CHICKEN || kind == crimson.sim.ENTITY_MAGMA_CUBE {
+        10
+    } else {
+        3
+    }
+    let max_step = if kind == crimson.sim.ENTITY_HORSE || kind == crimson.sim.ENTITY_DONKEY || kind == crimson.sim.ENTITY_MULE || kind == crimson.sim.ENTITY_CAMEL || kind == ENTITY_CAMEL_HUSK || kind == crimson.sim.ENTITY_RAVAGER || kind == crimson.sim.ENTITY_WARDEN || kind == crimson.sim.ENTITY_IRON_GOLEM {
+        1.5f32
+    } else {
+        1.0f32
+    }
+    crimson_mobs.pathfinding.MobPathParams {
+        nav_kind: prof.nav_kind,
+        bb_width: if width > 0.2f32 { width } else { 0.6f32 },
+        bb_height: if height > 0.2f32 { height } else { 1.8f32 },
+        max_up_step: max_step,
+        max_fall_dist: max_fall,
+        flags: flags,
+        max_path_length: if prof.follow_range > 24.0f32 { 32.0f32 } else { 24.0f32 },
+        max_visited_nodes: 160,
+        reach_range: 1,
+        start_x: start_x,
+        start_y: start_y,
+        start_z: start_z,
+        malus: malus,
+    }
+}
+
+pub fn plan_path_on_grid(
+    pt: crimson_mobs.path_tables.PathTables,
+    move states: Vec<u16>,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    kind: i32,
+    width: f32,
+    height: f32,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+) -> Vec<crimson_mobs.pathfinding.PathPos> {
+    let lx = (mx - ox.to_f64()).to_f32()
+    let ly = (my - oy.to_f64()).to_f32()
+    let lz = (mz - oz.to_f64()).to_f32()
+    let gtx = tx - ox
+    let gty = ty - oy
+    let gtz = tz - oz
+    if gtx < 0 || gtx >= sx || gty < 0 || gty >= sy || gtz < 0 || gtz >= sz {
+        return []
+    }
+    let grid = crimson_mobs.pathfinding.PathGrid {
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        states: move states,
+        oob_floor_state: 1u16,
+        oob_air_state: 0u16,
+    }
+    let mp = build_mob_path_params(pt, kind, width, height, lx, ly, lz)
+    let res = crimson_mobs.pathfinding.find_path(pt, grid, mp, gtx, gty, gtz)
+    let world_nodes: Vec<crimson_mobs.pathfinding.PathPos> = []
+    if res.found {
+        for i in 0..res.nodes.len() {
+            let n = res.nodes[i]
+            world_nodes.push(crimson_mobs.pathfinding.PathPos {
+                x: n.x + ox,
+                y: n.y + oy,
+                z: n.z + oz,
+            })
+        }
+    }
+    world_nodes
+}
+
+test "mob_engine A* routes around wall obstacle" {
+    provide { std.sys.Host } {
+    let pt = crimson_mobs.path_tables.load_path_tables()
+    let sx = 11
+    let sy = 5
+    let sz = 11
+    let total = (sx * sy * sz).to_u64()
+    let states: Vec<u16> = Vec.with_capacity(total)
+    for y in 0i32..sy {
+        for z in 0i32..sz {
+            for x in 0i32..sx {
+                let st: u16 = if y == 0 {
+                    1u16
+                } else if x == 5 && z >= 2 && z <= 8 && y <= 3 {
+                    1u16
+                } else {
+                    0u16
+                }
+                states.push(st)
+            }
+        }
+    }
+    let path = plan_path_on_grid(
+        pt, move states, sx, sy, sz, 100, 63, 200,
+        crimson.sim.ENTITY_ZOMBIE, 0.6f32, 1.95f32,
+        102.5, 64.0, 205.5,
+        108, 64, 205,
+    )
+    assert path.len() >= 6u64
+    let last = path[path.len() - 1u64]
+    let mdx = if last.x > 108 { last.x - 108 } else { 108 - last.x }
+    let mdz = if last.z > 205 { last.z - 205 } else { 205 - last.z }
+    assert mdx + mdz <= 1
+    for i in 0..path.len() {
+        let n = path[i]
+        assert !(n.x == 105 && n.z >= 202 && n.z <= 208)
+    }
+        }
+}
+
+test "mob_engine complete 91 MC 26.4.1 living mob roster and nav profiles" {
+    let cnt: i32 = 0
+    for k in 0i32..163i32 {
+        if is_living_mob(k) {
+            cnt += 1
+            let p = mob_nav_profile(k)
+            assert p.follow_range >= 16.0f32
+        }
+    }
+    assert cnt == LIVING_MOB_COUNT
+    assert !is_living_mob(161) // player
+    assert !is_living_mob(5)   // armor_stand
+    assert !is_living_mob(86)  // mannequin
+    assert !is_living_mob(6)   // arrow
+
+    // Verify 26.4.1 new mobs & specialized profiles
+    assert mob_nav_profile(ENTITY_NAUTILUS).nav_kind == crimson_mobs.pathfinding.NAV_SWIM
+    assert mob_nav_profile(ENTITY_NAUTILUS).is_rideable
+    assert mob_nav_profile(ENTITY_ZOMBIE_NAUTILUS).suffocates_on_land
+    assert mob_is_undead(ENTITY_ZOMBIE_NAUTILUS)
+    assert mob_nav_profile(crimson.sim.ENTITY_HAPPY_GHAST).nav_kind == crimson_mobs.pathfinding.NAV_FLY
+    assert mob_nav_profile(crimson.sim.ENTITY_HAPPY_GHAST).is_rideable
+    assert mob_nav_profile(ENTITY_FROSTBITE).powder_snow_walker
+    assert mob_burns_in_daylight(ENTITY_FROSTBITE, false, false, false)
+    assert !mob_burns_in_daylight(crimson.sim.ENTITY_HUSK, false, false, false)
+    assert !mob_burns_in_daylight(ENTITY_PARCHED, false, false, false)
+    assert mob_nav_profile(crimson.sim.ENTITY_STRIDER).lava_walker
+    assert mob_nav_profile(crimson.sim.ENTITY_STRIDER).water_damaged
+    assert mob_nav_profile(crimson.sim.ENTITY_SHULKER).immobile
+    assert mob_nav_profile(crimson.sim.ENTITY_VEX).phase_flyer
+    assert mob_nav_profile(crimson.sim.ENTITY_SPIDER).wall_climber
+    assert mob_nav_profile(crimson.sim.ENTITY_COPPER_GOLEM).can_open_doors
+    assert mob_nav_profile(ENTITY_CAMEL_HUSK).is_rideable
+    assert is_living_mob(ENTITY_SULFUR_CUBE)
+}

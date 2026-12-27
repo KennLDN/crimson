@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.feat_tables
+
+// Loads AOT-compiled MC 26.4.1 feature binary table v2 (`data/feat_data.bin`).
+// Zero runtime JSON parsing, O(1) bitset tag checks, O(1) state flag, heightmap, & property transition tables.
+
+pub const STATE_AIR: u16 = 0u16
+pub const STATE_BEDROCK: u16 = 88u16
+pub const STATE_WATER: u16 = 89u16
+pub const STATE_LAVA: u16 = 105u16
+pub const STATE_SNOW: u16 = 8589u16
+pub const STATE_SNOW_8: u16 = 8596u16
+pub const STATE_ICE: u16 = 8597u16
+pub const STATE_MAGMA_BLOCK: u16 = 17655u16
+pub const STATE_VOID_AIR: u16 = 19478u16
+
+pub const BLOCK_AIR: u16 = 0u16
+pub const BLOCK_BEDROCK: u16 = 36u16
+pub const BLOCK_WATER: u16 = 37u16
+pub const BLOCK_LAVA: u16 = 38u16
+pub const BLOCK_SNOW: u16 = 325u16
+pub const BLOCK_ICE: u16 = 326u16
+
+// Primary flags (`state_flags`)
+pub const FLAG_AIR: u32 = 1u32 << 0
+pub const FLAG_REPLACEABLE: u32 = 1u32 << 1
+pub const FLAG_SOLID: u32 = 1u32 << 2
+pub const FLAG_COLLISION: u32 = 1u32 << 3
+pub const FLAG_FLUID_NONEMPTY: u32 = 1u32 << 4
+pub const FLAG_FLUID_WATER: u32 = 1u32 << 5
+pub const FLAG_FLUID_LAVA: u32 = 1u32 << 6
+pub const FLAG_FLUID_SOURCE: u32 = 1u32 << 7
+pub const FLAG_WATERLOGGED: u32 = 1u32 << 8
+pub const FLAG_OCCLUDE: u32 = 1u32 << 9
+pub const FLAG_LEAVES: u32 = 1u32 << 10
+
+// Extra flags (`state_extra`)
+pub const EFLAG_FACE_FULL_UP: u32 = 1u32 << 0
+// bits 1..6 = faceOcclusionFullBlock for DOWN, UP, NORTH, SOUTH, WEST, EAST
+pub const EFLAG_LIQUID_BLOCK: u32 = 1u32 << 7
+pub const EFLAG_BLOCKS_MOTION_HM: u32 = 1u32 << 8
+pub const EFLAG_BLOCKS_MOTION_HM_NO_LEAVES: u32 = 1u32 << 9
+pub const EFLAG_CANNOT_SUPPORT_SNOW: u32 = 1u32 << 10
+pub const EFLAG_SUPPORT_OVERRIDE_SNOW: u32 = 1u32 << 11
+pub const EFLAG_SOLID_RENDER: u32 = 1u32 << 12
+pub const EFLAG_PERSISTENT: u32 = 1u32 << 13
+// bits 14..19 = MultifaceBlock.canAttachTo for DOWN..EAST
+pub const EFLAG_REPL_BY_MUSHROOMS: u32 = 1u32 << 20
+pub const EFLAG_IS_LEAVES_BLOCK: u32 = 1u32 << 21
+pub const EFLAG_IS_DOUBLE_PLANT: u32 = 1u32 << 22
+pub const EFLAG_IS_MOSSY_CARPET: u32 = 1u32 << 23
+pub const EFLAG_HAS_WATERLOGGED: u32 = 1u32 << 24
+
+// Heightmap types
+pub const HM_WORLD_SURFACE_WG: i32 = 0
+pub const HM_WORLD_SURFACE: i32 = 1
+pub const HM_OCEAN_FLOOR_WG: i32 = 2
+pub const HM_OCEAN_FLOOR: i32 = 3
+pub const HM_MOTION_BLOCKING: i32 = 4
+pub const HM_MOTION_BLOCKING_NO_LEAVES: i32 = 5
+
+// Pool[0..54] well-known indices (must match compile_features.py const_keys!)
+pub const C_TAG_SUPPORTS_VEG: u64 = 0u64
+pub const C_TAG_SUPPORTS_DRY_VEG: u64 = 1u64
+pub const C_TAG_SUPPORTS_AZALEA: u64 = 2u64
+pub const C_TAG_SUPPORTS_SUGAR_CANE: u64 = 3u64
+pub const C_TAG_SUPPORTS_SUGAR_CANE_ADJ: u64 = 4u64
+pub const C_TAG_SUPPORTS_CACTUS: u64 = 5u64
+pub const C_TAG_SUPPORTS_CRIMSON_ROOTS: u64 = 6u64
+pub const C_TAG_SUPPORTS_WARPED_ROOTS: u64 = 7u64
+pub const C_TAG_SUPPORTS_NETHER_SPROUTS: u64 = 8u64
+pub const C_TAG_SUPPORTS_CRIMSON_FUNGUS: u64 = 9u64
+pub const C_TAG_SUPPORTS_WARPED_FUNGUS: u64 = 10u64
+pub const C_TAG_SUPPORTS_MANGROVE_PROP: u64 = 11u64
+pub const C_TAG_SUPPORTS_LILY_PAD: u64 = 12u64
+pub const C_TAG_SOUL_FIRE_BASE: u64 = 13u64
+pub const C_TAG_REPL_BY_TREES: u64 = 14u64
+pub const C_TAG_LOGS: u64 = 15u64
+pub const C_TAG_LEAVES: u64 = 16u64
+pub const C_TAG_REPL_BY_MUSHROOMS: u64 = 17u64
+pub const C_TAG_SUPPORTS_SMALL_DRIPLEAF: u64 = 18u64
+pub const C_TAG_SUPPORTS_BIG_DRIPLEAF: u64 = 19u64
+
+pub const C_BLK_VINE: u64 = 20u64
+pub const C_BLK_FIRE: u64 = 21u64
+pub const C_BLK_SOUL_FIRE: u64 = 22u64
+pub const C_BLK_SEAGRASS: u64 = 23u64
+pub const C_BLK_TALL_SEAGRASS: u64 = 24u64
+pub const C_BLK_SPORE_BLOSSOM: u64 = 25u64
+pub const C_BLK_LILY_PAD: u64 = 26u64
+pub const C_BLK_SUGAR_CANE: u64 = 27u64
+pub const C_BLK_CACTUS: u64 = 28u64
+pub const C_BLK_BROWN_MUSHROOM: u64 = 29u64
+pub const C_BLK_RED_MUSHROOM: u64 = 30u64
+pub const C_BLK_DEAD_BUSH: u64 = 31u64
+pub const C_BLK_CRIMSON_ROOTS: u64 = 32u64
+pub const C_BLK_WARPED_ROOTS: u64 = 33u64
+pub const C_BLK_NETHER_SPROUTS: u64 = 34u64
+pub const C_BLK_CRIMSON_FUNGUS: u64 = 35u64
+pub const C_BLK_WARPED_FUNGUS: u64 = 36u64
+pub const C_BLK_AZALEA: u64 = 37u64
+pub const C_BLK_FLOWERING_AZALEA: u64 = 38u64
+pub const C_BLK_SMALL_DRIPLEAF: u64 = 39u64
+pub const C_BLK_BIG_DRIPLEAF: u64 = 40u64
+pub const C_BLK_BIG_DRIPLEAF_STEM: u64 = 41u64
+pub const C_BLK_NETHER_WART_BLOCK: u64 = 42u64
+pub const C_BLK_WEEPING_VINES_PLANT: u64 = 43u64
+pub const C_BLK_SHELF_MUSHROOM: u64 = 44u64
+pub const C_BLK_BEE_NEST: u64 = 45u64
+pub const C_BLK_RED_MUSHROOM_BLOCK: u64 = 46u64
+pub const C_BLK_BROWN_MUSHROOM_BLOCK: u64 = 47u64
+pub const C_BLK_GLOW_LICHEN: u64 = 48u64
+pub const C_BLK_SCULK_VEIN: u64 = 49u64
+pub const C_BLK_RESIN_CLUMP: u64 = 50u64
+pub const C_BLK_MAGMA_BLOCK: u64 = 51u64
+pub const C_BLK_MANGROVE_PROPAGULE: u64 = 52u64
+pub const C_ST_BEE_NEST_SOUTH: u64 = 53u64
+pub const C_ST_WEEPING_VINES_PLANT: u64 = 54u64
+pub const C_ST_CREAKING_HEART_DORMANT_NAT: u64 = 55u64
+pub const C_ST_PALE_HANGING_MOSS_TIP: u64 = 56u64
+pub const C_ST_PALE_HANGING_MOSS_BODY: u64 = 57u64
+pub const C_BLK_PALE_MOSS_CARPET: u64 = 58u64
+pub const C_FEAT_PALE_MOSS_PATCH: u64 = 59u64
+pub const C_TAG_SUPPORTS_BAMBOO: u64 = 60u64
+pub const C_TAG_BENEATH_BAMBOO_PODZOL: u64 = 61u64
+pub const C_TAG_FEATURES_CANNOT_REPLACE: u64 = 62u64
+pub const C_TAG_BASE_STONE_OVERWORLD: u64 = 63u64
+pub const C_TAG_SUPPORTS_CHORUS_PLANT: u64 = 64u64
+pub const C_BLK_PODZOL: u64 = 65u64
+pub const C_BLK_DIRT_PATH: u64 = 66u64
+pub const C_BLK_PACKED_ICE: u64 = 67u64
+pub const C_BLK_BLUE_ICE: u64 = 68u64
+pub const C_BLK_SNOW_BLOCK: u64 = 69u64
+pub const C_BLK_CHEST: u64 = 70u64
+pub const C_BLK_SPAWNER: u64 = 71u64
+pub const C_BLK_NETHER_BRICKS: u64 = 72u64
+pub const C_BLK_NETHER_BRICK_FENCE: u64 = 73u64
+pub const C_BLK_NETHER_BRICK_STAIRS: u64 = 74u64
+pub const C_BLK_NETHER_WART: u64 = 75u64
+pub const C_BLK_CHORUS_PLANT: u64 = 76u64
+pub const C_BLK_CHORUS_FLOWER: u64 = 77u64
+pub const C_BLK_OBSIDIAN: u64 = 78u64
+pub const C_BLK_END_STONE: u64 = 79u64
+pub const C_BLK_END_GATEWAY: u64 = 80u64
+pub const C_BLK_END_PORTAL: u64 = 81u64
+pub const C_BLK_COBBLESTONE: u64 = 82u64
+pub const C_BLK_MOSSY_COBBLESTONE: u64 = 83u64
+pub const C_BLK_STONE: u64 = 84u64
+pub const C_BLK_COAL_ORE: u64 = 85u64
+pub const C_BLK_DEEPSLATE_DIAMOND_ORE: u64 = 86u64
+pub const C_BLK_CAVE_AIR: u64 = 87u64
+pub const C_BLK_TORCH: u64 = 88u64
+pub const C_BLK_POINTED_DRIPSTONE: u64 = 89u64
+pub const C_BLK_ICICLE: u64 = 90u64
+pub const C_BLK_SULFUR_SPIKE: u64 = 91u64
+pub const C_ST_BAMBOO_TRUNK: u64 = 92u64
+pub const C_ST_BAMBOO_FINAL_LARGE: u64 = 93u64
+pub const C_ST_BAMBOO_TOP_LARGE: u64 = 94u64
+pub const C_ST_BAMBOO_TOP_SMALL: u64 = 95u64
+pub const C_ST_CHORUS_FLOWER_DEAD: u64 = 96u64
+pub const C_ST_BONE_X: u64 = 97u64
+pub const C_ST_BONE_Y: u64 = 98u64
+pub const C_ST_BONE_Z: u64 = 99u64
+pub const C_ST_FIRE_DEFAULT: u64 = 100u64
+pub const C_BLK_HANGING_ROOTS: u64 = 101u64
+pub const C_TAG_SCULK_REPLACEABLE: u64 = 102u64
+pub const C_TAG_SCULK_REPLACEABLE_WG: u64 = 103u64
+pub const C_TAG_SCULK_GROWTH_INHIBITORS: u64 = 104u64
+pub const C_TAG_FIRE: u64 = 105u64
+pub const C_BLK_SCULK: u64 = 106u64
+pub const C_BLK_SCULK_CATALYST: u64 = 107u64
+pub const C_BLK_SCULK_SENSOR: u64 = 108u64
+pub const C_BLK_SCULK_SHRIEKER: u64 = 109u64
+pub const C_BLK_MOVING_PISTON: u64 = 110u64
+pub const C_BLK_SUSPICIOUS_SAND: u64 = 111u64
+pub const C_ST_SCULK_SHRIEKER_SUMMON: u64 = 112u64
+pub const C_ST_SCULK_SHRIEKER_SUMMON_WL: u64 = 113u64
+pub const C_ST_SCULK_SENSOR_WL: u64 = 114u64
+pub const C_BLK_SHORT_DRY_GRASS: u64 = 115u64
+pub const C_BLK_TALL_DRY_GRASS: u64 = 116u64
+pub const C_TAG_CORALS: u64 = 117u64
+pub const C_TAG_WALL_CORALS: u64 = 118u64
+pub const C_BLK_SEA_PICKLE: u64 = 119u64
+pub const C_TAG_SUPPORTS_HANGING_MANGROVE_PROP: u64 = 120u64
+
+pub struct FeatTables {
+    pub num_states: i32,
+    pub num_blocks: i32,
+    pub num_tags: i32,
+    pub tag_words: i32,
+    pub num_biomes: i32,
+    pub num_placed: i32,
+    pub num_features: i32,
+
+    pub state_flags: Vec<u32>,
+    pub state_extra: Vec<u32>,
+    pub state_block_id: Vec<u16>,
+    pub state_snowy_true: Vec<u16>,
+    pub state_axis_x: Vec<u16>,
+    pub state_axis_z: Vec<u16>,
+    pub state_wl_true: Vec<u16>,
+    pub state_wl_false: Vec<u16>,
+    pub state_upper_half: Vec<u16>,
+    pub state_leaves_base: Vec<u16>,
+    pub state_leaves_dist: Vec<u8>,
+    pub state_leaves_step: Vec<i8>,
+    pub state_mf_mask: Vec<u8>,
+    pub state_mc_code: Vec<u8>,
+
+    pub mf_table: Vec<u16>,
+    pub vine_face_states: Vec<u16>,
+    pub mush_table: Vec<u16>,
+    pub shelf_table: Vec<u16>,
+    pub weeping_table: Vec<u16>,
+    pub cocoa_table: Vec<u16>,
+    pub mossy_carpet_table: Vec<u16>,
+    pub speleothem_table: Vec<u16>,
+    pub amethyst_table: Vec<u16>,
+    pub chorus_plant_table: Vec<u16>,
+    pub iron_bars_table: Vec<u16>,
+    pub wall_torch_table: Vec<u16>,
+    pub chest_table: Vec<u16>,
+    pub biome_has_precip: Vec<u8>,
+
+    pub block_default_state: Vec<u16>,
+    pub tag_bits: Vec<u64>,
+
+    pub dim_step_off: Vec<i32>,
+    pub dim_step_cnt: Vec<i32>,
+    pub biome_step_off: Vec<i32>,
+    pub biome_step_cnt: Vec<i32>,
+
+    pub placed: Vec<i32>,
+    pub features: Vec<i32>,
+    pub int_provs: Vec<i32>,
+    pub float_provs: Vec<i32>,
+    pub height_provs: Vec<i32>,
+    pub preds: Vec<i32>,
+    pub rule_tests: Vec<i32>,
+    pub state_provs: Vec<i32>,
+    pub mods: Vec<i32>,
+    pub pool: Vec<i32>,
+    pub noise_stacks: Vec<crimson.wg_noise.NoiseStack>,
+}
+
+priv fn rd_u16(buf: [u8], pos: u64) -> u16 {
+    (buf[pos].to_u16()) | (buf[pos + 1u64].to_u16() << 8)
+}
+
+priv fn rd_u32(buf: [u8], pos: u64) -> u32 {
+    (buf[pos].to_u32())
+        | (buf[pos + 1u64].to_u32() << 8)
+        | (buf[pos + 2u64].to_u32() << 16)
+        | (buf[pos + 3u64].to_u32() << 24)
+}
+
+priv fn rd_i32(buf: [u8], pos: u64) -> i32 {
+    rd_u32(buf, pos).to_i32()
+}
+
+priv fn rd_u64(buf: [u8], pos: u64) -> u64 {
+    let lo = rd_u32(buf, pos).to_u64()
+    let hi = rd_u32(buf, pos + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+pub fn FeatTables.load(path: str) -> FeatTables needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    try { let _ = std.sys.Fs.read_into(path, mut raw)? } catch { _ => { assert false } }
+    let buf = raw.view_of()
+    let pos: u64 = 0u64
+    let _magic = rd_u32(buf, pos); pos += 4u64
+    let _ver = rd_u32(buf, pos); pos += 4u64
+    let num_states = rd_i32(buf, pos); pos += 4u64
+    let num_blocks = rd_i32(buf, pos); pos += 4u64
+    let num_tags = rd_i32(buf, pos); pos += 4u64
+    let tag_words = rd_i32(buf, pos); pos += 4u64
+    let num_biomes = rd_i32(buf, pos); pos += 4u64
+    let num_placed = rd_i32(buf, pos); pos += 4u64
+    let num_features = rd_i32(buf, pos); pos += 4u64
+    let num_int_provs = rd_i32(buf, pos); pos += 4u64
+    let num_float_provs = rd_i32(buf, pos); pos += 4u64
+    let num_height_provs = rd_i32(buf, pos); pos += 4u64
+    let num_preds = rd_i32(buf, pos); pos += 4u64
+    let num_rule_tests = rd_i32(buf, pos); pos += 4u64
+    let num_state_provs = rd_i32(buf, pos); pos += 4u64
+    let num_mods = rd_i32(buf, pos); pos += 4u64
+    let num_pool = rd_i32(buf, pos); pos += 4u64
+    let num_noises = rd_i32(buf, pos); pos += 4u64
+
+    let state_flags: Vec<u32> = Vec.new()
+    for _ in 0..num_states { state_flags.push(rd_u32(buf, pos)); pos += 4u64 }
+    let state_extra: Vec<u32> = Vec.new()
+    for _ in 0..num_states { state_extra.push(rd_u32(buf, pos)); pos += 4u64 }
+    let state_block_id: Vec<u16> = Vec.new()
+    for _ in 0..num_states { state_block_id.push(rd_u16(buf, pos)); pos += 2u64 }
+    let state_snowy_true: Vec<u16> = Vec.new()
+    for _ in 0..num_states { state_snowy_true.push(rd_u16(buf, pos)); pos += 2u64 }
+    let state_axis_x: Vec<u16> = Vec.new()
+    for _ in 0..num_states { state_axis_x.push(rd_u16(buf, pos)); pos += 2u64 }
+    let state_axis_z: Vec<u16> = Vec.new()
+    for _ in 0..num_states { state_axis_z.push(rd_u16(buf, pos)); pos += 2u64 }
+    let state_wl_true: Vec<u16> = Vec.new()
+    for _ in 0..num_states { state_wl_true.push(rd_u16(buf, pos)); pos += 2u64 }
+    let state_wl_false: Vec<u16> = Vec.new()
+    for _ in 0..num_states { state_wl_false.push(rd_u16(buf, pos)); pos += 2u64 }
+    let state_upper_half: Vec<u16> = Vec.new()
+    for _ in 0..num_states { state_upper_half.push(rd_u16(buf, pos)); pos += 2u64 }
+    let state_leaves_base: Vec<u16> = Vec.new()
+    for _ in 0..num_states { state_leaves_base.push(rd_u16(buf, pos)); pos += 2u64 }
+    let state_leaves_dist: Vec<u8> = Vec.new()
+    for _ in 0..num_states { state_leaves_dist.push(buf[pos]); pos += 1u64 }
+    let state_leaves_step: Vec<i8> = Vec.new()
+    for _ in 0..num_states { state_leaves_step.push(buf[pos].to_i8()); pos += 1u64 }
+    let state_mf_mask: Vec<u8> = Vec.new()
+    for _ in 0..num_states { state_mf_mask.push(buf[pos]); pos += 1u64 }
+    let state_mc_code: Vec<u8> = Vec.new()
+    for _ in 0..num_states { state_mc_code.push(buf[pos]); pos += 1u64 }
+
+    let mf_table: Vec<u16> = Vec.new()
+    for _ in 0..384 { mf_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let vine_face_states: Vec<u16> = Vec.new()
+    for _ in 0..6 { vine_face_states.push(rd_u16(buf, pos)); pos += 2u64 }
+    let mush_table: Vec<u16> = Vec.new()
+    for _ in 0..128 { mush_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let shelf_table: Vec<u16> = Vec.new()
+    for _ in 0..8 { shelf_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let weeping_table: Vec<u16> = Vec.new()
+    for _ in 0..26 { weeping_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let cocoa_table: Vec<u16> = Vec.new()
+    for _ in 0..12 { cocoa_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let mossy_carpet_table: Vec<u16> = Vec.new()
+    for _ in 0..162 { mossy_carpet_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let speleothem_table: Vec<u16> = Vec.new()
+    for _ in 0..120 { speleothem_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let amethyst_table: Vec<u16> = Vec.new()
+    for _ in 0..48 { amethyst_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let chorus_plant_table: Vec<u16> = Vec.new()
+    for _ in 0..64 { chorus_plant_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let iron_bars_table: Vec<u16> = Vec.new()
+    for _ in 0..16 { iron_bars_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let wall_torch_table: Vec<u16> = Vec.new()
+    for _ in 0..4 { wall_torch_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let chest_table: Vec<u16> = Vec.new()
+    for _ in 0..4 { chest_table.push(rd_u16(buf, pos)); pos += 2u64 }
+    let biome_has_precip: Vec<u8> = Vec.new()
+    for _ in 0..num_biomes { biome_has_precip.push(buf[pos]); pos += 1u64 }
+
+    let block_default_state: Vec<u16> = Vec.new()
+    for _ in 0..num_blocks { block_default_state.push(rd_u16(buf, pos)); pos += 2u64 }
+    let tag_bits: Vec<u64> = Vec.new()
+    let total_twords = num_tags * tag_words
+    for _ in 0..total_twords { tag_bits.push(rd_u64(buf, pos)); pos += 8u64 }
+
+    let dim_step_off: Vec<i32> = Vec.new()
+    let dim_step_cnt: Vec<i32> = Vec.new()
+    for _ in 0..33 {
+        dim_step_off.push(rd_i32(buf, pos)); pos += 4u64
+        dim_step_cnt.push(rd_i32(buf, pos)); pos += 4u64
+    }
+
+    let biome_step_off: Vec<i32> = Vec.new()
+    let biome_step_cnt: Vec<i32> = Vec.new()
+    let bsc = num_biomes * 11
+    for _ in 0..bsc {
+        biome_step_off.push(rd_i32(buf, pos)); pos += 4u64
+        biome_step_cnt.push(rd_i32(buf, pos)); pos += 4u64
+    }
+
+    let placed: Vec<i32> = Vec.new()
+    let n_pl = num_placed * 3
+    for _ in 0..n_pl { placed.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let features: Vec<i32> = Vec.new()
+    let n_ft = num_features * 3
+    for _ in 0..n_ft { features.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let int_provs: Vec<i32> = Vec.new()
+    let n_ip = num_int_provs * 4
+    for _ in 0..n_ip { int_provs.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let float_provs: Vec<i32> = Vec.new()
+    let n_fp = num_float_provs * 5
+    for _ in 0..n_fp { float_provs.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let height_provs: Vec<i32> = Vec.new()
+    let n_hp = num_height_provs * 6
+    for _ in 0..n_hp { height_provs.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let preds: Vec<i32> = Vec.new()
+    let n_pr = num_preds * 5
+    for _ in 0..n_pr { preds.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let rule_tests: Vec<i32> = Vec.new()
+    let n_rt = num_rule_tests * 4
+    for _ in 0..n_rt { rule_tests.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let state_provs: Vec<i32> = Vec.new()
+    let n_sp = num_state_provs * 4
+    for _ in 0..n_sp { state_provs.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let mods: Vec<i32> = Vec.new()
+    let n_md = num_mods * 5
+    for _ in 0..n_md { mods.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let noise_raw: Vec<i32> = Vec.new()
+    let n_ns = num_noises * 8
+    for _ in 0..n_ns { noise_raw.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let pool: Vec<i32> = Vec.new()
+    for _ in 0..num_pool { pool.push(rd_i32(buf, pos)); pos += 4u64 }
+
+    let noise_stacks: Vec<crimson.wg_noise.NoiseStack> = Vec.new()
+    let ni: i32 = 0
+    while ni < num_noises {
+        let nb = (ni * 8).to_u64()
+        let slo = noise_raw[nb].to_u32().to_u64()
+        let shi = noise_raw[nb + 1u64].to_u32().to_u64()
+        let seed_u = slo | (shi << 32)
+        let base_oct = noise_raw[nb + 2u64]
+        let oct_cnt = noise_raw[nb + 3u64]
+        let alo = noise_raw[nb + 4u64].to_u32().to_u64()
+        let ahi = noise_raw[nb + 5u64].to_u32().to_u64()
+        let base_amp = f64.from_bits(alo | (ahi << 32))
+        let n_m = noise_raw[nb + 6u64]
+        let m_off = noise_raw[nb + 7u64]
+        let mvec: Vec<f64> = Vec.new()
+        let mi: i32 = 0
+        while mi < n_m {
+            let mlo = pool[(m_off + mi * 2).to_u64()].to_u32().to_u64()
+            let mhi = pool[(m_off + mi * 2 + 1).to_u64()].to_u32().to_u64()
+            mvec.push(f64.from_bits(mlo | (mhi << 32)))
+            mi += 1
+        }
+        let lrng = crimson.random.Lcg48Rng.new(seed_u)
+        noise_stacks.push(crimson.wg_noise.build_normal_noise_legacy(mut lrng, base_oct, oct_cnt, base_amp, mvec))
+        ni += 1
+    }
+
+    FeatTables {
+        num_states: num_states, num_blocks: num_blocks, num_tags: num_tags, tag_words: tag_words,
+        num_biomes: num_biomes, num_placed: num_placed, num_features: num_features,
+        state_flags: state_flags, state_extra: state_extra, state_block_id: state_block_id,
+        state_snowy_true: state_snowy_true, state_axis_x: state_axis_x, state_axis_z: state_axis_z,
+        state_wl_true: state_wl_true, state_wl_false: state_wl_false, state_upper_half: state_upper_half,
+        state_leaves_base: state_leaves_base, state_leaves_dist: state_leaves_dist,
+        state_leaves_step: state_leaves_step, state_mf_mask: state_mf_mask, state_mc_code: state_mc_code,
+        mf_table: mf_table, vine_face_states: vine_face_states, mush_table: mush_table,
+        shelf_table: shelf_table, weeping_table: weeping_table, cocoa_table: cocoa_table,
+        mossy_carpet_table: mossy_carpet_table, speleothem_table: speleothem_table,
+        amethyst_table: amethyst_table, chorus_plant_table: chorus_plant_table,
+        iron_bars_table: iron_bars_table, wall_torch_table: wall_torch_table, chest_table: chest_table,
+        biome_has_precip: biome_has_precip,
+        block_default_state: block_default_state, tag_bits: tag_bits,
+        dim_step_off: dim_step_off, dim_step_cnt: dim_step_cnt,
+        biome_step_off: biome_step_off, biome_step_cnt: biome_step_cnt,
+        placed: placed, features: features, int_provs: int_provs, float_provs: float_provs, height_provs: height_provs,
+        preds: preds, rule_tests: rule_tests, state_provs: state_provs, mods: mods, pool: pool,
+        noise_stacks: noise_stacks,
+    }
+}
+
+pub fn FeatTables.is_air(t: FeatTables, st: u16) -> bool { (t.state_flags[st.to_u64()] & FLAG_AIR) != 0u32 }
+pub fn FeatTables.is_replaceable(t: FeatTables, st: u16) -> bool { (t.state_flags[st.to_u64()] & FLAG_REPLACEABLE) != 0u32 }
+pub fn FeatTables.is_solid(t: FeatTables, st: u16) -> bool { (t.state_flags[st.to_u64()] & FLAG_SOLID) != 0u32 }
+pub fn FeatTables.is_sturdy(t: FeatTables, st: u16, dir: i32) -> bool { (t.state_flags[st.to_u64()] & (1u32 << (26 + dir).to_u32())) != 0u32 }
+pub fn FeatTables.is_water_fluid(t: FeatTables, st: u16) -> bool { (t.state_flags[st.to_u64()] & FLAG_FLUID_WATER) != 0u32 }
+pub fn FeatTables.is_water_source_fluid(t: FeatTables, st: u16) -> bool {
+    let f = t.state_flags[st.to_u64()]
+    (f & FLAG_FLUID_WATER) != 0u32 && (f & FLAG_FLUID_SOURCE) != 0u32
+}
+pub fn FeatTables.is_water_source_block(t: FeatTables, st: u16) -> bool {
+    t.is_water_source_fluid(st) && (t.state_extra[st.to_u64()] & EFLAG_LIQUID_BLOCK) != 0u32
+}
+pub fn FeatTables.is_face_occlusion_full(t: FeatTables, st: u16, dir: i32) -> bool { (t.state_extra[st.to_u64()] & (1u32 << (1 + dir).to_u32())) != 0u32 }
+pub fn FeatTables.is_solid_render(t: FeatTables, st: u16) -> bool { (t.state_extra[st.to_u64()] & EFLAG_SOLID_RENDER) != 0u32 }
+pub fn FeatTables.is_persistent(t: FeatTables, st: u16) -> bool { (t.state_extra[st.to_u64()] & EFLAG_PERSISTENT) != 0u32 }
+pub fn FeatTables.can_attach_multiface(t: FeatTables, st: u16, dir_toward_nb: i32) -> bool {
+    (t.state_extra[st.to_u64()] & (1u32 << (14 + dir_toward_nb).to_u32())) != 0u32
+}
+pub fn FeatTables.is_repl_by_mushrooms(t: FeatTables, st: u16) -> bool { (t.state_extra[st.to_u64()] & EFLAG_REPL_BY_MUSHROOMS) != 0u32 }
+pub fn FeatTables.is_double_plant(t: FeatTables, st: u16) -> bool { (t.state_extra[st.to_u64()] & EFLAG_IS_DOUBLE_PLANT) != 0u32 }
+pub fn FeatTables.is_mossy_carpet(t: FeatTables, st: u16) -> bool { (t.state_extra[st.to_u64()] & EFLAG_IS_MOSSY_CARPET) != 0u32 }
+pub fn FeatTables.has_waterlogged(t: FeatTables, st: u16) -> bool { (t.state_extra[st.to_u64()] & EFLAG_HAS_WATERLOGGED) != 0u32 }
+
+pub fn FeatTables.set_leaves_dist(t: FeatTables, st: u16, dist: i32) -> u16 {
+    let base = t.state_leaves_base[st.to_u64()]
+    if base == 0xFFFFu16 { return st }
+    let step = t.state_leaves_step[st.to_u64()].to_i32()
+    (base.to_i32() + (dist - 1) * step).to_u16()
+}
+
+pub fn FeatTables.can_survive_snow(t: FeatTables, below_st: u16) -> bool {
+    let e = t.state_extra[below_st.to_u64()]
+    if (e & EFLAG_CANNOT_SUPPORT_SNOW) != 0u32 { return false }
+    if (e & EFLAG_SUPPORT_OVERRIDE_SNOW) != 0u32 { return true }
+    (e & EFLAG_FACE_FULL_UP) != 0u32 || below_st == STATE_SNOW_8
+}
+
+pub fn FeatTables.hmap_blocks(t: FeatTables, st: u16, hm_type: i32) -> bool {
+    let f = t.state_flags[st.to_u64()]
+    if hm_type == HM_WORLD_SURFACE_WG || hm_type == HM_WORLD_SURFACE {
+        return (f & FLAG_AIR) == 0u32
+    }
+    let e = t.state_extra[st.to_u64()]
+    if hm_type == HM_OCEAN_FLOOR_WG || hm_type == HM_OCEAN_FLOOR {
+        return (e & EFLAG_BLOCKS_MOTION_HM) != 0u32
+    }
+    if hm_type == HM_MOTION_BLOCKING {
+        return (e & EFLAG_BLOCKS_MOTION_HM) != 0u32 || (f & FLAG_FLUID_NONEMPTY) != 0u32
+    }
+    (e & EFLAG_BLOCKS_MOTION_HM_NO_LEAVES) != 0u32 || (f & FLAG_FLUID_NONEMPTY) != 0u32
+}
+
+pub fn FeatTables.has_tag(t: FeatTables, st: u16, tag_id: i32) -> bool {
+    let bid = t.state_block_id[st.to_u64()].to_i32()
+    let word_idx = (tag_id * t.tag_words + (bid >> 6)).to_u64()
+    let mask = 1u64 << (bid & 63).to_u64()
+    (t.tag_bits[word_idx] & mask) != 0u64
+}
+
+pub fn FeatTables.is_fluid_mask(t: FeatTables, st: u16, mask: i32) -> bool {
+    let f = t.state_flags[st.to_u64()]
+    if (f & FLAG_FLUID_NONEMPTY) == 0u32 { return (mask & 1) != 0 }
+    let is_src = (f & FLAG_FLUID_SOURCE) != 0u32
+    if (f & FLAG_FLUID_WATER) != 0u32 {
+        if is_src { return (mask & 2) != 0 } else { return (mask & 4) != 0 }
+    }
+    if (f & FLAG_FLUID_LAVA) != 0u32 {
+        if is_src { return (mask & 8) != 0 } else { return (mask & 16) != 0 }
+    }
+    false
+}
+
+pub fn FeatTables.biome_has_placed(t: FeatTables, biome_id: u16, placed_id: i32) -> bool {
+    let base = biome_id.to_i32() * 11
+    let s: i32 = 0
+    while s < 11 {
+        let off = t.biome_step_off[(base + s).to_u64()]
+        let cnt = t.biome_step_cnt[(base + s).to_u64()]
+        let i = 0
+        while i < cnt {
+            if t.pool[(off + i).to_u64()] == placed_id { return true }
+            i += 1
+        }
+        s += 1
+    }
+    false
+}

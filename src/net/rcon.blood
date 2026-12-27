@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.rcon
+
+// 100% Standard Valve Source RCON TCP Protocol (Minecraft server.properties enable-rcon / rcon.port / rcon.password)
+// Frame layout (all little-endian):
+//   [i32 length (= 10 + body.len())] [i32 request_id] [i32 type] [body bytes] [0x00] [0x00]
+// Types:
+//   3 = SERVERDATA_AUTH
+//   2 = SERVERDATA_AUTH_RESPONSE / SERVERDATA_EXECCOMMAND
+//   0 = SERVERDATA_RESPONSE_VALUE
+
+pub const TYPE_RESPONSE: i32 = 0
+pub const TYPE_COMMAND: i32 = 2
+pub const TYPE_AUTH_RESP: i32 = 2
+pub const TYPE_AUTH: i32 = 3
+
+pub struct RconPacket {
+    pub req_id: i32,
+    pub ptype: i32,
+    pub body: str,
+}
+
+pub enum RconFrame {
+    Ready { pkt: RconPacket, next_pos: u64 }
+    NeedMore
+    Invalid
+}
+
+priv fn read_i32_le(b: std.bytes.Bytes, off: u64) -> i32 {
+    let u = b.byte(off).to_u32()
+        | (b.byte(off + 1u64).to_u32() << 8u32)
+        | (b.byte(off + 2u64).to_u32() << 16u32)
+        | (b.byte(off + 3u64).to_u32() << 24u32)
+    u.to_i32()
+}
+
+pub fn try_read_frame(b: std.bytes.Bytes, at: u64) -> RconFrame {
+    if b.len() < at + 4u64 { return .NeedMore }
+    let plen = read_i32_le(b, at)
+    if plen < 10 || plen > 4096 { return .Invalid }
+    let total = 4u64 + plen.to_u64()
+    if b.len() < at + total { return .NeedMore }
+    let req_id = read_i32_le(b, at + 4u64)
+    let ptype = read_i32_le(b, at + 8u64)
+    let body_len = (plen - 10).to_u64()
+    let body = if body_len > 0u64 {
+        try { b.to_str_range(at + 12u64, at + 12u64 + body_len)? } catch { _ => "" }
+    } else { "" }
+    .Ready {
+        pkt: RconPacket { req_id: req_id, ptype: ptype, body: body },
+        next_pos: at + total,
+    }
+}
+
+pub fn write_frame(mut out: std.bytes.Bytes, req_id: i32, ptype: i32, body: str) {
+    let blen = body.len()
+    let plen = (10u64 + blen).to_u32()
+    out.push_u32_le(plen)
+    out.push_u32_le(req_id.to_u32())
+    out.push_u32_le(ptype.to_u32())
+    for i in 0..blen { out.push_byte(body.byte(i)) }
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+}
+
+test "Source RCON frame round-trip" {
+    let b = std.bytes.Bytes.with_capacity(64)
+    write_frame(mut b, 42, TYPE_AUTH, "hunter2")
+    match try_read_frame(b, 0u64) {
+        .Ready { pkt, next_pos } => {
+            assert pkt.req_id == 42
+            assert pkt.ptype == TYPE_AUTH
+            assert pkt.body == "hunter2"
+            assert next_pos == b.len()
+        },
+        _ => assert false,
+    }
+}

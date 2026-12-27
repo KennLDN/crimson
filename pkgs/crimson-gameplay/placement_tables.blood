@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Protocol 779 runtime table loader (data/tables/, outside git).
+namespace crimson_gameplay.placement_tables
+
+priv fn read_table_str(name: str) -> str needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1 = try { std.sys.Fs.read_text(p1)? } catch { _ => "", }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read_text(p2)? } catch { _ => "", }
+}
+
+
+pub const BLOCK_COUNT: u64 = 1311u64
+
+pub const FAM_SIMPLE: u8 = 0u8
+pub const FAM_STAIR: u8 = 1u8
+pub const FAM_SLAB: u8 = 2u8
+pub const FAM_PILLAR: u8 = 3u8
+pub const FAM_HORIZ_OPP: u8 = 4u8
+pub const FAM_HORIZ_SAME: u8 = 5u8
+pub const FAM_DIR_OPP: u8 = 6u8
+pub const FAM_DIR_SAME: u8 = 7u8
+pub const FAM_DOOR: u8 = 8u8
+pub const FAM_TRAPDOOR: u8 = 9u8
+pub const FAM_FENCE_GATE: u8 = 10u8
+pub const FAM_BED: u8 = 11u8
+pub const FAM_FACE_ATTACHED: u8 = 12u8
+pub const FAM_TORCH: u8 = 13u8
+pub const FAM_WALL_TORCH: u8 = 14u8
+pub const FAM_LADDER: u8 = 15u8
+pub const FAM_RAIL: u8 = 16u8
+pub const FAM_DOUBLE_PLANT: u8 = 17u8
+pub const FAM_HOPPER: u8 = 18u8
+pub const FAM_SIGN: u8 = 19u8
+pub const FAM_WALL_SIGN: u8 = 20u8
+pub const FAM_VINE: u8 = 21u8
+pub const FAM_CHAIN: u8 = 22u8
+
+
+@inline
+@overflow(wrap)
+priv fn b64(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u64() }
+    if b >= 65u8 && b <= 90u8 { return (b - 55u8).to_u64() }
+    if b >= 97u8 && b <= 122u8 { return (b - 61u8).to_u64() }
+    if b == 45u8 { return 62u64 }
+    63u64
+}
+
+@derive(Copy)
+pub struct PlaceInfo {
+    pub family: u8,
+    pub is_wall: bool,
+    pub wall_partner: i32,
+}
+
+pub struct PlacementTables {
+    pub entries: Vec<PlaceInfo>,
+}
+
+@overflow(wrap)
+pub fn PlacementTables.new() -> PlacementTables needs { std.sys.Fs } {
+    let DATA = read_table_str("placement_data.dat")
+    let v: Vec<PlaceInfo> = Vec.with_capacity(BLOCK_COUNT)
+    for i in 0..BLOCK_COUNT {
+        let o = i * 3u64
+        let c0 = b64(DATA.byte(o))
+        let wp = ((b64(DATA.byte(o + 1u64)) << 6u64) | b64(DATA.byte(o + 2u64))).to_i32() - 1i32
+        v.push(PlaceInfo {
+            family: (c0 & 31u64).to_u8(),
+            is_wall: (c0 & 32u64) != 0u64,
+            wall_partner: wp,
+        })
+    }
+    PlacementTables { entries: v }
+}

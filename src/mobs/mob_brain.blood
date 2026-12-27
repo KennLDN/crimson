@@ -1,0 +1,2958 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Crimson MC 26.4.1 Deep Per-Mob Brain / Sensor AI (Wave 11 / L3)
+// Implements:
+//   1. Warden vibration hearing / anger map (0..150) / sniff / roar / sonic-boom / calm dig-down
+//   2. Villager bed & workstation POI detection, daily schedule (work/gather/sleep/panic), inter-villager gossip propagation
+//   3. Phantom insomnia spawn eligibility + swoop vector math
+//   4. Camel dash impulse & 55-tick cooldown
+//   5. Breeze wind-charge redstone/door/trapdoor/fence-gate/lever/button/bell toggling
+//   6. Axolotl play-dead underwater state & regeneration
+//   7. Dolphin's Grace aura & fed buried-treasure steering
+namespace crimson.mob_brain
+
+// ---- 1. Warden Vibration / Anger State Machine ----
+
+pub const WARDEN_ANGER_AGITATED: i32 = 40
+pub const WARDEN_ANGER_ENRAGED: i32 = 80
+pub const WARDEN_ANGER_MAX: i32 = 150
+pub const WARDEN_DIG_CALM_TICKS: i32 = 1200
+
+pub struct WardenBrain {
+    pub anger_eids: Vec<i32>,
+    pub anger_vals: Vec<i32>,
+    pub last_vib_x: f64,
+    pub last_vib_y: f64,
+    pub last_vib_z: f64,
+    pub has_vib: bool,
+    pub sniff_cd: i32,
+    pub roar_cd: i32,
+    pub sonic_cd: i32,
+    pub calm_ticks: i32,
+}
+
+pub fn WardenBrain.new() -> WardenBrain {
+    WardenBrain {
+        anger_eids: [],
+        anger_vals: [],
+        last_vib_x: 0.0,
+        last_vib_y: 0.0,
+        last_vib_z: 0.0,
+        has_vib: false,
+        sniff_cd: 0,
+        roar_cd: 0,
+        sonic_cd: 0,
+        calm_ticks: 0,
+    }
+}
+
+pub fn warden_hear_vibration(mut wb: WardenBrain, src_eid: i32, vx: f64, vy: f64, vz: f64, delta: i32) -> i32 {
+    wb.last_vib_x = vx
+    wb.last_vib_y = vy
+    wb.last_vib_z = vz
+    wb.has_vib = true
+    wb.calm_ticks = 0
+    for i in 0u64..wb.anger_eids.len() {
+        if wb.anger_eids[i] == src_eid {
+            let na = wb.anger_vals[i] + delta
+            let clamped = if na > WARDEN_ANGER_MAX { WARDEN_ANGER_MAX } else { na }
+            wb.anger_vals[i] = clamped
+            return clamped
+        }
+    }
+    let clamped = if delta > WARDEN_ANGER_MAX { WARDEN_ANGER_MAX } else if delta < 0 { 0 } else { delta }
+    wb.anger_eids.push(src_eid)
+    wb.anger_vals.push(clamped)
+    clamped
+}
+
+pub fn warden_top_target(wb: WardenBrain) -> (i32, i32) {
+    let best_eid: i32 = -1
+    let best_ang: i32 = 0
+    for i in 0u64..wb.anger_eids.len() {
+        if wb.anger_vals[i] > best_ang {
+            best_ang = wb.anger_vals[i]
+            best_eid = wb.anger_eids[i]
+        }
+    }
+    (best_eid, best_ang)
+}
+
+/// Returns true if the Warden has been calm long enough (>= 1200 ticks) to dig down & despawn.
+pub fn warden_tick(mut wb: WardenBrain, decay_now: bool) -> bool {
+    if wb.sniff_cd > 0 { wb.sniff_cd -= 1 }
+    if wb.roar_cd > 0 { wb.roar_cd -= 1 }
+    if wb.sonic_cd > 0 { wb.sonic_cd -= 1 }
+    if decay_now {
+        let i: u64 = 0u64
+        while i < wb.anger_vals.len() {
+            let nv = wb.anger_vals[i] - 1
+            if nv <= 0 {
+                let last = wb.anger_vals.len() - 1u64
+                if i < last {
+                    wb.anger_eids[i] = wb.anger_eids[last]
+                    wb.anger_vals[i] = wb.anger_vals[last]
+                }
+                let _ = wb.anger_eids.pop() ?? 0
+                let _ = wb.anger_vals.pop() ?? 0
+            } else {
+                wb.anger_vals[i] = nv
+                i += 1u64
+            }
+        }
+    }
+    let (_, top_ang) = warden_top_target(wb)
+    if top_ang == 0 {
+        wb.calm_ticks += 1
+        wb.calm_ticks >= WARDEN_DIG_CALM_TICKS
+    } else {
+        wb.calm_ticks = 0
+        false
+    }
+}
+
+// ---- 2. Villager POI, Schedule & Inter-Villager Gossip ----
+
+pub const VILLAGER_GOAL_IDLE: u8 = 0u8
+pub const VILLAGER_GOAL_WORK: u8 = 1u8
+pub const VILLAGER_GOAL_GATHER: u8 = 2u8
+pub const VILLAGER_GOAL_SLEEP: u8 = 3u8
+pub const VILLAGER_GOAL_PANIC: u8 = 4u8
+
+@derive(Copy)
+pub struct VillagerBrain {
+    pub home_x: i32,
+    pub home_y: i32,
+    pub home_z: i32,
+    pub has_home: bool,
+    pub job_x: i32,
+    pub job_y: i32,
+    pub job_z: i32,
+    pub has_job: bool,
+    pub sleeping: bool,
+    pub panic_ticks: i32,
+    pub gossip_cd: i32,
+    pub restock_today: i32,
+    pub last_golem_seen: i64,
+    pub last_slept_tick: i64,
+}
+
+pub fn VillagerBrain.new() -> VillagerBrain {
+    VillagerBrain {
+        home_x: 0, home_y: 0, home_z: 0, has_home: false,
+        job_x: 0, job_y: 0, job_z: 0, has_job: false,
+        sleeping: false, panic_ticks: 0, gossip_cd: 0, restock_today: 0,
+        last_golem_seen: -1000i64, last_slept_tick: 0i64,
+    }
+}
+
+pub fn villager_can_spawn_golem(v_near: i32, g_near: i32, has_threat: bool, ticks_since_golem: i64) -> bool {
+    g_near == 0 && ticks_since_golem >= 600i64 && ((v_near >= 3 && has_threat) || v_near >= 5)
+}
+
+pub fn is_bed_block_name(bn: str) -> bool {
+    bn.ends_with("_bed")
+}
+
+pub fn is_workstation_block_name(bn: str) -> bool {
+    bn == "minecraft:composter"
+        || bn == "minecraft:lectern"
+        || bn == "minecraft:barrel"
+        || bn == "minecraft:blast_furnace"
+        || bn == "minecraft:smoker"
+        || bn == "minecraft:smithing_table"
+        || bn == "minecraft:stonecutter"
+        || bn == "minecraft:loom"
+        || bn == "minecraft:cartography_table"
+        || bn == "minecraft:brewing_stand"
+        || bn == "minecraft:cauldron"
+        || bn == "minecraft:fletching_table"
+        || bn == "minecraft:grindstone"
+}
+
+pub fn villager_schedule_goal(day_time: i64, panic_ticks: i32) -> u8 {
+    if panic_ticks > 0 { return VILLAGER_GOAL_PANIC }
+    let tod = day_time % 24000i64
+    let norm = if tod < 0i64 { tod + 24000i64 } else { tod }
+    if norm >= 12000i64 || norm < 0i64 {
+        VILLAGER_GOAL_SLEEP
+    } else if norm >= 2000i64 && norm < 9000i64 {
+        VILLAGER_GOAL_WORK
+    } else if norm >= 9000i64 && norm < 11000i64 {
+        VILLAGER_GOAL_GATHER
+    } else {
+        VILLAGER_GOAL_IDLE
+    }
+}
+
+/// Share gossip reputation between two nearby villagers (propagates half the delta).
+pub fn share_gossip_rep(rep_a: i32, rep_b: i32) -> (i32, i32) {
+    let diff = rep_a - rep_b
+    let step = diff / 2
+    if step == 0 {
+        (rep_a, rep_b)
+    } else {
+        let nb = rep_b + step
+        let na = rep_a - (step / 2)
+        (na, nb)
+    }
+}
+
+// ---- 3. Phantom Insomnia Spawn & Swoop Math ----
+
+pub const PHANTOM_INSOMNIA_TICKS: i64 = 72000i64
+
+pub fn phantom_eligible(ticks_since_rest: i64, day_time: i64, raining_storm: bool, dim: i32, y: f64, open_sky: bool) -> bool {
+    if dim != crimson.sim.DIM_OVERWORLD { return false }
+    if ticks_since_rest < PHANTOM_INSOMNIA_TICKS { return false }
+    if !open_sky || y < 60.0 { return false }
+    let tod = day_time % 24000i64
+    let norm = if tod < 0i64 { tod + 24000i64 } else { tod }
+    raining_storm || (norm >= 13000i64 && norm < 23000i64)
+}
+
+pub fn phantom_swoop_vel(mx: f64, my: f64, mz: f64, tx: f64, ty: f64, tz: f64, swooping: bool) -> (f64, f64, f64) {
+    let dx = tx - mx
+    let dz = tz - mz
+    let target_y = if swooping { ty + 0.8 } else { ty + 14.0 }
+    let dy = target_y - my
+    let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if d < 0.05 { return (0.0, 0.0, 0.0) }
+    let spd = if swooping { 0.48 } else { 0.22 }
+    ((dx / d) * spd, (dy / d) * spd, (dz / d) * spd)
+}
+
+// ---- 4. Camel Dash ----
+
+pub const CAMEL_DASH_COOLDOWN: i32 = 55
+
+pub fn camel_dash_impulse(yaw_deg: f32, charge_0_to_100: i32) -> (f64, f64, f64) {
+    let c = if charge_0_to_100 < 10 { 0.1 } else if charge_0_to_100 > 100 { 1.0 } else { charge_0_to_100.to_f64() / 100.0 }
+    let rad = yaw_deg.to_f64() * 0.017453292519943295
+    let horiz = 0.65 + 0.85 * c
+    let vx = -std.f64.sin(rad) * horiz
+    let vz = std.f64.cos(rad) * horiz
+    let vy = 0.32 + 0.20 * c
+    (vx, vy, vz)
+}
+
+// ---- 5. Breeze Wind-Charge Interactable Toggle ----
+
+/// Returns (changed, new_state, is_bell) for a block struck by a Breeze wind charge.
+pub fn breeze_toggle_state(st: u16, lut: crimson.anvil_lut.AnvilLut) -> (bool, u16, bool) {
+    let bn = lut.state_block_name(st)
+    if bn == "minecraft:bell" {
+        return (true, st, true)
+    }
+    // Iron doors & iron trapdoors cannot be toggled by wind charges!
+    if bn == "minecraft:iron_door" || bn == "minecraft:iron_trapdoor" {
+        return (false, st, false)
+    }
+    let toggle_open = bn.ends_with("_door") || bn.ends_with("_trapdoor") || bn.ends_with("_fence_gate")
+    let toggle_powered = bn == "minecraft:lever" || bn.ends_with("_button")
+    if !toggle_open && !toggle_powered {
+        return (false, st, false)
+    }
+    let idx = st.to_u64()
+    if idx >= lut.state_prop_len.len() { return (false, st, false) }
+    let plen = lut.state_prop_len[idx].to_u64()
+    let poff = lut.state_prop_off[idx].to_u64()
+    let pkeys: Vec<str> = []
+    let pvals: Vec<str> = []
+    let want_key = if toggle_open { "open" } else { "powered" }
+    let found = false
+    for p in 0u64..plen {
+        let pk = lut.strings[lut.prop_key_sid[poff + p].to_u64()].clone()
+        let pv = lut.strings[lut.prop_val_sid[poff + p].to_u64()].clone()
+        if pk == want_key {
+            found = true
+            pkeys.push(pk)
+            pvals.push(if pv == "true" { "false" } else { "true" })
+        } else {
+            pkeys.push(pk)
+            pvals.push(pv)
+        }
+    }
+    if !found { return (false, st, false) }
+    let nst = lut.resolve_state(bn, pkeys, pvals)
+    (nst != st, nst, false)
+}
+
+// ---- 6. Axolotl Play-Dead ----
+
+pub const AXOLOTL_PLAY_DEAD_TICKS: i32 = 200
+
+pub fn axolotl_should_play_dead(hp_after: f32, max_hp: f32, in_water: bool) -> bool {
+    in_water && hp_after > 0.0f32 && hp_after < max_hp * 0.75f32
+}
+
+// ---- 7. Dolphin Buried Treasure Steering ----
+
+pub fn dolphin_treasure_dir(mx: f64, mz: f64) -> (f64, f64) {
+    // Nearest buried-treasure grid anchor (chunk (cx, cz) with local (9,9) where floor_div(cx,16) aligns)
+    let cx = crimson.chunk.floor_div(mx.to_i32(), 16)
+    let cz = crimson.chunk.floor_div(mz.to_i32(), 16)
+    let tx = ((crimson.chunk.floor_div(cx, 8) * 8 + 4) * 16 + 9).to_f64()
+    let tz = ((crimson.chunk.floor_div(cz, 8) * 8 + 4) * 16 + 9).to_f64()
+    let dx = tx - mx
+    let dz = tz - mz
+    let d = std.f64.sqrt(dx * dx + dz * dz)
+    if d < 1.0 { (0.0, 0.0) } else { ((dx / d) * 0.25, (dz / d) * 0.25) }
+}
+
+test "mob_brain warden, villager, phantom, camel, breeze, axolotl" {
+    provide { std.sys.Host } {
+    // 1. Warden anger escalation & calm dig-down
+    let wb = WardenBrain.new()
+    let a1 = warden_hear_vibration(mut wb, 42, 10.0, 64.0, 10.0, 35)
+    assert a1 == 35
+    let a2 = warden_hear_vibration(mut wb, 42, 11.0, 64.0, 10.0, 50)
+    assert a2 == 85
+    let (teid, tang) = warden_top_target(wb)
+    assert teid == 42 && tang >= WARDEN_ANGER_ENRAGED
+    let wb2 = WardenBrain.new()
+    let dug = false
+    for _ in 0..1200 {
+        if warden_tick(mut wb2, false) { dug = true }
+    }
+    assert dug
+
+    // 2. Villager schedule & gossip sharing
+    assert villager_schedule_goal(3000i64, 0) == VILLAGER_GOAL_WORK
+    assert villager_schedule_goal(10000i64, 0) == VILLAGER_GOAL_GATHER
+    assert villager_schedule_goal(14000i64, 0) == VILLAGER_GOAL_SLEEP
+    assert villager_schedule_goal(3000i64, 20) == VILLAGER_GOAL_PANIC
+    let (ra, rb) = share_gossip_rep(40, 0)
+    assert rb == 20 && ra == 30
+    assert is_bed_block_name("minecraft:red_bed")
+    assert is_workstation_block_name("minecraft:composter")
+
+    // 3. Phantom insomnia
+    assert !phantom_eligible(1000i64, 15000i64, false, crimson.sim.DIM_OVERWORLD, 70.0, true)
+    assert phantom_eligible(72000i64, 15000i64, false, crimson.sim.DIM_OVERWORLD, 70.0, true)
+    assert !phantom_eligible(72000i64, 6000i64, false, crimson.sim.DIM_OVERWORLD, 70.0, true)
+
+    // 4. Camel dash
+    let (vx, vy, vz) = camel_dash_impulse(0.0f32, 100)
+    assert vz > 1.4 && vy > 0.5 && vx > -0.01 && vx < 0.01
+
+    // 5. Breeze wind-charge door/lever toggling via real MC 26.4.1 AnvilLut!
+    let lut = crimson.anvil_lut.AnvilLut.load("data/anvil_lut.bin")
+    let oak_door_closed = lut.resolve_state("minecraft:oak_door", ["open"], ["false"])
+    let (chg, oak_door_open, is_bell) = breeze_toggle_state(oak_door_closed, lut)
+    assert chg && !is_bell && oak_door_open != oak_door_closed
+    let (chg2, oak_door_back, _) = breeze_toggle_state(oak_door_open, lut)
+    assert chg2 && oak_door_back == oak_door_closed
+    let iron_door = lut.resolve_state("minecraft:iron_door", ["open"], ["false"])
+    let (ichg, _, _) = breeze_toggle_state(iron_door, lut)
+    assert !ichg
+    let bell_st = lut.resolve_state("minecraft:bell", [], [])
+    let (bchg, _, bbell) = breeze_toggle_state(bell_st, lut)
+    assert bchg && bbell
+
+    // 6. Axolotl play-dead
+    assert axolotl_should_play_dead(6.0f32, 14.0f32, true)
+    assert !axolotl_should_play_dead(6.0f32, 14.0f32, false)
+    }
+}
+
+// ---- 8. Bee Pollination Flight Loop ----
+
+@derive(Copy)
+pub struct BeeBrain {
+    pub has_nectar: bool,
+    pub pollinate_ticks: i32,
+    pub in_hive_ticks: i32,
+    pub hive_x: i32,
+    pub hive_y: i32,
+    pub hive_z: i32,
+    pub has_hive: bool,
+    pub flower_x: i32,
+    pub flower_y: i32,
+    pub flower_z: i32,
+    pub has_flower: bool,
+}
+
+pub fn BeeBrain.new() -> BeeBrain {
+    BeeBrain {
+        has_nectar: false, pollinate_ticks: 0, in_hive_ticks: 0,
+        hive_x: 0, hive_y: 0, hive_z: 0, has_hive: false,
+        flower_x: 0, flower_y: 0, flower_z: 0, has_flower: false,
+    }
+}
+
+pub fn is_flower_block_name(bn: str) -> bool {
+    bn == "minecraft:dandelion" || bn == "minecraft:poppy" || bn == "minecraft:blue_orchid"
+        || bn == "minecraft:allium" || bn == "minecraft:azure_bluet" || bn == "minecraft:oxeye_daisy"
+        || bn == "minecraft:cornflower" || bn == "minecraft:lily_of_the_valley" || bn == "minecraft:sunflower"
+        || bn == "minecraft:lilac" || bn == "minecraft:rose_bush" || bn == "minecraft:peony"
+        || bn == "minecraft:torchflower" || bn == "minecraft:pitcher_plant"
+        || bn == "minecraft:red_tulip" || bn == "minecraft:orange_tulip"
+        || bn == "minecraft:white_tulip" || bn == "minecraft:pink_tulip"
+        || bn == "minecraft:pink_petals" || bn == "minecraft:flowering_azalea"
+}
+
+pub fn is_hive_block_name(bn: str) -> bool {
+    bn == "minecraft:beehive" || bn == "minecraft:bee_nest"
+}
+
+// ---- 9. Sniffer Digging AI ----
+
+pub const SNIFFER_IDLE: u8 = 0u8
+pub const SNIFFER_SNIFFING: u8 = 1u8
+pub const SNIFFER_DIGGING: u8 = 2u8
+
+@derive(Copy)
+pub struct SnifferBrain {
+    pub state: u8,
+    pub timer: i32,
+    pub cooldown: i32,
+}
+
+pub fn SnifferBrain.new() -> SnifferBrain {
+    SnifferBrain { state: SNIFFER_IDLE, timer: 0, cooldown: 0 }
+}
+
+pub fn is_sniffer_diggable(bn: str) -> bool {
+    bn == "minecraft:dirt" || bn == "minecraft:grass_block" || bn == "minecraft:podzol"
+        || bn == "minecraft:coarse_dirt" || bn == "minecraft:rooted_dirt"
+        || bn == "minecraft:moss_block" || bn == "minecraft:mud" || bn == "minecraft:muddy_mangrove_roots"
+}
+
+/// Steps Sniffer state machine; returns item_id to drop (1461 torchflower_seeds or 1462 pitcher_pod) or 0.
+pub fn sniffer_step(mut sb: SnifferBrain, on_diggable: bool, rng_bit: bool) -> i32 {
+    if sb.cooldown > 0 {
+        sb.cooldown -= 1
+        sb.state = SNIFFER_IDLE
+        return 0
+    }
+    if !on_diggable {
+        sb.state = SNIFFER_IDLE
+        sb.timer = 0
+        return 0
+    }
+    if sb.state == SNIFFER_IDLE {
+        sb.state = SNIFFER_SNIFFING
+        sb.timer = 20
+        0
+    } else if sb.state == SNIFFER_SNIFFING {
+        sb.timer -= 1
+        if sb.timer <= 0 {
+            sb.state = SNIFFER_DIGGING
+            sb.timer = 40
+        }
+        0
+    } else {
+        sb.timer -= 1
+        if sb.timer <= 0 {
+            sb.state = SNIFFER_IDLE
+            sb.cooldown = 200
+            if rng_bit { 1462 } else { 1461 } // pitcher_pod (1462) or torchflower_seeds (1461)
+        } else {
+            0
+        }
+    }
+}
+
+// ---- 10. Panda Mendelian Genetics ----
+
+pub const PANDA_NORMAL: u8 = 0u8
+pub const PANDA_LAZY: u8 = 1u8
+pub const PANDA_WORRIED: u8 = 2u8
+pub const PANDA_PLAYFUL: u8 = 3u8
+pub const PANDA_BROWN: u8 = 4u8
+pub const PANDA_WEAK: u8 = 5u8
+pub const PANDA_AGGRESSIVE: u8 = 6u8
+
+@derive(Copy, Eq)
+pub struct PandaGenes {
+    pub main_gene: u8,
+    pub hidden_gene: u8,
+}
+
+pub fn panda_is_recessive(g: u8) -> bool {
+    g == PANDA_BROWN || g == PANDA_WEAK
+}
+
+/// Official Vanilla Panda.getVariantFromGenes: recessive genes only express if BOTH alleles match!
+pub fn panda_phenotype(g: PandaGenes) -> u8 {
+    if panda_is_recessive(g.main_gene) {
+        if g.main_gene == g.hidden_gene { g.main_gene } else { PANDA_NORMAL }
+    } else {
+        g.main_gene
+    }
+}
+
+pub fn panda_random_gene(r: u64) -> u8 {
+    let m = r % 16u64
+    if m == 0u64 { PANDA_BROWN }
+    else if m == 1u64 { PANDA_WEAK }
+    else if m < 4u64 { PANDA_LAZY }
+    else if m < 7u64 { PANDA_WORRIED }
+    else if m < 10u64 { PANDA_PLAYFUL }
+    else if m < 12u64 { PANDA_AGGRESSIVE }
+    else { PANDA_NORMAL }
+}
+
+/// Official Vanilla Mendelian breeding inheritance with 1/32 mutation per allele.
+pub fn panda_inherit_genes(p1: PandaGenes, p2: PandaGenes, r1: u64, r2: u64) -> PandaGenes {
+    let g1 = if (r1 & 31u64) == 0u64 { panda_random_gene(r1 >> 5u64) }
+        else if (r1 & 32u64) == 0u64 { p1.main_gene } else { p1.hidden_gene }
+    let g2 = if (r2 & 31u64) == 0u64 { panda_random_gene(r2 >> 5u64) }
+        else if (r2 & 32u64) == 0u64 { p2.main_gene } else { p2.hidden_gene }
+    PandaGenes { main_gene: g1, hidden_gene: g2 }
+}
+
+// ---- 11. Fox Berry-Picking & Day/Night Behavior ----
+
+@derive(Copy)
+pub struct FoxBrain {
+    pub sleeping: bool,
+    pub berry_cd: i32,
+}
+
+pub fn FoxBrain.new() -> FoxBrain {
+    FoxBrain { sleeping: false, berry_cd: 0 }
+}
+
+pub fn fox_should_sleep(day_time: i64, sky_shaded: bool, threat_near: bool) -> bool {
+    let tod = day_time % 24000i64
+    tod >= 0i64 && tod < 12541i64 && sky_shaded && !threat_near
+}
+
+// ---- 12. Skeleton Circle-Strafing & Creeper Exact Swell-Cancel ----
+
+/// Official Vanilla RangedBowAttackGoal lateral strafing & backpedal vector.
+pub fn skeleton_strafe_vel(dx: f64, dz: f64, dist: f64, strafe_right: bool) -> (f64, f64) {
+    if dist < 0.05 { return (0.0, 0.0) }
+    let ux = dx / dist
+    let uz = dz / dist
+    let px = -uz
+    let pz = ux
+    let side = if strafe_right { 1.0 } else { -1.0 }
+    if dist < 4.0 {
+        // Backpedal away while strafing!
+        (-ux * 0.11 + px * side * 0.08, -uz * 0.11 + pz * side * 0.08)
+    } else if dist <= 10.0 {
+        // Pure lateral circle-strafe!
+        (px * side * 0.12, pz * side * 0.12)
+    } else {
+        // Advance toward range
+        (ux * 0.12, uz * 0.12)
+    }
+}
+
+/// Official Vanilla Creeper SwellGoal: starts <= 3.0m (d2<=9), cancels ONLY when > 7.0m (d2>49)!
+pub fn creeper_next_fuse(cur_fuse: i32, target_d2: f64, has_target: bool) -> i32 {
+    if has_target && (target_d2 <= 9.0 || (cur_fuse > 0 && target_d2 <= 49.0)) {
+        cur_fuse + 1
+    } else if cur_fuse > 0 {
+        cur_fuse - 1
+    } else {
+        0
+    }
+}
+
+test "mob_brain niche behaviors: bee, sniffer, panda genetics, fox, skeleton strafe, creeper cancel" {
+    // 1. Bee flower & hive recognition
+    assert is_flower_block_name("minecraft:dandelion")
+    assert is_flower_block_name("minecraft:torchflower")
+    assert is_hive_block_name("minecraft:beehive")
+    assert !is_flower_block_name("minecraft:stone")
+
+    // 2. Sniffer digging cycle -> torchflower_seeds (1461) / pitcher_pod (1462)
+    let sb = SnifferBrain.new()
+    assert is_sniffer_diggable("minecraft:grass_block")
+    assert !is_sniffer_diggable("minecraft:stone")
+    let dropped: i32 = 0
+    for _ in 0..70 {
+        let d = sniffer_step(mut sb, true, false)
+        if d > 0 { dropped = d }
+    }
+    assert dropped == 1461
+    assert sb.cooldown > 180 && sb.cooldown <= 200
+
+    // 3. Panda Mendelian genetics (recessive brown requires both alleles!)
+    let het_brown = PandaGenes { main_gene: PANDA_BROWN, hidden_gene: PANDA_NORMAL }
+    let hom_brown = PandaGenes { main_gene: PANDA_BROWN, hidden_gene: PANDA_BROWN }
+    assert panda_phenotype(het_brown) == PANDA_NORMAL
+    assert panda_phenotype(hom_brown) == PANDA_BROWN
+    let child = panda_inherit_genes(hom_brown, hom_brown, 3u64, 5u64)
+    assert panda_phenotype(child) == PANDA_BROWN
+
+    // 4. Fox shade sleep + Villager golem timer
+    assert fox_should_sleep(6000i64, true, false)
+    assert !fox_should_sleep(18000i64, true, false)
+    assert villager_can_spawn_golem(3, 0, true, 600i64)
+    assert !villager_can_spawn_golem(3, 0, true, 100i64)
+    assert !villager_can_spawn_golem(3, 1, true, 800i64)
+
+    // 5. Skeleton strafing & backpedal
+    let (svx, svz) = skeleton_strafe_vel(6.0, 0.0, 6.0, true)
+    assert svx > -0.01 && svx < 0.01 && svz > 0.10
+    let (bvx, _) = skeleton_strafe_vel(2.0, 0.0, 2.0, true)
+    assert bvx < -0.08
+
+    // 6. Creeper exact 3m start / 7m cancel
+    assert creeper_next_fuse(0, 8.0, true) == 1
+    assert creeper_next_fuse(0, 16.0, true) == 0
+    assert creeper_next_fuse(10, 36.0, true) == 11   // 6m still swells once started!
+    assert creeper_next_fuse(10, 55.0, true) == 9    // >7m cancels back down!
+}
+
+
+// ============================================================================
+// Front F1: Complete Vanilla MC 26.4.1 Living Mob AI Suite (91 / 91 Mobs)
+// ============================================================================
+// Covers EVERY living mob in BuiltInRegistries.ENTITY_TYPE (all 91 mobs with
+// DefaultAttributes suppliers; excludes player=161, armor_stand=5, mannequin=86):
+//   Hostile / Nether / End / Boss (41):
+//     blaze(14), bogged(16), breeze(17), cave_spider(22), creaking(31),
+//     creeper(32), drowned(39), elder_guardian(41), enderman(42), endermite(43),
+//     ender_dragon(44), evoker(47), frostbite(57), ghast(59), giant(61),
+//     guardian(65), hoglin(66), husk(69), illusioner(71), magma_cube(83),
+//     parched(100), phantom(102), piglin(104), piglin_brute(105), pillager(106),
+//     ravager(114), shulker(117), silverfish(119), skeleton(120), slime(122),
+//     spider(129), stray(133), sulfur_cube(135), vex(144), vindicator(146),
+//     warden(148), witch(150), wither(151), wither_skeleton(152), zoglin(155),
+//     zombie(156), zombie_villager(159) -> 42 hostile/boss (plus zombified_piglin neutral)
+//   Neutral / Passive / Utility / Aquatic / Mounts / 26.x (49):
+//     allay(2), armadillo(4), axolotl(7), bat(10), bee(11), camel(19),
+//     camel_husk(20), cat(21), chicken(26), cod(27), copper_golem(28), cow(30),
+//     dolphin(36), donkey(37), fox(55), frog(56), glow_squid(63), goat(64),
+//     happy_ghast(60), horse(68), iron_golem(73), llama(81), mooshroom(89),
+//     mule(90), nautilus(91), ocelot(94), panda(99), parrot(101), pig(103),
+//     polar_bear(107), pufferfish(112), rabbit(113), salmon(115), sheep(116),
+//     skeleton_horse(121), sniffer(124), snow_golem(126), squid(132),
+//     strider(134), tadpole(136), trader_llama(140), tropical_fish(142),
+//     turtle(143), villager(145), wandering_trader(147), wolf(154),
+//     zombie_horse(157), zombie_nautilus(158), zombified_piglin(160)
+//   Total: 42 + 49 = 91 / 91 living mobs (0 uncovered).
+
+// ---- 13. Exact MC 26.4.1 Entity, Effect & Item Constants ----
+
+pub const EFF_SPEED: i32 = 0
+pub const EFF_SLOWNESS: i32 = 1
+pub const EFF_MINING_FATIGUE: i32 = 3
+pub const EFF_INSTANT_HEALTH: i32 = 5
+pub const EFF_INSTANT_DAMAGE: i32 = 6
+pub const EFF_REGENERATION: i32 = 9
+pub const EFF_FIRE_RESISTANCE: i32 = 11
+pub const EFF_WATER_BREATHING: i32 = 12
+pub const EFF_INVISIBILITY: i32 = 13
+pub const EFF_BLINDNESS: i32 = 14
+pub const EFF_HUNGER: i32 = 16
+pub const EFF_WEAKNESS: i32 = 17
+pub const EFF_POISON: i32 = 18
+pub const EFF_WITHER: i32 = 19
+pub const EFF_LEVITATION: i32 = 24
+pub const EFF_DOLPHINS_GRACE: i32 = 29
+pub const EFF_DARKNESS: i32 = 32
+pub const EFF_BREATH_OF_THE_NAUTILUS: i32 = 39
+pub const EFF_FREEZING: i32 = 40
+
+// Exact MC 26.4.1 projectile / spawned entity type IDs
+pub const PROJ_ARROW: i32 = 3
+pub const PROJ_BREEZE_WIND_CHARGE: i32 = 18
+pub const PROJ_DRAGON_FIREBALL: i32 = 38
+pub const PROJ_EVOKER_FANGS: i32 = 48
+pub const PROJ_LARGE_FIREBALL: i32 = 53
+pub const PROJ_ICE_BALL: i32 = 70
+pub const PROJ_LLAMA_SPIT: i32 = 82
+pub const PROJ_SPLASH_POTION: i32 = 110
+pub const PROJ_SHULKER_BULLET: i32 = 118
+pub const PROJ_SMALL_FIREBALL: i32 = 123
+pub const PROJ_SNOWBALL: i32 = 125
+pub const PROJ_TRIDENT: i32 = 141
+pub const PROJ_WITHER_SKULL: i32 = 153
+
+// Exact MC 26.4.1 item IDs (verified from BuiltInRegistries.ITEM)
+pub const ITM_GRAVEL: i32 = 104
+pub const ITM_SEAGRASS: i32 = 260
+pub const ITM_WHITE_WOOL: i32 = 262
+pub const ITM_DANDELION: i32 = 310
+pub const ITM_RED_MUSHROOM: i32 = 330
+pub const ITM_CRIMSON_FUNGUS: i32 = 332
+pub const ITM_WARPED_FUNGUS: i32 = 333
+pub const ITM_KELP: i32 = 340
+pub const ITM_BAMBOO: i32 = 352
+pub const ITM_OBSIDIAN: i32 = 406
+pub const ITM_CHEST: i32 = 416
+pub const ITM_CACTUS: i32 = 429
+pub const ITM_SOUL_SAND: i32 = 450
+pub const ITM_HAY_BLOCK: i32 = 596
+pub const ITM_DRIED_GHAST: i32 = 777
+pub const ITM_SADDLE: i32 = 972
+pub const ITM_CARROT_ON_A_STICK: i32 = 994
+pub const ITM_WARPED_FUNGUS_ON_A_STICK: i32 = 995
+pub const ITM_PHANTOM_MEMBRANE: i32 = 996
+pub const ITM_TURTLE_SCUTE: i32 = 1025
+pub const ITM_ARMADILLO_SCUTE: i32 = 1026
+pub const ITM_FLINT_AND_STEEL: i32 = 1028
+pub const ITM_BOWL: i32 = 1029
+pub const ITM_APPLE: i32 = 1030
+pub const ITM_QUARTZ: i32 = 1038
+pub const ITM_AMETHYST_SHARD: i32 = 1039
+pub const ITM_IRON_INGOT: i32 = 1041
+pub const ITM_COPPER_INGOT: i32 = 1043
+pub const ITM_GOLD_INGOT: i32 = 1045
+pub const ITM_MUSHROOM_STEW: i32 = 1084
+pub const ITM_STRING: i32 = 1085
+pub const ITM_FEATHER: i32 = 1086
+pub const ITM_WHEAT_SEEDS: i32 = 1088
+pub const ITM_WHEAT: i32 = 1089
+pub const ITM_IRON_BOOTS: i32 = 1106
+pub const ITM_GOLDEN_APPLE: i32 = 1123
+pub const ITM_ENCHANTED_GOLDEN_APPLE: i32 = 1124
+pub const ITM_BUCKET: i32 = 1151
+pub const ITM_WATER_BUCKET: i32 = 1152
+pub const ITM_SNOWBALL: i32 = 1155
+pub const ITM_LEATHER: i32 = 1157
+pub const ITM_MILK_BUCKET: i32 = 1158
+pub const ITM_SLIME_BALL: i32 = 1171
+pub const ITM_EGG: i32 = 1172
+pub const ITM_COD: i32 = 1214
+pub const ITM_SALMON: i32 = 1215
+pub const ITM_TROPICAL_FISH: i32 = 1216
+pub const ITM_PUFFERFISH: i32 = 1217
+pub const ITM_BONE: i32 = 1240
+pub const ITM_SUGAR: i32 = 1241
+pub const ITM_COOKIE: i32 = 1260
+pub const ITM_SHEARS: i32 = 1279
+pub const ITM_PUMPKIN_SEEDS: i32 = 1282
+pub const ITM_MELON_SEEDS: i32 = 1283
+pub const ITM_CHICKEN: i32 = 1286
+pub const ITM_ROTTEN_FLESH: i32 = 1288
+pub const ITM_ENDER_PEARL: i32 = 1289
+pub const ITM_POTION: i32 = 1295
+pub const ITM_SPIDER_EYE: i32 = 1296
+pub const ITM_FIRE_CHARGE: i32 = 1394
+pub const ITM_CARROT: i32 = 1403
+pub const ITM_POTATO: i32 = 1404
+pub const ITM_GOLDEN_CARROT: i32 = 1408
+pub const ITM_ENCHANTED_BOOK: i32 = 1420
+pub const ITM_NETHER_BRICK: i32 = 1421
+pub const ITM_RABBIT_FOOT: i32 = 1428
+pub const ITM_RABBIT_HIDE: i32 = 1429
+pub const ITM_BEETROOT: i32 = 1463
+pub const ITM_BEETROOT_SEEDS: i32 = 1464
+pub const ITM_SPLASH_POTION: i32 = 1467
+pub const ITM_SPECTRAL_ARROW: i32 = 1468
+pub const ITM_IRON_NUGGET: i32 = 1481
+pub const ITM_SUSPICIOUS_STEW: i32 = 1518
+pub const ITM_GOAT_HORN: i32 = 1530
+pub const ITM_SWEET_BERRIES: i32 = 1551
+pub const ITM_GLOW_BERRIES: i32 = 1552
+pub const ITM_HONEYCOMB: i32 = 1556
+pub const ITM_CRYING_OBSIDIAN: i32 = 1562
+pub const ITM_BLACKSTONE: i32 = 1563
+pub const ITM_OCHRE_FROGLIGHT: i32 = 1601
+pub const ITM_VERDANT_FROGLIGHT: i32 = 1602
+pub const ITM_PEARLESCENT_FROGLIGHT: i32 = 1603
+pub const ITM_BRUSH: i32 = 1606
+
+// Bit flags stored in MobAiState.flag_bits
+pub const MFLAG_TAMED: u32 = 1u32
+pub const MFLAG_SITTING: u32 = 2u32
+pub const MFLAG_SADDLED: u32 = 4u32
+pub const MFLAG_CHESTED: u32 = 8u32
+pub const MFLAG_SHEARED: u32 = 16u32
+pub const MFLAG_CHARGED: u32 = 32u32
+pub const MFLAG_WAXED: u32 = 64u32
+pub const MFLAG_HAS_HEART: u32 = 128u32
+pub const MFLAG_PLAY_DEAD: u32 = 256u32
+pub const MFLAG_ROOSTING: u32 = 512u32
+pub const MFLAG_SCREAMING: u32 = 1024u32
+pub const MFLAG_KILLER_BUNNY: u32 = 2048u32
+pub const MFLAG_CARRYING_EGG: u32 = 4096u32
+pub const MFLAG_CURING: u32 = 8192u32
+pub const MFLAG_ADMIRING_GOLD: u32 = 16384u32
+pub const MFLAG_INTERACTED: u32 = 32768u32
+
+// ---- 14. Exact Vanilla Loot/Behavior Lookup Helpers ----
+
+/// Official MC 26.4.1 `data/minecraft/loot_table/gameplay/piglin_bartering.json`.
+/// 19 entries, total weight = 469 (including dried_ghast = 777 weight 10).
+/// Returns `(item_id, count)`.
+pub fn piglin_barter_roll(rng: u64) -> (i32, i32) {
+    let w = (rng % 469u64).to_i32()
+    let c_rng = (rng / 469u64) ^ (rng >> 17u64)
+    if w < 5 { (ITM_ENCHANTED_BOOK, 1) }                                        // soul_speed book (w=5)
+    else if w < 13 { (ITM_IRON_BOOTS, 1) }                                      // soul_speed boots (w=8)
+    else if w < 21 { (ITM_SPLASH_POTION, 1) }                                   // splash fire_res (w=8)
+    else if w < 29 { (ITM_POTION, 1) }                                          // potion fire_res (w=8)
+    else if w < 39 { (ITM_POTION, 1) }                                          // water_bottle (w=10)
+    else if w < 49 { (ITM_IRON_NUGGET, 10 + ((c_rng % 27u64).to_i32())) }          // 10..36 (w=10)
+    else if w < 59 { (ITM_ENDER_PEARL, 2 + ((c_rng % 3u64).to_i32())) }           // 2..4 (w=10)
+    else if w < 79 { (ITM_STRING, 3 + ((c_rng % 7u64).to_i32())) }                // 3..9 (w=20)
+    else if w < 99 { (ITM_QUARTZ, 5 + ((c_rng % 8u64).to_i32())) }                // 5..12 (w=20)
+    else if w < 139 { (ITM_OBSIDIAN, 1) }                                       // 1 (w=40)
+    else if w < 179 { (ITM_CRYING_OBSIDIAN, 1 + ((c_rng % 3u64).to_i32())) }      // 1..3 (w=40)
+    else if w < 219 { (ITM_FIRE_CHARGE, 1) }                                    // 1 (w=40)
+    else if w < 259 { (ITM_LEATHER, 2 + ((c_rng % 3u64).to_i32())) }              // 2..4 (w=40)
+    else if w < 299 { (ITM_SOUL_SAND, 2 + ((c_rng % 7u64).to_i32())) }            // 2..8 (w=40)
+    else if w < 339 { (ITM_NETHER_BRICK, 2 + ((c_rng % 7u64).to_i32())) }         // 2..8 (w=40)
+    else if w < 379 { (ITM_SPECTRAL_ARROW, 6 + ((c_rng % 7u64).to_i32())) }       // 6..12 (w=40)
+    else if w < 419 { (ITM_GRAVEL, 8 + ((c_rng % 9u64).to_i32())) }               // 8..16 (w=40)
+    else if w < 459 { (ITM_BLACKSTONE, 8 + ((c_rng % 9u64).to_i32())) }           // 8..16 (w=40)
+    else { (ITM_DRIED_GHAST, 1) }                                               // 1 (w=10, MC 26.x!)
+}
+
+/// Official MC 26.4.1 `data/minecraft/loot_table/gameplay/cat_morning_gift.json`.
+/// 7 entries, total weight = 62.
+pub fn cat_morning_gift_roll(rng: u64) -> i32 {
+    let w = (rng % 62u64).to_i32()
+    if w < 10 { ITM_RABBIT_HIDE }
+    else if w < 20 { ITM_RABBIT_FOOT }
+    else if w < 30 { ITM_CHICKEN }
+    else if w < 40 { ITM_FEATHER }
+    else if w < 50 { ITM_ROTTEN_FLESH }
+    else if w < 60 { ITM_STRING }
+    else { ITM_PHANTOM_MEMBRANE }
+}
+
+/// Exact Vanilla Slime / Magma Cube death split:
+/// Returns `(child_count, child_size)`. Size <= 1 yields `(0, 0)`.
+pub fn slime_split_children(size: i32, rng: u64) -> (i32, i32) {
+    if size <= 1 { return (0, 0) }
+    let child_size = size / 2
+    let count = 2 + ((rng % 3u64).to_i32())
+    (count, child_size)
+}
+
+/// Exact Vanilla Ghast LargeFireball melee return-to-sender deflection velocity.
+pub fn ghast_deflect_fireball(look_dx: f64, look_dy: f64, look_dz: f64) -> (f64, f64, f64) {
+    let len = std.f64.sqrt(look_dx * look_dx + look_dy * look_dy + look_dz * look_dz)
+    if len < 0.0001 { return (0.0, 0.0, 1.0) }
+    (look_dx / len * 1.0, look_dy / len * 1.0, look_dz / len * 1.0)
+}
+
+/// Exact Vanilla Enderman stare check (`EnderMan.isBeingStaredBy`):
+/// Carved pumpkin prevents aggro; dot product > 1.0 - 0.025 / dist triggers aggro.
+pub fn enderman_is_stared_at(
+    player_look_x: f64, player_look_y: f64, player_look_z: f64,
+    to_mob_x: f64, to_mob_y: f64, to_mob_z: f64,
+    wearing_carved_pumpkin: bool,
+) -> bool {
+    if wearing_carved_pumpkin { return false }
+    let dist = std.f64.sqrt(to_mob_x * to_mob_x + to_mob_y * to_mob_y + to_mob_z * to_mob_z)
+    if dist < 0.05 || dist > 64.0 { return false }
+    let llen = std.f64.sqrt(player_look_x * player_look_x + player_look_y * player_look_y + player_look_z * player_look_z)
+    if llen < 0.0001 { return false }
+    let dot = (player_look_x * to_mob_x + player_look_y * to_mob_y + player_look_z * to_mob_z) / (dist * llen)
+    dot > 1.0 - (0.025 / dist)
+}
+
+/// Exact Vanilla Creaking observation check (`Creaking.checkCanMove`):
+/// Wider cone than Enderman (~60 deg FOV); carved pumpkin hides player gaze.
+pub fn creaking_is_observed(
+    player_look_x: f64, player_look_y: f64, player_look_z: f64,
+    to_mob_x: f64, to_mob_y: f64, to_mob_z: f64,
+    wearing_carved_pumpkin: bool,
+) -> bool {
+    if wearing_carved_pumpkin { return false }
+    let dist = std.f64.sqrt(to_mob_x * to_mob_x + to_mob_y * to_mob_y + to_mob_z * to_mob_z)
+    if dist < 0.05 || dist > 32.0 { return false }
+    let llen = std.f64.sqrt(player_look_x * player_look_x + player_look_y * player_look_y + player_look_z * player_look_z)
+    if llen < 0.0001 { return false }
+    let dot = (player_look_x * to_mob_x + player_look_y * to_mob_y + player_look_z * to_mob_z) / (dist * llen)
+    dot > 0.50
+}
+
+/// Exact Vanilla Creaking hurt rule: heart-bound Creaking takes 0 damage and emits trail to its heart.
+pub fn creaking_on_hurt(has_heart: bool, incoming_damage: f32) -> (f32, bool) {
+    if has_heart { (0.0f32, true) } else { (incoming_damage, false) }
+}
+
+/// Exact Vanilla Guardian / Elder Guardian spikes thorns damage (`2.0` magic damage when spikes extended).
+pub fn guardian_thorns_damage(spikes_extended: bool, difficulty: i32) -> f32 {
+    if !spikes_extended || difficulty <= 0 { 0.0f32 } else { 2.0f32 }
+}
+
+/// Exact Vanilla Shulker hurt teleport trigger (`< 50% HP` and 25% chance).
+pub fn shulker_should_teleport(hp_after: f32, max_hp: f32, rng: u64) -> bool {
+    hp_after > 0.0f32 && hp_after < max_hp * 0.5f32 && (rng % 4u64) == 0u64
+}
+
+/// Exact Vanilla Silverfish wake-friends alert when hurt by direct/magic damage.
+pub fn silverfish_on_hurt(is_direct_or_magic: bool) -> i32 {
+    if is_direct_or_magic { 20 } else { 0 }
+}
+
+/// Exact Vanilla Ravager shield-block stun (`50%` chance -> `stun_tick = 40`, followed by `20`-tick roar).
+pub fn ravager_on_shield_block(rng: u64) -> (bool, i32) {
+    if (rng & 1u64) == 0u64 { (true, 40) } else { (false, 0) }
+}
+
+/// Exact Vanilla Breeze projectile deflection (reverses incoming arrow/trident/snowball velocity).
+pub fn breeze_reflect_projectile(in_vx: f64, in_vy: f64, in_vz: f64) -> (f64, f64, f64) {
+    (-in_vx * 0.9, -in_vy * 0.5 + 0.15, -in_vz * 0.9)
+}
+
+/// Exact Vanilla Squid / Glow Squid hurt response:
+/// Returns `(ink_particle_id, flee_speed, dark_ticks_for_glow_squid)`.
+pub fn squid_on_hurt(is_glow: bool) -> (i32, f64, i32) {
+    if is_glow { (89, 1.25, 100) } else { (78, 1.25, 0) }
+}
+
+/// Exact Vanilla Pufferfish inflation state by nearest threat distance^2.
+/// Returns `(puff_stage 0..2, poison_ticks, contact_damage_i32)`.
+pub fn pufferfish_puff_state(nearest_threat_dist_sq: f64) -> (i32, i32, i32) {
+    if nearest_threat_dist_sq <= 6.25 { (2, 120, 3) }
+    else if nearest_threat_dist_sq <= 12.25 { (1, 60, 2) }
+    else { (0, 0, 0) }
+}
+
+/// Exact Vanilla Horse / Donkey / Mule / Llama taming roll.
+/// Returns `(tamed_now, new_temper)`.
+pub fn equine_tame_step(temper: i32, max_temper: i32, rng: u64) -> (bool, i32) {
+    let cap = if max_temper <= 0 { 100 } else { max_temper }
+    let roll = (rng % cap.to_u64()).to_i32()
+    if roll < temper {
+        (true, cap)
+    } else {
+        let nt = temper + 5
+        (false, if nt > cap { cap } else { nt })
+    }
+}
+
+/// Exact Vanilla Horse / Donkey / Mule jump vertical velocity from power (`0..100`) and `jump_strength`.
+pub fn equine_jump_impulse(power_0_to_100: i32, jump_strength: f64) -> f64 {
+    let p = if power_0_to_100 < 0 { 0 } else if power_0_to_100 > 100 { 100 } else { power_0_to_100 }
+    let scale = if p >= 90 { 1.0 } else { 0.4 + 0.4 * (p.to_f64()) / 90.0 }
+    jump_strength * scale
+}
+
+/// Exact MC 26.4.1 AbstractNautilus dash impulse (`1.2` in water, `0.5` on land, `40`-tick cooldown).
+pub const NAUTILUS_DASH_COOLDOWN: i32 = 40
+
+pub fn nautilus_dash_impulse(yaw_deg: f64, pitch_deg: f64, in_water: bool) -> (f64, f64, f64) {
+    let yaw_rad = yaw_deg * 0.017453292519943295
+    let pitch_rad = pitch_deg * 0.017453292519943295
+    let cp = std.f64.cos(pitch_rad)
+    let mag = if in_water { 1.2 } else { 0.5 }
+    (-std.f64.sin(yaw_rad) * cp * mag, -std.f64.sin(pitch_rad) * mag, std.f64.cos(yaw_rad) * cp * mag)
+}
+
+/// Exact Vanilla Frog biome variant (`0=TEMPERATE`, `1=WARM`, `2=COLD`) and Froglight item ID.
+pub fn frog_variant_for_biome(biome_temp: f64) -> i32 {
+    if biome_temp >= 1.5 { 1 }
+    else if biome_temp <= 0.15 { 2 }
+    else { 0 }
+}
+
+pub fn frog_froglight_for_variant(variant: i32) -> i32 {
+    if variant == 1 { ITM_PEARLESCENT_FROGLIGHT }
+    else if variant == 2 { ITM_VERDANT_FROGLIGHT }
+    else { ITM_OCHRE_FROGLIGHT }
+}
+
+/// Exact MC 26.4.1 Copper Golem oxidation step (`0=UNAFFECTED -> 1=EXPOSED -> 2=WEATHERED -> 3=OXIDIZED -> statue`).
+/// Returns `(next_stage, became_statue)`.
+pub fn copper_golem_next_weather(stage: i32, is_waxed: bool, oxid_ticks: i32) -> (i32, bool) {
+    if is_waxed || oxid_ticks < 24000 { return (stage, false) }
+    if stage < 3 { (stage + 1, false) } else { (3, true) }
+}
+
+/// Exact Vanilla Witch self-drink potion selection (`Witch.aiStep`).
+/// Returns `EFF_*` ID or `-1` if no drink needed.
+pub fn witch_select_drink_potion(
+    in_water: bool,
+    on_fire: bool,
+    hp_ratio: f64,
+    target_dist_sq: f64,
+    has_speed: bool,
+    rng: u64,
+) -> i32 {
+    if in_water && (rng % 100u64) < 15u64 { return EFF_WATER_BREATHING }
+    if on_fire && (rng % 100u64) < 15u64 { return EFF_FIRE_RESISTANCE }
+    if hp_ratio < 1.0 && (rng % 100u64) < 5u64 { return EFF_INSTANT_HEALTH }
+    if !has_speed && target_dist_sq > 121.0 && (rng % 100u64) < 50u64 { return EFF_SPEED }
+    -1
+}
+
+/// Exact Vanilla Witch offensive splash potion selection (`Witch.performRangedAttack`).
+/// Returns `EFF_*` ID.
+pub fn witch_select_throw_potion(
+    target_dist_sq: f64,
+    target_hp: f32,
+    target_has_poison: bool,
+    target_has_weakness: bool,
+    rng: u64,
+) -> i32 {
+    if target_dist_sq >= 64.0 && !target_has_poison { return EFF_SLOWNESS }
+    if target_hp >= 8.0f32 && !target_has_poison { return EFF_POISON }
+    if target_dist_sq <= 9.0 && !target_has_weakness && (rng % 4u64) == 0u64 { return EFF_WEAKNESS }
+    EFF_INSTANT_DAMAGE
+}
+
+/// Exact Vanilla Zombified Piglin pack alert (`400..800` ticks anger duration).
+pub fn zombified_piglin_anger_duration(rng: u64) -> i32 {
+    400 + ((rng % 401u64).to_i32())
+}
+
+/// Exact Vanilla Iron Golem attack damage (`7..21` HP) + upward fling (`0.4`).
+pub fn iron_golem_attack_damage(rng: u64) -> (f32, f64) {
+    let dmg = 7.0f32 + ((rng % 15u64).to_f32())
+    (dmg, 0.4)
+}
+
+pub fn snow_golem_takes_heat_damage(biome_temp: f64, in_rain_or_water: bool) -> bool {
+    in_rain_or_water || biome_temp > 1.0
+}
+
+pub fn strider_is_shivering(in_lava: bool) -> bool {
+    !in_lava
+}
+
+pub fn strider_takes_water_damage(in_water: bool, in_rain: bool) -> bool {
+    in_water || in_rain
+}
+
+/// Exact Vanilla Armadillo roll-up state machine (`0=IDLE, 1=ROLLING, 2=SCARED, 3=UNROLLING`).
+pub fn armadillo_roll_state(is_threatened: bool, hurt_recently: bool, current_state: i32, timer: i32) -> (i32, i32) {
+    if is_threatened || hurt_recently {
+        if current_state == 0 || current_state == 3 { (1, 10) }
+        else if current_state == 1 && timer <= 1 { (2, 80) }
+        else { (2, 80) }
+    } else if current_state == 2 {
+        if timer <= 1 { (3, 15) } else { (2, timer - 1) }
+    } else if current_state == 3 {
+        if timer <= 1 { (0, 0) } else { (3, timer - 1) }
+    } else if current_state == 1 {
+        if timer <= 1 { (2, 60) } else { (1, timer - 1) }
+    } else {
+        (0, 0)
+    }
+}
+
+/// Exact Vanilla Dolphin's Grace aura check (`<= 10.0m` swimming player -> `EFF_DOLPHINS_GRACE` 100t).
+pub fn dolphin_grant_grace(player_swimming: bool, dist_sq: f64) -> bool {
+    player_swimming && dist_sq <= 100.0
+}
+
+/// Exact Vanilla Goat ram trigger (`4.0..8.0m`, screaming goats ram 5x more frequently).
+pub fn goat_should_ram(cooldown: i32, target_dist_sq: f64) -> bool {
+    cooldown <= 0 && target_dist_sq >= 16.0 && target_dist_sq <= 64.0
+}
+
+/// Exact Vanilla Allay seek priority: `1=deliver_noteblock`, `2=deliver_owner`, `3=follow_owner`, `0=wander`.
+pub fn allay_item_seek(has_held_item: bool, note_block_dist_sq: f64, owner_dist_sq: f64) -> i32 {
+    if has_held_item && note_block_dist_sq >= 0.0 && note_block_dist_sq <= 1024.0 { return 1 }
+    if has_held_item && owner_dist_sq >= 0.0 && owner_dist_sq <= 1024.0 { return 2 }
+    if owner_dist_sq > 36.0 && owner_dist_sq <= 4096.0 { return 3 }
+    0
+}
+
+/// Exact Vanilla Wither half-health armor phase (`<= 50% HP` -> arrow-immune & melee charge).
+pub fn wither_is_armored(hp: f32, max_hp: f32) -> bool {
+    hp <= max_hp * 0.5f32
+}
+
+/// Exact Vanilla Ender Dragon phase state machine:
+/// `0=HOLDING_PATTERN, 1=STRAFE_PLAYER, 2=LANDING_APPROACH, 3=LANDING, 4=SITTING_FLAMING, 5=SITTING_SCANNING, 6=TAKEOFF, 7=CHARGING_PLAYER`.
+pub fn ender_dragon_phase_step(phase: i32, phase_timer: i32, crystals_alive: i32, dist_to_portal_sq: f64) -> (i32, i32) {
+    let t = phase_timer + 1
+    if phase == 0 {
+        let perch_threshold = 200 + crystals_alive * 40
+        if t >= perch_threshold { (2, 0) }
+        else if t > 0 && (t % 120) == 0 { (1, 0) }
+        else { (0, t) }
+    } else if phase == 1 {
+        if t >= 60 { (0, 0) } else { (1, t) }
+    } else if phase == 2 {
+        if dist_to_portal_sq <= 64.0 || t >= 120 { (3, 0) } else { (2, t) }
+    } else if phase == 3 {
+        if dist_to_portal_sq <= 9.0 || t >= 60 { (4, 0) } else { (3, t) }
+    } else if phase == 4 {
+        if t >= 100 { (5, 0) } else { (4, t) }
+    } else if phase == 5 {
+        if t >= 60 { (6, 0) } else { (5, t) }
+    } else if phase == 6 {
+        if t >= 40 { (0, 0) } else { (6, t) }
+    } else if phase == 7 {
+        if t >= 80 { (0, 0) } else { (7, t) }
+    } else {
+        (0, 0)
+    }
+}
+
+/// Exact Vanilla Zombie Villager curing countdown (`3600..6000` ticks, sped up by iron bars & beds).
+/// Returns `(finished_curing, remaining_ticks)`.
+pub fn zombie_villager_cure_step(remaining_ticks: i32, nearby_beds_or_bars: i32, rng: u64) -> (bool, i32) {
+    let boost = if nearby_beds_or_bars > 14 { 14 } else if nearby_beds_or_bars < 0 { 0 } else { nearby_beds_or_bars }
+    let step = if (rng % 100u64) < (boost.to_u64()) { 2 } else { 1 }
+    let rem = remaining_ticks - step
+    if rem <= 0 { (true, 0) } else { (false, rem) }
+}
+
+// ---- 15. Complete 91-Mob Profile Table (`1..=91`, 0 for non-mobs) ----
+
+/// Returns a unique `1..=91` AI profile ID for EVERY official MC 26.4.1 living mob
+/// (`0` for non-living entities such as player=161, armor_stand=5, mannequin=86, projectiles).
+pub fn mob_ai_profile_id(kind: i32) -> i32 {
+    if kind == 2 { 1 }         // allay
+    else if kind == 4 { 2 }    // armadillo
+    else if kind == 7 { 3 }    // axolotl
+    else if kind == 10 { 4 }   // bat
+    else if kind == 11 { 5 }   // bee
+    else if kind == 14 { 6 }   // blaze
+    else if kind == 16 { 7 }   // bogged
+    else if kind == 17 { 8 }   // breeze
+    else if kind == 19 { 9 }   // camel
+    else if kind == 20 { 10 }  // camel_husk
+    else if kind == 21 { 11 }  // cat
+    else if kind == 22 { 12 }  // cave_spider
+    else if kind == 26 { 13 }  // chicken
+    else if kind == 27 { 14 }  // cod
+    else if kind == 28 { 15 }  // copper_golem
+    else if kind == 30 { 16 }  // cow
+    else if kind == 31 { 17 }  // creaking
+    else if kind == 32 { 18 }  // creeper
+    else if kind == 36 { 19 }  // dolphin
+    else if kind == 37 { 20 }  // donkey
+    else if kind == 39 { 21 }  // drowned
+    else if kind == 41 { 22 }  // elder_guardian
+    else if kind == 42 { 23 }  // enderman
+    else if kind == 43 { 24 }  // endermite
+    else if kind == 44 { 25 }  // ender_dragon
+    else if kind == 47 { 26 }  // evoker
+    else if kind == 55 { 27 }  // fox
+    else if kind == 56 { 28 }  // frog
+    else if kind == 57 { 29 }  // frostbite
+    else if kind == 59 { 30 }  // ghast
+    else if kind == 60 { 31 }  // happy_ghast
+    else if kind == 61 { 32 }  // giant
+    else if kind == 63 { 33 }  // glow_squid
+    else if kind == 64 { 34 }  // goat
+    else if kind == 65 { 35 }  // guardian
+    else if kind == 66 { 36 }  // hoglin
+    else if kind == 68 { 37 }  // horse
+    else if kind == 69 { 38 }  // husk
+    else if kind == 71 { 39 }  // illusioner
+    else if kind == 73 { 40 }  // iron_golem
+    else if kind == 81 { 41 }  // llama
+    else if kind == 83 { 42 }  // magma_cube
+    else if kind == 89 { 43 }  // mooshroom
+    else if kind == 90 { 44 }  // mule
+    else if kind == 91 { 45 }  // nautilus
+    else if kind == 94 { 46 }  // ocelot
+    else if kind == 99 { 47 }  // panda
+    else if kind == 100 { 48 } // parched
+    else if kind == 101 { 49 } // parrot
+    else if kind == 102 { 50 } // phantom
+    else if kind == 103 { 51 } // pig
+    else if kind == 104 { 52 } // piglin
+    else if kind == 105 { 53 } // piglin_brute
+    else if kind == 106 { 54 } // pillager
+    else if kind == 107 { 55 } // polar_bear
+    else if kind == 112 { 56 } // pufferfish
+    else if kind == 113 { 57 } // rabbit
+    else if kind == 114 { 58 } // ravager
+    else if kind == 115 { 59 } // salmon
+    else if kind == 116 { 60 } // sheep
+    else if kind == 117 { 61 } // shulker
+    else if kind == 119 { 62 } // silverfish
+    else if kind == 120 { 63 } // skeleton
+    else if kind == 121 { 64 } // skeleton_horse
+    else if kind == 122 { 65 } // slime
+    else if kind == 124 { 66 } // sniffer
+    else if kind == 126 { 67 } // snow_golem
+    else if kind == 129 { 68 } // spider
+    else if kind == 132 { 69 } // squid
+    else if kind == 133 { 70 } // stray
+    else if kind == 134 { 71 } // strider
+    else if kind == 135 { 72 } // sulfur_cube
+    else if kind == 136 { 73 } // tadpole
+    else if kind == 140 { 74 } // trader_llama
+    else if kind == 142 { 75 } // tropical_fish
+    else if kind == 143 { 76 } // turtle
+    else if kind == 144 { 77 } // vex
+    else if kind == 145 { 78 } // villager
+    else if kind == 146 { 79 } // vindicator
+    else if kind == 147 { 80 } // wandering_trader
+    else if kind == 148 { 81 } // warden
+    else if kind == 150 { 82 } // witch
+    else if kind == 151 { 83 } // wither
+    else if kind == 152 { 84 } // wither_skeleton
+    else if kind == 154 { 85 } // wolf
+    else if kind == 155 { 86 } // zoglin
+    else if kind == 156 { 87 } // zombie
+    else if kind == 157 { 88 } // zombie_horse
+    else if kind == 158 { 89 } // zombie_nautilus
+    else if kind == 159 { 90 } // zombie_villager
+    else if kind == 160 { 91 } // zombified_piglin
+    else { 0 }
+}
+
+// ---- 16. Unified Per-Mob AI State, Tick Input & Action Contracts ----
+
+pub struct MobAiState {
+    pub phase: i32,
+    pub timer: i32,
+    pub cooldown: i32,
+    pub sub_timer: i32,
+    pub anger_ticks: i32,
+    pub target_eid: i32,
+    pub owner_eid: i32,
+    pub variant: i32,
+    pub size: i32,
+    pub temper: i32,
+    pub carried_item: i32,
+    pub weather_stage: i32,
+    pub convert_ticks: i32,
+    pub fuse_ticks: i32,
+    pub home_x: i32,
+    pub home_y: i32,
+    pub home_z: i32,
+    pub flag_bits: u32,
+}
+
+pub fn MobAiState.new() -> MobAiState {
+    MobAiState {
+        phase: 0,
+        timer: 0,
+        cooldown: 0,
+        sub_timer: 0,
+        anger_ticks: 0,
+        target_eid: -1,
+        owner_eid: -1,
+        variant: 0,
+        size: 1,
+        temper: 0,
+        carried_item: 0,
+        weather_stage: 0,
+        convert_ticks: 0,
+        fuse_ticks: 0,
+        home_x: 0,
+        home_y: 64,
+        home_z: 0,
+        flag_bits: 0u32,
+    }
+}
+
+pub struct MobTickInput {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub on_ground: bool,
+    pub in_water: bool,
+    pub in_rain: bool,
+    pub in_lava: bool,
+    pub in_powder_snow: bool,
+    pub dim_id: i32,
+    pub sky_exposed: bool,
+    pub time_of_day: i64,
+    pub difficulty: i32,
+    pub biome_temp: f64,
+    pub has_player: bool,
+    pub player_eid: i32,
+    pub player_dx: f64,
+    pub player_dy: f64,
+    pub player_dz: f64,
+    pub player_dist_sq: f64,
+    pub player_sneaking: bool,
+    pub player_swimming: bool,
+    pub player_wearing_gold: bool,
+    pub player_looking_at_mob: bool,
+    pub player_held_item: i32,
+    pub has_rider: bool,
+    pub rider_is_mob: bool,
+    pub near_villager: bool,
+    pub near_slime_or_magma: bool,
+    pub near_warped_fungus: bool,
+    pub near_soul_fire: bool,
+    pub near_creaking_heart: bool,
+    pub near_iron_bars_or_bed: i32,
+    pub is_baby: bool,
+    pub rng: u64,
+}
+
+pub fn MobTickInput.default() -> MobTickInput {
+    MobTickInput {
+        x: 0.0,
+        y: 64.0,
+        z: 0.0,
+        hp: 20.0f32,
+        max_hp: 20.0f32,
+        on_ground: true,
+        in_water: false,
+        in_rain: false,
+        in_lava: false,
+        in_powder_snow: false,
+        dim_id: 0,
+        sky_exposed: true,
+        time_of_day: 6000i64,
+        difficulty: 2,
+        biome_temp: 0.8,
+        has_player: false,
+        player_eid: -1,
+        player_dx: 0.0,
+        player_dy: 0.0,
+        player_dz: 0.0,
+        player_dist_sq: 10000.0,
+        player_sneaking: false,
+        player_swimming: false,
+        player_wearing_gold: false,
+        player_looking_at_mob: false,
+        player_held_item: 0,
+        has_rider: false,
+        rider_is_mob: false,
+        near_villager: false,
+        near_slime_or_magma: false,
+        near_warped_fungus: false,
+        near_soul_fire: false,
+        near_creaking_heart: false,
+        near_iron_bars_or_bed: 0,
+        is_baby: false,
+        rng: 1u64,
+    }
+}
+
+pub struct MobAction {
+    pub has_move: bool,
+    pub move_vx: f64,
+    pub move_vy: f64,
+    pub move_vz: f64,
+    pub melee_damage: f32,
+    pub melee_knockback: f64,
+    pub melee_set_fire_sec: i32,
+    pub proj_kind: i32,
+    pub proj_count: i32,
+    pub proj_speed: f64,
+    pub proj_effect_id: i32,
+    pub proj_effect_ticks: i32,
+    pub proj_effect_amp: i32,
+    pub apply_target_effect: i32,
+    pub apply_target_effect_ticks: i32,
+    pub apply_target_effect_amp: i32,
+    pub apply_self_effect: i32,
+    pub apply_self_effect_ticks: i32,
+    pub apply_self_effect_amp: i32,
+    pub heal_self: f32,
+    pub self_damage: f32,
+    pub teleport_radius: f64,
+    pub explode_power: f32,
+    pub explode_fire: bool,
+    pub spawn_entity_kind: i32,
+    pub spawn_entity_count: i32,
+    pub convert_to_kind: i32,
+    pub drop_item_id: i32,
+    pub drop_item_count: i32,
+    pub particle_id: i32,
+    pub toggle_redstone: bool,
+    pub disable_target_shield: bool,
+    pub clear_target: bool,
+    pub despawn_self: bool,
+    pub carry_block_action: i32,
+    pub lay_egg_or_breed: bool,
+    pub summon_golem: bool,
+}
+
+pub fn MobAction.none() -> MobAction {
+    MobAction {
+        has_move: false,
+        move_vx: 0.0,
+        move_vy: 0.0,
+        move_vz: 0.0,
+        melee_damage: 0.0f32,
+        melee_knockback: 0.0,
+        melee_set_fire_sec: 0,
+        proj_kind: 0,
+        proj_count: 0,
+        proj_speed: 0.0,
+        proj_effect_id: -1,
+        proj_effect_ticks: 0,
+        proj_effect_amp: 0,
+        apply_target_effect: -1,
+        apply_target_effect_ticks: 0,
+        apply_target_effect_amp: 0,
+        apply_self_effect: -1,
+        apply_self_effect_ticks: 0,
+        apply_self_effect_amp: 0,
+        heal_self: 0.0f32,
+        self_damage: 0.0f32,
+        teleport_radius: 0.0,
+        explode_power: 0.0f32,
+        explode_fire: false,
+        spawn_entity_kind: 0,
+        spawn_entity_count: 0,
+        convert_to_kind: 0,
+        drop_item_id: 0,
+        drop_item_count: 0,
+        particle_id: -1,
+        toggle_redstone: false,
+        disable_target_shield: false,
+        clear_target: false,
+        despawn_self: false,
+        carry_block_action: 0,
+        lay_egg_or_breed: false,
+        summon_golem: false,
+    }
+}
+
+pub struct MobInteractResult {
+    pub handled: bool,
+    pub consume_item: bool,
+    pub give_item_id: i32,
+    pub give_item_count: i32,
+    pub heal_amount: f32,
+    pub tame_success: bool,
+    pub toggle_sit: bool,
+    pub mount_player: bool,
+    pub open_inventory: bool,
+    pub breed_hearts: bool,
+    pub shear_success: bool,
+    pub bucket_entity: bool,
+    pub ignite_fuse: bool,
+    pub apply_player_effect: i32,
+    pub apply_player_effect_ticks: i32,
+    pub particle_id: i32,
+}
+
+pub fn MobInteractResult.none() -> MobInteractResult {
+    MobInteractResult {
+        handled: false,
+        consume_item: false,
+        give_item_id: 0,
+        give_item_count: 0,
+        heal_amount: 0.0f32,
+        tame_success: false,
+        toggle_sit: false,
+        mount_player: false,
+        open_inventory: false,
+        breed_hearts: false,
+        shear_success: false,
+        bucket_entity: false,
+        ignite_fuse: false,
+        apply_player_effect: -1,
+        apply_player_effect_ticks: 0,
+        particle_id: -1,
+    }
+}
+
+// Internal movement vector helpers
+fn steer_xz(dx: f64, dz: f64, speed: f64) -> (f64, f64) {
+    let d = std.f64.sqrt(dx * dx + dz * dz)
+    if d < 0.001 { return (0.0, 0.0) }
+    (dx / d * speed, dz / d * speed)
+}
+
+fn steer_3d(dx: f64, dy: f64, dz: f64, speed: f64) -> (f64, f64, f64) {
+    let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if d < 0.001 { return (0.0, 0.0, 0.0) }
+    (dx / d * speed, dy / d * speed, dz / d * speed)
+}
+
+fn clear_flag(bits: u32, flag: u32) -> u32 {
+    bits & (0xFFFFFFFFu32 ^ flag)
+}
+
+fn is_daytime(time_of_day: i64) -> bool {
+    let tod = time_of_day % 24000i64
+    tod >= 0i64 && tod < 12542i64
+}
+
+fn diff_damage(base_normal: f32, difficulty: i32) -> f32 {
+    if difficulty <= 0 { 0.0f32 }
+    else if difficulty == 1 { base_normal * 0.5f32 + 1.0f32 }
+    else if difficulty >= 3 { base_normal * 1.5f32 }
+    else { base_normal }
+}
+
+// ---- 17. Hostile, Nether, End & Boss Mob Tick Brains ----
+
+fn tick_hostile_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobAction {
+    let act = MobAction.none()
+    if st.cooldown > 0 { st.cooldown -= 1 }
+    if st.sub_timer > 0 { st.sub_timer -= 1 }
+    if st.anger_ticks > 0 { st.anger_ticks -= 1 }
+    st.timer += 1
+
+    // 1. Enderman (42): stare aggro, water/rain damage + 32m teleport, block carry/place
+    if kind == 42 {
+        if inp.in_water || inp.in_rain {
+            act.self_damage = 1.0f32
+            act.teleport_radius = 32.0
+            act.clear_target = true
+            return act
+        }
+        if inp.has_player && inp.player_looking_at_mob && inp.player_dist_sq <= 4096.0 {
+            st.anger_ticks = 600
+            st.target_eid = inp.player_eid
+        }
+        if st.anger_ticks > 0 && inp.has_player {
+            if inp.player_dist_sq > 256.0 && st.cooldown <= 0 {
+                act.teleport_radius = 16.0
+                st.cooldown = 40
+            } else {
+                let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.34)
+                act.has_move = true; act.move_vx = vx; act.move_vz = vz
+                if inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+                    act.melee_damage = diff_damage(7.0f32, inp.difficulty)
+                    st.cooldown = 20
+                }
+            }
+        } else if (st.timer % 200) == 0 {
+            if st.carried_item == 0 && (inp.rng % 5u64) == 0u64 { act.carry_block_action = 1 }
+            else if st.carried_item != 0 && (inp.rng % 5u64) == 0u64 { act.carry_block_action = 2 }
+        }
+        return act
+    }
+
+    // 2. Blaze (14): hover/ascend, 3-fireball volley (6t apart, 100t recharge), water damage
+    if kind == 14 {
+        if inp.in_water || inp.in_rain { act.self_damage = 1.0f32 }
+        if inp.has_player && inp.player_dist_sq <= 2304.0 {
+            let vy = if inp.player_dy > -1.0 { 0.16 } else { -0.04 }
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.14)
+            act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
+            if inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(6.0f32, inp.difficulty)
+                act.melee_set_fire_sec = 5
+                st.cooldown = 20
+            } else if st.cooldown <= 0 {
+                if st.phase == 0 {
+                    st.phase = 3
+                    st.sub_timer = 6
+                    act.particle_id = 35 // flame charge
+                } else if st.sub_timer <= 0 {
+                    act.proj_kind = PROJ_SMALL_FIREBALL
+                    act.proj_count = 1
+                    act.proj_speed = 0.9
+                    st.phase -= 1
+                    if st.phase <= 0 { st.cooldown = 100 } else { st.sub_timer = 6 }
+                }
+            }
+        }
+        return act
+    }
+
+    // 3. Ghast (59): altitude float, 64m sight, 20t fireball charge + LargeFireball
+    if kind == 59 {
+        if inp.has_player && inp.player_dist_sq <= 4096.0 {
+            let hover_y = if inp.player_dy < -6.0 { -0.06 } else if inp.player_dy > -2.0 { 0.08 } else { 0.0 }
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, if inp.player_dist_sq < 256.0 { -0.08 } else { 0.06 })
+            act.has_move = true; act.move_vx = vx; act.move_vy = hover_y; act.move_vz = vz
+            st.phase += 1
+            if st.phase >= 20 && st.cooldown <= 0 {
+                act.proj_kind = PROJ_LARGE_FIREBALL
+                act.proj_count = 1
+                act.proj_speed = 1.0
+                st.phase = 0
+                st.cooldown = 60
+            }
+        } else {
+            st.phase = 0
+        }
+        return act
+    }
+
+    // 4. Slime (122) & Magma Cube (83): periodic hop + contact damage
+    if kind == 122 || kind == 83 {
+        let sz = if st.size <= 0 { 1 } else { st.size }
+        if inp.on_ground && st.cooldown <= 0 {
+            let (vx, vz) = if inp.has_player && inp.player_dist_sq <= 256.0 {
+                steer_xz(inp.player_dx, inp.player_dz, 0.22 + (sz.to_f64()) * 0.04)
+            } else {
+                (0.0f64, 0.0f64)
+            }
+            act.has_move = true
+            act.move_vx = vx
+            act.move_vy = if kind == 83 { 0.42 + (sz.to_f64()) * 0.1 } else { 0.42 }
+            act.move_vz = vz
+            st.cooldown = if kind == 83 { 15 } else { 20 }
+        }
+        let reach = (0.6 + (sz.to_f64()) * 0.52)
+        if inp.has_player && inp.player_dist_sq <= reach * reach && (kind == 83 || sz > 1) && st.sub_timer <= 0 {
+            let base = if kind == 83 { (sz + 2).to_f32() } else { sz.to_f32() }
+            act.melee_damage = diff_damage(base, inp.difficulty)
+            st.sub_timer = 15
+        }
+        return act
+    }
+
+    // 5. Sulfur Cube (135 — MC 26.4.1): slime hop + ignitable fuse explosion!
+    if kind == 135 {
+        if st.fuse_ticks > 0 {
+            st.fuse_ticks -= 1
+            act.particle_id = 35
+            if st.fuse_ticks <= 0 {
+                act.explode_power = 2.5f32
+                act.explode_fire = true
+                act.despawn_self = true
+                return act
+            }
+        }
+        if inp.on_ground && st.cooldown <= 0 {
+            let (vx, vz) = if inp.has_player && inp.player_dist_sq <= 256.0 {
+                steer_xz(inp.player_dx, inp.player_dz, 0.24)
+            } else { (0.0f64, 0.0f64) }
+            act.has_move = true; act.move_vx = vx; act.move_vy = 0.44; act.move_vz = vz
+            st.cooldown = 18
+        }
+        return act
+    }
+
+    // 6. Witch (150): defensive self-potions + offensive splash potions
+    if kind == 150 {
+        let hp_ratio = if inp.max_hp > 0.0f32 { (inp.hp.to_f64()) / (inp.max_hp.to_f64()) } else { 1.0 }
+        if st.sub_timer <= 0 {
+            let drink = witch_select_drink_potion(inp.in_water, false, hp_ratio, inp.player_dist_sq, false, inp.rng)
+            if drink >= 0 {
+                act.apply_self_effect = drink
+                act.apply_self_effect_ticks = if drink == EFF_INSTANT_HEALTH { 1 } else { 600 }
+                if drink == EFF_INSTANT_HEALTH { act.heal_self = 4.0f32 }
+                st.sub_timer = 32
+                return act
+            }
+        }
+        if inp.has_player && inp.player_dist_sq <= 256.0 && st.cooldown <= 0 {
+            let eff = witch_select_throw_potion(inp.player_dist_sq, 20.0f32, false, false, inp.rng)
+            act.proj_kind = PROJ_SPLASH_POTION
+            act.proj_count = 1
+            act.proj_speed = 0.75
+            act.proj_effect_id = eff
+            act.proj_effect_ticks = if eff == EFF_INSTANT_DAMAGE { 1 } else { 300 }
+            st.cooldown = 60
+        }
+        return act
+    }
+
+    // 7. Evoker (47): fang lines/rings (< 16m), summon 3 Vexes, flee < 8m
+    if kind == 47 {
+        if inp.has_player && inp.player_dist_sq <= 576.0 {
+            if inp.player_dist_sq < 64.0 {
+                let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.28)
+                act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            }
+            if st.cooldown <= 0 {
+                if (st.phase & 1) == 0 {
+                    act.proj_kind = PROJ_EVOKER_FANGS
+                    act.proj_count = if inp.player_dist_sq <= 9.0 { 8 } else { 16 }
+                    act.proj_speed = 0.0
+                    st.cooldown = 100
+                } else {
+                    act.spawn_entity_kind = 144 // vex
+                    act.spawn_entity_count = 3
+                    st.cooldown = 340
+                }
+                st.phase += 1
+            }
+        }
+        return act
+    }
+
+    // 8. Vex (144): noclip phase-swoop + limited lifespan (`600..2160`t)
+    if kind == 144 {
+        if inp.has_player && inp.player_dist_sq <= 400.0 {
+            let (vx, vy, vz) = steer_3d(inp.player_dx, inp.player_dy + 0.5, inp.player_dz, 0.36)
+            act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
+            if inp.player_dist_sq <= 3.0 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(9.0f32, inp.difficulty)
+                st.cooldown = 20
+            }
+        }
+        if st.timer > 1800 && (st.timer % 20) == 0 { act.self_damage = 1.0f32 }
+        return act
+    }
+
+    // 9. Vindicator (146): fast axe charge + shield disable
+    if kind == 146 {
+        if inp.has_player && inp.player_dist_sq <= 400.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.35)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 4.5 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(13.0f32, inp.difficulty)
+                act.disable_target_shield = true
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 10. Pillager (106): crossbow charge (25t) + arrow shot + strafe
+    if kind == 106 {
+        if inp.has_player && inp.player_dist_sq <= 576.0 {
+            let (svx, svz) = skeleton_strafe_vel(inp.player_dx, inp.player_dz, std.f64.sqrt(inp.player_dist_sq), (st.timer / 40) % 2 == 0)
+            act.has_move = true; act.move_vx = svx; act.move_vz = svz
+            if st.cooldown <= 0 {
+                act.proj_kind = PROJ_ARROW
+                act.proj_count = 1
+                act.proj_speed = 1.6
+                st.cooldown = 45
+            }
+        }
+        return act
+    }
+
+    // 11. Ravager (114): heavy charge + stun -> roar knockback
+    if kind == 114 {
+        if st.sub_timer > 0 {
+            // Stunned: roar when stun ends
+            if st.sub_timer == 1 {
+                act.melee_damage = 6.0f32
+                act.melee_knockback = 2.5
+                act.particle_id = 28 // cloud roar
+            }
+            return act
+        }
+        if inp.has_player && inp.player_dist_sq <= 1024.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 7.5 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(12.0f32, inp.difficulty)
+                act.melee_knockback = 1.6
+                st.cooldown = 25
+            }
+        }
+        return act
+    }
+
+    // 12. Illusioner (71): blindness spell + invisibility + bow
+    if kind == 71 {
+        if inp.has_player && inp.player_dist_sq <= 400.0 {
+            if st.sub_timer <= 0 {
+                act.apply_target_effect = EFF_BLINDNESS
+                act.apply_target_effect_ticks = 400
+                act.apply_self_effect = EFF_INVISIBILITY
+                act.apply_self_effect_ticks = 1200
+                st.sub_timer = 180
+            } else if st.cooldown <= 0 {
+                act.proj_kind = PROJ_ARROW
+                act.proj_count = 1
+                act.proj_speed = 1.6
+                st.cooldown = 30
+            }
+        }
+        return act
+    }
+
+    // 13. Guardian (65) & Elder Guardian (41): 80t laser charge + Elder Mining Fatigue III aura
+    if kind == 65 || kind == 41 {
+        if kind == 41 && inp.has_player && inp.player_dist_sq <= 2500.0 && (st.timer % 1200) == 1 {
+            act.apply_target_effect = EFF_MINING_FATIGUE
+            act.apply_target_effect_ticks = 6000
+            act.apply_target_effect_amp = 2
+        }
+        if inp.has_player && inp.player_dist_sq <= 225.0 {
+            st.phase += 1
+            let charge_ticks = if kind == 41 { 60 } else { 80 }
+            if st.phase >= charge_ticks {
+                act.melee_damage = diff_damage(if kind == 41 { 8.0f32 } else { 6.0f32 }, inp.difficulty)
+                st.phase = 0
+                st.cooldown = 40
+            }
+        } else {
+            st.phase = 0
+        }
+        return act
+    }
+
+    // 14. Shulker (117): peek cycle + homing ShulkerBullet (Levitation 200t)
+    if kind == 117 {
+        if inp.has_player && inp.player_dist_sq <= 256.0 {
+            st.phase = 100 // peek open
+            if st.cooldown <= 0 {
+                act.proj_kind = PROJ_SHULKER_BULLET
+                act.proj_count = 1
+                act.proj_speed = 0.45
+                act.proj_effect_id = EFF_LEVITATION
+                act.proj_effect_ticks = 200
+                st.cooldown = 40 + ((inp.rng % 60u64).to_i32())
+            }
+        } else {
+            st.phase = 0
+        }
+        return act
+    }
+
+    // 15. Silverfish (119) & Endermite (43): fast swarm melee
+    if kind == 119 || kind == 43 {
+        if inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.28)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 2.5 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(if kind == 43 { 2.0f32 } else { 1.0f32 }, inp.difficulty)
+                st.cooldown = 16
+            }
+        }
+        if kind == 43 && st.timer >= 2400 { act.despawn_self = true }
+        return act
+    }
+
+    // 16. Phantom (102): circle high then swoop dive (reuses phantom_swoop_vel!)
+    if kind == 102 {
+        if inp.has_player && inp.player_dist_sq <= 4096.0 {
+            if st.phase == 0 && st.cooldown <= 0 { st.phase = 1 }
+            if st.phase == 1 {
+                let (vx, vy, vz) = phantom_swoop_vel(inp.x, inp.y, inp.z, inp.x + inp.player_dx, inp.y + inp.player_dy + 1.0, inp.z + inp.player_dz, true)
+                act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
+                if inp.player_dist_sq <= 4.0 {
+                    act.melee_damage = diff_damage(6.0f32, inp.difficulty)
+                    st.phase = 0
+                    st.cooldown = 140
+                }
+            } else {
+                let ang = (st.timer.to_f64()) * 0.08
+                act.has_move = true
+                act.move_vx = std.f64.cos(ang) * 0.30
+                act.move_vy = if inp.player_dy > -12.0 { 0.14 } else { 0.0 }
+                act.move_vz = std.f64.sin(ang) * 0.30
+            }
+        }
+        return act
+    }
+
+    // 17. Frostbite (57 — MC 26.4.1): ice_ball ranged + freezing melee + drowns -> zombie
+    if kind == 57 {
+        if inp.in_water {
+            st.convert_ticks += 1
+            if st.convert_ticks >= 300 { act.convert_to_kind = 156; return act }
+        } else { st.convert_ticks = 0 }
+        if inp.has_player && inp.player_dist_sq <= 256.0 {
+            if inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(3.0f32, inp.difficulty)
+                act.apply_target_effect = EFF_FREEZING
+                act.apply_target_effect_ticks = 60
+                st.cooldown = 20
+            } else if st.cooldown <= 0 {
+                act.proj_kind = PROJ_ICE_BALL
+                act.proj_count = 1
+                act.proj_speed = 1.2
+                act.proj_effect_id = EFF_FREEZING
+                act.proj_effect_ticks = 60
+                st.cooldown = if inp.difficulty >= 3 { 20 } else if inp.difficulty == 2 { 30 } else { 60 }
+            }
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.21)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 18. Skeleton (120), Stray (133), Bogged (16), Parched (100 — MC 26.4.1): bow strafe + tipped arrows
+    if kind == 120 || kind == 133 || kind == 16 || kind == 100 {
+        if kind == 120 && inp.in_powder_snow {
+            st.convert_ticks += 1
+            if st.convert_ticks >= 300 { act.convert_to_kind = 133; return act }
+        }
+        if inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (svx, svz) = skeleton_strafe_vel(inp.player_dx, inp.player_dz, std.f64.sqrt(inp.player_dist_sq), (st.timer / 30) % 2 == 0)
+            act.has_move = true; act.move_vx = svx; act.move_vz = svz
+            if st.cooldown <= 0 {
+                act.proj_kind = PROJ_ARROW
+                act.proj_count = 1
+                act.proj_speed = 1.6
+                if kind == 133 {
+                    act.proj_effect_id = EFF_SLOWNESS; act.proj_effect_ticks = 600
+                    st.cooldown = if inp.difficulty >= 3 { 20 } else { 40 }
+                } else if kind == 16 {
+                    act.proj_effect_id = EFF_POISON; act.proj_effect_ticks = 80
+                    st.cooldown = if inp.difficulty >= 3 { 50 } else { 70 }
+                } else if kind == 100 {
+                    act.proj_effect_id = EFF_WEAKNESS; act.proj_effect_ticks = 600
+                    st.cooldown = if inp.difficulty >= 3 { 50 } else { 70 }
+                } else {
+                    st.cooldown = if inp.difficulty >= 3 { 20 } else { 40 }
+                }
+            }
+        }
+        return act
+    }
+
+    // 19. Wither Skeleton (152): tall melee + Wither I (200t)
+    if kind == 152 {
+        if inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.28)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 4.5 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(8.0f32, inp.difficulty)
+                act.apply_target_effect = EFF_WITHER
+                act.apply_target_effect_ticks = 200
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 20. Creeper (32): exact 3m start / 7m cancel fuse -> explosion (6.0 charged / 3.0 normal)
+    if kind == 32 {
+        let nf = creeper_next_fuse(st.fuse_ticks, inp.player_dist_sq, inp.has_player)
+        st.fuse_ticks = nf
+        if nf >= 30 {
+            act.explode_power = if (st.flag_bits & MFLAG_CHARGED) != 0u32 { 6.0f32 } else { 3.0f32 }
+            act.despawn_self = true
+            return act
+        }
+        if inp.has_player && inp.player_dist_sq <= 256.0 && nf == 0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.25)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 21. Breeze (17): jump + wind charge shot + redstone toggle
+    if kind == 17 {
+        if inp.has_player && inp.player_dist_sq <= 576.0 {
+            if inp.on_ground && st.sub_timer <= 0 {
+                let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.35)
+                act.has_move = true; act.move_vx = vx; act.move_vy = 0.55; act.move_vz = vz
+                st.sub_timer = 35
+            }
+            if st.cooldown <= 0 {
+                act.proj_kind = PROJ_BREEZE_WIND_CHARGE
+                act.proj_count = 1
+                act.proj_speed = 0.7
+                act.toggle_redstone = true
+                st.cooldown = 40
+            }
+        }
+        return act
+    }
+
+    // 22. Creaking (31): freezes when player looks at it, fast chase unobserved, dawn crumble
+    if kind == 31 {
+        let has_heart = (st.flag_bits & MFLAG_HAS_HEART) != 0u32 || inp.near_creaking_heart
+        if has_heart && is_daytime(inp.time_of_day) && inp.dim_id == 0 {
+            act.despawn_self = true
+            return act
+        }
+        if inp.has_player && inp.player_looking_at_mob {
+            return act // frozen statue!
+        }
+        if inp.has_player && inp.player_dist_sq <= 1024.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.38)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 4.5 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(3.0f32, inp.difficulty)
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 23. Piglin (104) & Piglin Brute (105): Overworld zombification (300t), gold armor truce, barter, soul-fire flee
+    if kind == 104 || kind == 105 {
+        if inp.dim_id != -1 {
+            st.convert_ticks += 1
+            if st.convert_ticks >= 300 { act.convert_to_kind = 160; return act }
+        } else { st.convert_ticks = 0 }
+        if kind == 104 && (st.flag_bits & MFLAG_ADMIRING_GOLD) != 0u32 {
+            if st.sub_timer <= 0 {
+                let (item_id, cnt) = piglin_barter_roll(inp.rng)
+                act.drop_item_id = item_id
+                act.drop_item_count = cnt
+                st.flag_bits = clear_flag(st.flag_bits, MFLAG_ADMIRING_GOLD)
+            }
+            return act
+        }
+        if kind == 104 && inp.near_soul_fire {
+            let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            return act
+        }
+        let hostile = kind == 105 || !inp.player_wearing_gold || st.anger_ticks > 0
+        if hostile && inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.32)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 4.5 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(if kind == 105 { 13.0f32 } else { 8.0f32 }, inp.difficulty)
+                if kind == 105 { act.disable_target_shield = true }
+                st.cooldown = 20
+            } else if kind == 104 && inp.player_dist_sq > 25.0 && st.cooldown <= 0 {
+                act.proj_kind = PROJ_ARROW
+                act.proj_count = 1
+                act.proj_speed = 1.6
+                st.cooldown = 40
+            }
+        }
+        return act
+    }
+
+    // 24. Hoglin (66) & Zoglin (155): Overworld zombification (300t), warped fungus flee, knockback tusk toss
+    if kind == 66 || kind == 155 {
+        if kind == 66 && inp.dim_id != -1 {
+            st.convert_ticks += 1
+            if st.convert_ticks >= 300 { act.convert_to_kind = 155; return act }
+        }
+        if kind == 66 && inp.near_warped_fungus {
+            let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.32)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            return act
+        }
+        if inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 6.25 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(6.0f32, inp.difficulty)
+                act.melee_knockback = 1.4
+                st.cooldown = 40
+            }
+        }
+        return act
+    }
+
+    // 25. Drowned (39), Husk (69), Zombie (156), Zombie Villager (159), Giant (61)
+    if kind == 39 || kind == 69 || kind == 156 || kind == 159 || kind == 61 {
+        if kind == 156 && inp.in_water {
+            st.convert_ticks += 1
+            if st.convert_ticks >= 600 { act.convert_to_kind = 39; return act }
+        } else if kind == 69 && inp.in_water {
+            st.convert_ticks += 1
+            if st.convert_ticks >= 600 { act.convert_to_kind = 156; return act }
+        } else if kind == 159 && (st.flag_bits & MFLAG_CURING) != 0u32 {
+            let (done, rem) = zombie_villager_cure_step(st.convert_ticks, inp.near_iron_bars_or_bed, inp.rng)
+            st.convert_ticks = rem
+            if done { act.convert_to_kind = 145; return act }
+        }
+        if inp.has_player && inp.player_dist_sq <= 1225.0 {
+            let spd = if inp.is_baby { 0.33 } else { 0.23 }
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, spd)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if kind == 39 && inp.player_dist_sq > 16.0 && inp.player_dist_sq <= 256.0 && st.cooldown <= 0 && (st.variant & 1) == 1 {
+                act.proj_kind = PROJ_TRIDENT
+                act.proj_count = 1
+                act.proj_speed = 1.6
+                st.cooldown = 40
+            } else if inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+                let base = if kind == 61 { 50.0f32 } else { 3.0f32 }
+                act.melee_damage = diff_damage(base, inp.difficulty)
+                if kind == 69 {
+                    act.apply_target_effect = EFF_HUNGER
+                    act.apply_target_effect_ticks = 140 * (if inp.difficulty > 0 { inp.difficulty } else { 1 })
+                }
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 26. Spider (129) & Cave Spider (22): daylight neutral (unless hurt), leap, Cave Spider Poison
+    if kind == 129 || kind == 22 {
+        let hostile = !is_daytime(inp.time_of_day) || !inp.sky_exposed || st.anger_ticks > 0
+        if hostile && inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.on_ground && inp.player_dist_sq >= 4.0 && inp.player_dist_sq <= 16.0 && st.sub_timer <= 0 {
+                act.move_vy = 0.42
+                st.sub_timer = 35
+            }
+            if inp.player_dist_sq <= 3.5 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(2.0f32, inp.difficulty)
+                if kind == 22 && inp.difficulty >= 2 {
+                    act.apply_target_effect = EFF_POISON
+                    act.apply_target_effect_ticks = if inp.difficulty >= 3 { 300 } else { 140 }
+                }
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 27. Warden (148): Darkness pulse every 120t + melee/sonic boom
+    if kind == 148 {
+        if inp.has_player && inp.player_dist_sq <= 400.0 && (st.timer % 120) == 1 {
+            act.apply_target_effect = EFF_DARKNESS
+            act.apply_target_effect_ticks = 260
+        }
+        if inp.has_player && inp.player_dist_sq <= 400.0 && st.anger_ticks >= WARDEN_ANGER_ENRAGED {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.36)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 6.25 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(30.0f32, inp.difficulty)
+                st.cooldown = 20
+            } else if inp.player_dist_sq > 9.0 && inp.player_dist_sq <= 225.0 && st.sub_timer <= 0 {
+                act.melee_damage = diff_damage(10.0f32, inp.difficulty)
+                act.particle_id = 75 // sonic_boom
+                st.sub_timer = 60
+            }
+        }
+        return act
+    }
+
+    // 28. Wither (151): 220t invuln charge -> birth explosion, regen 1 HP/20t, skull volleys + armored phase
+    if kind == 151 {
+        if st.phase == 0 && st.timer < 220 {
+            act.heal_self = 1.0f32
+            return act
+        }
+        if st.phase == 0 && st.timer == 220 {
+            st.phase = 1
+            act.explode_power = 7.0f32
+            return act
+        }
+        if (st.timer % 20) == 0 && inp.hp < inp.max_hp { act.heal_self = 1.0f32 }
+        if inp.has_player && inp.player_dist_sq <= 1600.0 {
+            let armored = wither_is_armored(inp.hp, inp.max_hp)
+            let desired_dy = if armored { 1.0 } else { 5.0 }
+            let vy = if inp.player_dy > -desired_dy { 0.14 } else { -0.06 }
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.28)
+            act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
+            if st.cooldown <= 0 {
+                act.proj_kind = PROJ_WITHER_SKULL
+                act.proj_count = 1
+                act.proj_speed = 1.2
+                act.proj_effect_id = EFF_WITHER
+                act.proj_effect_ticks = if inp.difficulty >= 3 { 800 } else { 200 }
+                st.cooldown = 40
+            }
+        }
+        return act
+    }
+
+    // 29. Ender Dragon (44): phase state machine (orbit / strafe fireball / perch breath / takeoff)
+    if kind == 44 {
+        let portal_dist_sq = inp.x * inp.x + inp.z * inp.z
+        let (np, nt) = ender_dragon_phase_step(st.phase, st.sub_timer, 4, portal_dist_sq)
+        st.phase = np
+        st.sub_timer = nt
+        if np == 1 && inp.has_player && st.cooldown <= 0 {
+            act.proj_kind = PROJ_DRAGON_FIREBALL
+            act.proj_count = 1
+            act.proj_speed = 1.1
+            st.cooldown = 40
+        } else if np == 4 && inp.has_player && inp.player_dist_sq <= 49.0 && st.cooldown <= 0 {
+            act.melee_damage = 6.0f32
+            act.particle_id = 26 // dragon_breath
+            st.cooldown = 15
+        } else {
+            let ang = (st.timer.to_f64()) * 0.04
+            act.has_move = true
+            act.move_vx = std.f64.cos(ang) * 0.45
+            act.move_vy = if np == 2 || np == 3 { -0.15 } else if np == 6 { 0.25 } else { 0.0 }
+            act.move_vz = std.f64.sin(ang) * 0.45
+        }
+        return act
+    }
+
+    act
+}
+
+// ---- 18. Passive, Neutral, Utility, Aquatic & 26.x Mount Tick Brains ----
+
+fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobAction {
+    let act = MobAction.none()
+    if st.cooldown > 0 { st.cooldown -= 1 }
+    if st.sub_timer > 0 { st.sub_timer -= 1 }
+    if st.anger_ticks > 0 { st.anger_ticks -= 1 }
+    st.timer += 1
+
+    // 1. Zombified Piglin (160): neutral until provoked, then pack chase
+    if kind == 160 {
+        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 1024.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(8.0f32, inp.difficulty)
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 2. Iron Golem (73): village defender (7..21 dmg + 0.4 fling)
+    if kind == 73 {
+        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.25)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 6.25 && st.cooldown <= 0 {
+                let (dmg, fling) = iron_golem_attack_damage(inp.rng)
+                act.melee_damage = dmg
+                act.melee_knockback = fling
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 3. Snow Golem (126): melts in heat/rain, throws snowballs
+    if kind == 126 {
+        if snow_golem_takes_heat_damage(inp.biome_temp, inp.in_rain || inp.in_water) && (st.timer % 20) == 0 {
+            act.self_damage = 1.0f32
+        }
+        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 100.0 && st.cooldown <= 0 {
+            act.proj_kind = PROJ_SNOWBALL
+            act.proj_count = 1
+            act.proj_speed = 1.4
+            st.cooldown = 20
+        }
+        return act
+    }
+
+    // 4. Copper Golem (28 — MC 26.4.1): oxidation stages 0..3 -> statue, chest item sorter
+    if kind == 28 {
+        if (st.flag_bits & MFLAG_WAXED) == 0u32 {
+            st.convert_ticks += 1
+            let (ns, became_statue) = copper_golem_next_weather(st.weather_stage, false, st.convert_ticks)
+            if ns != st.weather_stage || became_statue {
+                st.weather_stage = ns
+                st.convert_ticks = 0
+                if became_statue {
+                    st.phase = 99
+                    act.despawn_self = true
+                }
+            }
+        }
+        return act
+    }
+
+    // 5. Wolf (154): follow/teleport to owner, pack anger when provoked
+    if kind == 154 {
+        let tamed = (st.flag_bits & MFLAG_TAMED) != 0u32
+        let sitting = (st.flag_bits & MFLAG_SITTING) != 0u32
+        if tamed && sitting { return act }
+        if tamed && inp.has_player && inp.player_eid == st.owner_eid {
+            if inp.player_dist_sq > 144.0 { act.teleport_radius = 4.0 }
+            else if inp.player_dist_sq > 9.0 {
+                let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
+                act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            }
+        } else if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.32)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 3.5 && st.cooldown <= 0 {
+                act.melee_damage = 4.0f32
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 6. Cat (21) & Ocelot (94): sneak-tame flee, follow owner, morning gift drop
+    if kind == 21 || kind == 94 {
+        let tamed = (st.flag_bits & MFLAG_TAMED) != 0u32
+        let sitting = (st.flag_bits & MFLAG_SITTING) != 0u32
+        if tamed && sitting { return act }
+        if !tamed && inp.has_player && !inp.player_sneaking && inp.player_dist_sq <= 64.0 {
+            let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.32)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        } else if tamed && inp.has_player && inp.player_eid == st.owner_eid {
+            if inp.player_dist_sq > 144.0 { act.teleport_radius = 4.0 }
+            else if inp.player_dist_sq > 9.0 {
+                let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.28)
+                act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            }
+            if kind == 21 && (inp.time_of_day % 24000i64) == 0i64 && (inp.rng % 10u64) < 7u64 {
+                act.drop_item_id = cat_morning_gift_roll(inp.rng)
+                act.drop_item_count = 1
+            }
+        }
+        return act
+    }
+
+    // 7. Parrot (101): fly/follow owner, shoulder perch ready when close
+    if kind == 101 {
+        let tamed = (st.flag_bits & MFLAG_TAMED) != 0u32
+        let sitting = (st.flag_bits & MFLAG_SITTING) != 0u32
+        if tamed && sitting { return act }
+        if tamed && inp.has_player && inp.player_eid == st.owner_eid && inp.player_dist_sq > 9.0 {
+            let (vx, vy, vz) = steer_3d(inp.player_dx, inp.player_dy + 1.2, inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 8. Allay (2): item seek & note-block/owner delivery
+    if kind == 2 {
+        let mode = allay_item_seek(st.carried_item > 0, -1.0, if inp.has_player { inp.player_dist_sq } else { -1.0 })
+        if (mode == 2 || mode == 3) && inp.has_player {
+            let (vx, vy, vz) = steer_3d(inp.player_dx, inp.player_dy + 1.0, inp.player_dz, 0.28)
+            act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 9. Armadillo (4): roll-up defense + periodic scute shed (`6000..10800`t)
+    if kind == 4 {
+        let threatened = inp.has_player && !inp.player_sneaking && inp.player_dist_sq <= 49.0
+        let (ns, nt) = armadillo_roll_state(threatened, st.anger_ticks > 0, st.phase, st.sub_timer)
+        st.phase = ns
+        st.sub_timer = nt
+        if ns == 0 && !inp.is_baby && st.timer >= 6000 && (st.timer % 6000) == 0 {
+            act.drop_item_id = ITM_ARMADILLO_SCUTE
+            act.drop_item_count = 1
+        }
+        return act
+    }
+
+    // 10. Dolphin (36): Dolphin's Grace aura (10m) + suffocate out of water
+    if kind == 36 {
+        if inp.has_player && dolphin_grant_grace(inp.player_swimming, inp.player_dist_sq) {
+            act.apply_target_effect = EFF_DOLPHINS_GRACE
+            act.apply_target_effect_ticks = 100
+        }
+        if !inp.in_water && st.timer > 2400 && (st.timer % 20) == 0 { act.self_damage = 2.0f32 }
+        return act
+    }
+
+    // 11. Pufferfish (112): 3-stage inflation + poison aura on contact
+    if kind == 112 {
+        let (puff, p_ticks, dmg) = if inp.has_player { pufferfish_puff_state(inp.player_dist_sq) } else { (0i32, 0i32, 0i32) }
+        st.phase = puff
+        if puff > 0 && inp.has_player && inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+            act.melee_damage = dmg.to_f32()
+            act.apply_target_effect = EFF_POISON
+            act.apply_target_effect_ticks = p_ticks
+            st.cooldown = 20
+        }
+        return act
+    }
+
+    // 12. Cod (27), Salmon (115), Tropical Fish (142), Squid (132), Glow Squid (63)
+    if kind == 27 || kind == 115 || kind == 142 || kind == 132 || kind == 63 {
+        if !inp.in_water && (st.timer % 20) == 0 {
+            act.has_move = true; act.move_vy = 0.28 // flop on land
+            if st.timer > 300 { act.self_damage = 2.0f32 }
+        } else if inp.in_water && (st.timer % 30) == 0 {
+            let ang = ((inp.rng % 360u64).to_f64()) * 0.0174532925
+            act.has_move = true; act.move_vx = std.f64.cos(ang) * 0.14; act.move_vz = std.f64.sin(ang) * 0.14
+        }
+        return act
+    }
+
+    // 13. Axolotl (7): play dead underwater + regen, dries out after 6000t on land
+    if kind == 7 {
+        if inp.in_water && axolotl_should_play_dead(inp.hp, inp.max_hp, inp.in_water) {
+            st.flag_bits = st.flag_bits | MFLAG_PLAY_DEAD
+            act.apply_self_effect = EFF_REGENERATION
+            act.apply_self_effect_ticks = AXOLOTL_PLAY_DEAD_TICKS
+        } else if !inp.in_water && !inp.in_rain {
+            st.convert_ticks += 1
+            if st.convert_ticks > 6000 && (st.timer % 20) == 0 { act.self_damage = 2.0f32 }
+        } else { st.convert_ticks = 0 }
+        return act
+    }
+
+    // 14. Frog (56) & Tadpole (136): frog eats small slime -> froglight; tadpole grows -> frog (24000t)
+    if kind == 56 {
+        if inp.near_slime_or_magma && st.cooldown <= 0 {
+            act.drop_item_id = frog_froglight_for_variant(st.variant)
+            act.drop_item_count = 1
+            st.cooldown = 80
+        }
+        return act
+    }
+    if kind == 136 {
+        st.convert_ticks += 1
+        if st.convert_ticks >= 24000 { act.convert_to_kind = 56 }
+        return act
+    }
+
+    // 15. Turtle (143): home-beach egg laying when carrying egg
+    if kind == 143 {
+        if (st.flag_bits & MFLAG_CARRYING_EGG) != 0u32 {
+            let dx = (st.home_x.to_f64()) - inp.x
+            let dz = (st.home_z.to_f64()) - inp.z
+            if dx * dx + dz * dz <= 9.0 {
+                act.lay_egg_or_breed = true
+                st.flag_bits = clear_flag(st.flag_bits, MFLAG_CARRYING_EGG)
+            } else {
+                let (vx, vz) = steer_xz(dx, dz, 0.16)
+                act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            }
+        }
+        return act
+    }
+
+    // 16. Goat (64): high jump + periodic ram
+    if kind == 64 {
+        if inp.has_player && goat_should_ram(st.cooldown, inp.player_dist_sq) {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.55)
+            act.has_move = true; act.move_vx = vx; act.move_vy = 0.20; act.move_vz = vz
+            act.melee_damage = 2.0f32
+            act.melee_knockback = 2.0
+            st.cooldown = if (st.flag_bits & MFLAG_SCREAMING) != 0u32 { 200 } else { 1200 }
+        }
+        return act
+    }
+
+    // 17. Polar Bear (107): neutral/protective of cubs
+    if kind == 107 {
+        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+            if inp.player_dist_sq <= 5.0 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(6.0f32, inp.difficulty)
+                st.cooldown = 20
+            }
+        }
+        return act
+    }
+
+    // 18. Rabbit (113): hop flee, Killer Bunny (MFLAG_KILLER_BUNNY) hostile attack
+    if kind == 113 {
+        if (st.flag_bits & MFLAG_KILLER_BUNNY) != 0u32 && inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.36)
+            act.has_move = true; act.move_vx = vx; act.move_vy = if inp.on_ground { 0.35 } else { 0.0 }; act.move_vz = vz
+            if inp.player_dist_sq <= 2.5 && st.cooldown <= 0 {
+                act.melee_damage = diff_damage(8.0f32, inp.difficulty)
+                st.cooldown = 16
+            }
+        } else if inp.has_player && inp.player_held_item != ITM_CARROT && inp.player_held_item != ITM_GOLDEN_CARROT && inp.player_held_item != ITM_DANDELION && inp.player_dist_sq <= 64.0 {
+            let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.32)
+            act.has_move = true; act.move_vx = vx; act.move_vy = if inp.on_ground { 0.34 } else { 0.0 }; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 19. Horse (68), Donkey (37), Mule (90), Skeleton Horse (121), Zombie Horse (157),
+    //     Llama (81), Trader Llama (140), Camel (19), Camel Husk (20 — MC 26.4.1)
+    if kind == 68 || kind == 37 || kind == 90 || kind == 121 || kind == 157 || kind == 81 || kind == 140 || kind == 19 || kind == 20 {
+        if (kind == 81 || kind == 140) && st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 && st.cooldown <= 0 {
+            act.proj_kind = PROJ_LLAMA_SPIT
+            act.proj_count = 1
+            act.proj_speed = 1.5
+            st.cooldown = 30
+        } else if (kind == 19 || kind == 20) && (st.flag_bits & MFLAG_SITTING) != 0u32 && !inp.has_rider {
+            // Resting camel sits still until ridden or stood up
+            return act
+        } else if inp.has_player && !inp.has_rider && (inp.player_held_item == ITM_WHEAT || inp.player_held_item == ITM_HAY_BLOCK || inp.player_held_item == ITM_CACTUS) && inp.player_dist_sq <= 100.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.22)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 20. Happy Ghast (60 — MC 26.4.1): peaceful flying mount, heals 1 HP/20t in rain/clouds or 600t
+    if kind == 60 {
+        let heal_period = if inp.in_rain || inp.y >= 190.0 { 20 } else { 600 }
+        if inp.hp < inp.max_hp && (st.timer % heal_period) == 0 {
+            act.heal_self = 1.0f32
+        }
+        if !inp.has_rider && inp.has_player && inp.player_held_item == ITM_SNOWBALL && inp.player_dist_sq <= 256.0 {
+            let (vx, vy, vz) = steer_3d(inp.player_dx, inp.player_dy + 1.5, inp.player_dz, 0.20)
+            act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 21. Nautilus (91) & Zombie Nautilus (158 — MC 26.4.1): Breath of the Nautilus aura to rider + underwater dash
+    if kind == 91 || kind == 158 {
+        if inp.has_rider && (st.timer % 40) == 0 {
+            act.apply_target_effect = EFF_BREATH_OF_THE_NAUTILUS
+            act.apply_target_effect_ticks = 60
+        }
+        if !inp.in_water && st.timer > 300 && (st.timer % 20) == 0 { act.self_damage = 2.0f32 }
+        return act
+    }
+
+    // 22. Strider (134): water/rain damage, attracted to warped fungus on a stick
+    if kind == 134 {
+        if strider_takes_water_damage(inp.in_water, inp.in_rain) && (st.timer % 20) == 0 {
+            act.self_damage = 1.0f32
+        }
+        if inp.has_player && (inp.player_held_item == ITM_WARPED_FUNGUS || inp.player_held_item == ITM_WARPED_FUNGUS_ON_A_STICK) && inp.player_dist_sq <= 100.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.20)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 23. Bat (10): roost upside down until disturbed, erratic flight
+    if kind == 10 {
+        if (st.flag_bits & MFLAG_ROOSTING) != 0u32 {
+            if inp.has_player && inp.player_dist_sq <= 16.0 {
+                st.flag_bits = clear_flag(st.flag_bits, MFLAG_ROOSTING)
+            }
+            return act
+        }
+        let ang = ((inp.rng % 360u64).to_f64()) * 0.0174532925
+        act.has_move = true; act.move_vx = std.f64.cos(ang) * 0.18; act.move_vy = 0.05; act.move_vz = std.f64.sin(ang) * 0.18
+        return act
+    }
+
+    // 24. Bee (11): sting poison + die after stinging
+    if kind == 11 {
+        if st.phase == 99 {
+            // Already stung -> dies after 1200 ticks
+            if st.sub_timer <= 0 { act.self_damage = 20.0f32 }
+            return act
+        }
+        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 {
+            let (vx, vy, vz) = steer_3d(inp.player_dx, inp.player_dy + 0.8, inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
+            if inp.player_dist_sq <= 2.5 {
+                act.melee_damage = 2.0f32
+                act.apply_target_effect = EFF_POISON
+                act.apply_target_effect_ticks = if inp.difficulty >= 3 { 360 } else { 200 }
+                st.phase = 99
+                st.sub_timer = 1200
+            }
+        }
+        return act
+    }
+
+    // 25. Villager (145) & Wandering Trader (147): daily schedule + night invisibility for trader
+    if kind == 145 {
+        let goal = villager_schedule_goal(inp.time_of_day, st.anger_ticks)
+        st.phase = goal.to_i32()
+        if goal == VILLAGER_GOAL_PANIC && inp.has_player && inp.player_dist_sq <= 100.0 {
+            let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.30)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+    if kind == 147 {
+        if !is_daytime(inp.time_of_day) && st.cooldown <= 0 {
+            act.apply_self_effect = EFF_INVISIBILITY
+            act.apply_self_effect_ticks = 1200
+            st.cooldown = 1200
+        }
+        if st.timer >= 48000 { act.despawn_self = true }
+        return act
+    }
+
+    // 26. Sniffer (124), Panda (99), Fox (55): specialized passive hooks
+    if kind == 124 {
+        if st.timer >= 400 && (st.timer % 400) == 0 && !inp.is_baby {
+            act.drop_item_id = if (inp.rng & 1u64) == 0u64 { 1461 } else { 1462 }
+            act.drop_item_count = 1
+        }
+        return act
+    }
+    if kind == 99 {
+        if inp.is_baby && (st.timer % 600) == 0 && (inp.rng % 10u64) == 0u64 {
+            act.drop_item_id = ITM_SLIME_BALL
+            act.drop_item_count = 1
+        }
+        if st.variant == (PANDA_AGGRESSIVE.to_i32()) && st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+            act.melee_damage = 6.0f32
+            st.cooldown = 20
+        }
+        return act
+    }
+    if kind == 55 {
+        if fox_should_sleep(inp.time_of_day, inp.sky_exposed, st.anger_ticks > 0) {
+            st.phase = 1
+            return act
+        }
+        st.phase = 0
+        if (st.flag_bits & MFLAG_TAMED) == 0u32 && inp.has_player && !inp.player_sneaking && inp.player_dist_sq <= 64.0 {
+            let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.34)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+
+    // 27. Farm animals: Chicken (26), Cow (30), Mooshroom (89), Pig (103), Sheep (116)
+    if kind == 26 {
+        if !inp.is_baby && st.timer >= 6000 && (st.timer % 6000) == 0 {
+            act.drop_item_id = ITM_EGG
+            act.drop_item_count = 1
+        }
+        if inp.has_player && (inp.player_held_item == ITM_WHEAT_SEEDS || inp.player_held_item == ITM_BEETROOT_SEEDS || inp.player_held_item == ITM_MELON_SEEDS || inp.player_held_item == ITM_PUMPKIN_SEEDS) && inp.player_dist_sq <= 100.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.22)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+    if kind == 30 || kind == 89 || kind == 116 {
+        if inp.has_player && inp.player_held_item == ITM_WHEAT && inp.player_dist_sq <= 100.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.22)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+    if kind == 103 {
+        if inp.has_player && (inp.player_held_item == ITM_CARROT || inp.player_held_item == ITM_POTATO || inp.player_held_item == ITM_BEETROOT || inp.player_held_item == ITM_CARROT_ON_A_STICK) && inp.player_dist_sq <= 100.0 {
+            let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.22)
+            act.has_move = true; act.move_vx = vx; act.move_vz = vz
+        }
+        return act
+    }
+
+    act
+}
+
+/// Master per-tick AI dispatcher covering ALL 91 official MC 26.4.1 living mobs.
+pub fn mob_brain_tick(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobAction {
+    if mob_ai_profile_id(kind) == 0 { return MobAction.none() }
+    if kind == 14 || kind == 16 || kind == 17 || kind == 22 || kind == 31 || kind == 32
+        || kind == 39 || kind == 41 || kind == 42 || kind == 43 || kind == 44 || kind == 47
+        || kind == 57 || kind == 59 || kind == 61 || kind == 65 || kind == 66 || kind == 69
+        || kind == 71 || kind == 83 || kind == 100 || kind == 102 || kind == 104 || kind == 105
+        || kind == 106 || kind == 114 || kind == 117 || kind == 119 || kind == 120 || kind == 122
+        || kind == 129 || kind == 133 || kind == 135 || kind == 144 || kind == 146 || kind == 148
+        || kind == 150 || kind == 151 || kind == 152 || kind == 155 || kind == 156 || kind == 159 {
+        tick_hostile_brain(kind, mut st, inp)
+    } else {
+        tick_peaceful_brain(kind, mut st, inp)
+    }
+}
+
+// ---- 19. Complete Right-Click Interaction Handler for All Living Mobs ----
+
+/// Pure Vanilla MC 26.4.1 right-click mob interaction handler:
+/// Taming (Wolf/Cat/Parrot/Horse/Donkey/Mule/Llama/Nautilus), Milking/Stew (Cow/Mooshroom/Goat),
+/// Shearing (Sheep/Mooshroom/Snow Golem/Bogged), Brushing (Armadillo), Bucketing (Fish/Axolotl/Tadpole/Sulfur Cube),
+/// Waxing/Healing (Copper Golem/Iron Golem), Bartering (Piglin), Curing (Zombie Villager),
+/// Ignite (Creeper/Sulfur Cube), Saddle/Mount (Pig/Strider/Horse/Camel/Happy Ghast/Nautilus), Allay duplication.
+pub fn mob_brain_interact(
+    kind: i32,
+    mut st: MobAiState,
+    item_id: i32,
+    is_sneaking: bool,
+    is_baby: bool,
+    player_eid: i32,
+    rng: u64,
+) -> MobInteractResult {
+    let res = MobInteractResult.none()
+    st.flag_bits = st.flag_bits | MFLAG_INTERACTED
+
+    // Cow (30) / Goat (64) milking
+    if (kind == 30 || kind == 64) && !is_baby && item_id == ITM_BUCKET {
+        res.handled = true; res.consume_item = true; res.give_item_id = ITM_MILK_BUCKET; res.give_item_count = 1
+        return res
+    }
+    // Mooshroom (89): milk, bowl -> mushroom/suspicious stew, shears -> red mushrooms
+    if kind == 89 && !is_baby {
+        if item_id == ITM_BUCKET {
+            res.handled = true; res.consume_item = true; res.give_item_id = ITM_MILK_BUCKET; res.give_item_count = 1
+            return res
+        } else if item_id == ITM_BOWL {
+            res.handled = true; res.consume_item = true
+            res.give_item_id = if st.variant == 1 { ITM_SUSPICIOUS_STEW } else { ITM_MUSHROOM_STEW }
+            res.give_item_count = 1
+            return res
+        } else if item_id == ITM_SHEARS {
+            res.handled = true; res.shear_success = true; res.give_item_id = ITM_RED_MUSHROOM; res.give_item_count = 5
+            return res
+        }
+    }
+    // Sheep (116) / Snow Golem (126) / Bogged (16) shearing
+    if (kind == 116 || kind == 126 || kind == 16) && !is_baby && item_id == ITM_SHEARS && (st.flag_bits & MFLAG_SHEARED) == 0u32 {
+        st.flag_bits = st.flag_bits | MFLAG_SHEARED
+        res.handled = true; res.shear_success = true
+        if kind == 116 { res.give_item_id = ITM_WHITE_WOOL; res.give_item_count = 1 + ((rng % 3u64).to_i32()) }
+        else if kind == 16 { res.give_item_id = ITM_RED_MUSHROOM; res.give_item_count = 2 }
+        return res
+    }
+    // Armadillo (4) brushing -> scute
+    if kind == 4 && !is_baby && item_id == ITM_BRUSH {
+        res.handled = true; res.give_item_id = ITM_ARMADILLO_SCUTE; res.give_item_count = 1
+        return res
+    }
+    // Creeper (32) / Sulfur Cube (135) ignition via Flint & Steel or Fire Charge
+    if (kind == 32 || kind == 135) && (item_id == ITM_FLINT_AND_STEEL || item_id == ITM_FIRE_CHARGE) {
+        st.fuse_ticks = 30
+        res.handled = true; res.ignite_fuse = true
+        if item_id == ITM_FIRE_CHARGE { res.consume_item = true }
+        return res
+    }
+    // Piglin (104) gold ingot hand bartering
+    if kind == 104 && !is_baby && item_id == ITM_GOLD_INGOT && (st.flag_bits & MFLAG_ADMIRING_GOLD) == 0u32 {
+        st.flag_bits = st.flag_bits | MFLAG_ADMIRING_GOLD
+        st.sub_timer = 120
+        res.handled = true; res.consume_item = true
+        return res
+    }
+    // Zombie Villager (159) golden apple curing
+    if kind == 159 && item_id == ITM_GOLDEN_APPLE && (st.flag_bits & MFLAG_CURING) == 0u32 {
+        st.flag_bits = st.flag_bits | MFLAG_CURING
+        st.convert_ticks = 3600 + ((rng % 2401u64).to_i32())
+        res.handled = true; res.consume_item = true
+        return res
+    }
+    // Iron Golem (73) iron ingot repair (+25 HP)
+    if kind == 73 && item_id == ITM_IRON_INGOT {
+        res.handled = true; res.consume_item = true; res.heal_amount = 25.0f32
+        return res
+    }
+    // Copper Golem (28 — MC 26.4.1): honeycomb wax, copper ingot heal (+10 HP)
+    if kind == 28 {
+        if item_id == ITM_HONEYCOMB && (st.flag_bits & MFLAG_WAXED) == 0u32 {
+            st.flag_bits = st.flag_bits | MFLAG_WAXED
+            res.handled = true; res.consume_item = true
+            return res
+        } else if item_id == ITM_COPPER_INGOT {
+            res.handled = true; res.consume_item = true; res.heal_amount = 10.0f32
+            return res
+        }
+    }
+    // Wolf (154) bone tame / sit toggle
+    if kind == 154 {
+        let tamed = (st.flag_bits & MFLAG_TAMED) != 0u32
+        if !tamed && item_id == ITM_BONE {
+            res.handled = true; res.consume_item = true
+            if (rng % 3u64) == 0u64 {
+                st.flag_bits = st.flag_bits | MFLAG_TAMED
+                st.owner_eid = player_eid
+                res.tame_success = true
+            }
+            return res
+        } else if tamed && st.owner_eid == player_eid && item_id == 0 {
+            if (st.flag_bits & MFLAG_SITTING) != 0u32 { st.flag_bits = clear_flag(st.flag_bits, MFLAG_SITTING) }
+            else { st.flag_bits = st.flag_bits | MFLAG_SITTING }
+            res.handled = true; res.toggle_sit = true
+            return res
+        }
+    }
+    // Cat (21) cod/salmon tame / sit toggle
+    if kind == 21 {
+        let tamed = (st.flag_bits & MFLAG_TAMED) != 0u32
+        if !tamed && (item_id == ITM_COD || item_id == ITM_SALMON) {
+            res.handled = true; res.consume_item = true
+            if (rng % 3u64) == 0u64 {
+                st.flag_bits = st.flag_bits | MFLAG_TAMED
+                st.owner_eid = player_eid
+                res.tame_success = true
+            }
+            return res
+        } else if tamed && st.owner_eid == player_eid && item_id == 0 {
+            if (st.flag_bits & MFLAG_SITTING) != 0u32 { st.flag_bits = clear_flag(st.flag_bits, MFLAG_SITTING) }
+            else { st.flag_bits = st.flag_bits | MFLAG_SITTING }
+            res.handled = true; res.toggle_sit = true
+            return res
+        }
+    }
+    // Parrot (101) seeds tame, cookie fatal poison!
+    if kind == 101 {
+        if item_id == ITM_COOKIE {
+            res.handled = true; res.consume_item = true; res.heal_amount = -20.0f32
+            return res
+        }
+        let tamed = (st.flag_bits & MFLAG_TAMED) != 0u32
+        if !tamed && (item_id == ITM_WHEAT_SEEDS || item_id == ITM_MELON_SEEDS || item_id == ITM_PUMPKIN_SEEDS || item_id == ITM_BEETROOT_SEEDS) {
+            res.handled = true; res.consume_item = true
+            if (rng % 3u64) == 0u64 {
+                st.flag_bits = st.flag_bits | MFLAG_TAMED
+                st.owner_eid = player_eid
+                res.tame_success = true
+            }
+            return res
+        }
+    }
+    // Allay (2): hand item / amethyst shard duplication
+    if kind == 2 {
+        if item_id == ITM_AMETHYST_SHARD {
+            res.handled = true; res.consume_item = true; res.breed_hearts = true
+            return res
+        } else if item_id > 0 && st.carried_item == 0 {
+            st.carried_item = item_id
+            st.owner_eid = player_eid
+            res.handled = true; res.consume_item = true
+            return res
+        } else if item_id == 0 && st.carried_item > 0 {
+            res.handled = true; res.give_item_id = st.carried_item; res.give_item_count = 1
+            st.carried_item = 0
+            return res
+        }
+    }
+    // Bucketable aquatic mobs (Cod 27, Salmon 115, Tropical Fish 142, Pufferfish 112, Axolotl 7, Tadpole 136)
+    if (kind == 27 || kind == 115 || kind == 142 || kind == 112 || kind == 7 || kind == 136) && item_id == ITM_WATER_BUCKET {
+        res.handled = true; res.consume_item = true; res.bucket_entity = true
+        return res
+    }
+    // Nautilus (91) & Zombie Nautilus (158 — MC 26.4.1): pufferfish/fish tame, saddle, mount
+    if kind == 91 || kind == 158 {
+        let tamed = (st.flag_bits & MFLAG_TAMED) != 0u32
+        if !tamed && (item_id == ITM_PUFFERFISH || item_id == ITM_COD || item_id == ITM_SALMON || item_id == ITM_TROPICAL_FISH) {
+            res.handled = true; res.consume_item = true
+            if (rng % 3u64) == 0u64 {
+                st.flag_bits = st.flag_bits | MFLAG_TAMED
+                st.owner_eid = player_eid
+                res.tame_success = true
+            }
+            return res
+        } else if tamed && item_id == ITM_SADDLE && (st.flag_bits & MFLAG_SADDLED) == 0u32 {
+            st.flag_bits = st.flag_bits | MFLAG_SADDLED
+            res.handled = true; res.consume_item = true
+            return res
+        } else if tamed && !is_baby {
+            res.handled = true; res.mount_player = true
+            return res
+        }
+    }
+    // Horse (68), Donkey (37), Mule (90), Skeleton Horse (121), Zombie Horse (157),
+    // Llama (81), Trader Llama (140), Camel (19), Camel Husk (20), Happy Ghast (60)
+    if kind == 68 || kind == 37 || kind == 90 || kind == 121 || kind == 157 || kind == 81 || kind == 140 || kind == 19 || kind == 20 || kind == 60 {
+        if is_sneaking && (st.flag_bits & MFLAG_TAMED) != 0u32 {
+            res.handled = true; res.open_inventory = true
+            return res
+        }
+        if (kind == 37 || kind == 90 || kind == 81 || kind == 140) && item_id == ITM_CHEST && (st.flag_bits & MFLAG_CHESTED) == 0u32 {
+            st.flag_bits = st.flag_bits | MFLAG_CHESTED
+            res.handled = true; res.consume_item = true
+            return res
+        }
+        if item_id == ITM_SADDLE && (st.flag_bits & MFLAG_SADDLED) == 0u32 {
+            st.flag_bits = st.flag_bits | MFLAG_SADDLED
+            res.handled = true; res.consume_item = true
+            return res
+        }
+        if !is_baby && item_id == 0 {
+            if kind == 19 || kind == 20 || kind == 60 || kind == 121 || kind == 157 || (st.flag_bits & MFLAG_TAMED) != 0u32 {
+                res.handled = true; res.mount_player = true
+            } else {
+                let (ok, nt) = equine_tame_step(st.temper, 100, rng)
+                st.temper = nt
+                if ok {
+                    st.flag_bits = st.flag_bits | MFLAG_TAMED
+                    st.owner_eid = player_eid
+                    res.tame_success = true
+                }
+                res.handled = true; res.mount_player = true
+            }
+            return res
+        }
+    }
+    // Pig (103) / Strider (134) saddle & mount
+    if (kind == 103 || kind == 134) && !is_baby {
+        if item_id == ITM_SADDLE && (st.flag_bits & MFLAG_SADDLED) == 0u32 {
+            st.flag_bits = st.flag_bits | MFLAG_SADDLED
+            res.handled = true; res.consume_item = true
+            return res
+        } else if (st.flag_bits & MFLAG_SADDLED) != 0u32 && item_id == 0 {
+            res.handled = true; res.mount_player = true
+            return res
+        }
+    }
+    // Dolphin (36) cod/salmon feed -> buried treasure guide
+    if kind == 36 && (item_id == ITM_COD || item_id == ITM_SALMON) {
+        res.handled = true; res.consume_item = true; res.apply_player_effect = EFF_DOLPHINS_GRACE; res.apply_player_effect_ticks = 100
+        return res
+    }
+
+    res
+}
+
+// ---- 20. Front F1 Comprehensive Unit Tests (All 91 / 91 MC 26.4.1 Living Mobs) ----
+
+test "mob_brain complete 91 living mob coverage and tick parity" {
+    let seen_profiles: i32 = 0
+    for ki in 0..200 {
+        let k = ki.to_i32()
+        let pid = mob_ai_profile_id(k)
+        let is_liv = crimson.mob_engine.is_living_mob(k)
+        if is_liv {
+            assert pid >= 1 && pid <= 91
+            seen_profiles += 1
+            // Every single one of the 91 living mobs ticks cleanly without panic!
+            let st = MobAiState.new()
+            let inp = MobTickInput.default()
+            inp.has_player = true
+            inp.player_eid = 1
+            inp.player_dx = 3.0
+            inp.player_dz = 0.0
+            inp.player_dist_sq = 9.0
+            let _ = mob_brain_tick(k, mut st, inp)
+        } else {
+            assert pid == 0
+        }
+    }
+    assert seen_profiles == 91
+}
+
+test "mob_brain hostile, nether, end and 26.4.1 mobs" {
+    // 1. Enderman stare + water damage/teleport
+    assert enderman_is_stared_at(1.0, 0.0, 0.0, 10.0, 0.0, 0.0, false)
+    assert !enderman_is_stared_at(1.0, 0.0, 0.0, 10.0, 0.0, 0.0, true) // carved pumpkin!
+    let es = MobAiState.new()
+    let einp = MobTickInput.default()
+    einp.in_water = true
+    let ea = mob_brain_tick(42, mut es, einp)
+    assert ea.self_damage == 1.0f32 && ea.teleport_radius == 32.0
+
+    // 2. Blaze 3-fireball volley + Ghast deflection
+    let bs = MobAiState.new()
+    let binp = MobTickInput.default()
+    binp.has_player = true; binp.player_dx = 10.0; binp.player_dist_sq = 100.0
+    let _ = mob_brain_tick(14, mut bs, binp) // start charge (phase=3)
+    assert bs.phase == 3
+    let (gx, gy, gz) = ghast_deflect_fireball(0.0, 0.0, 5.0)
+    assert gx == 0.0 && gy == 0.0 && gz > 0.99
+
+    // 3. Slime/Magma split + Witch potions + Guardian thorns + Shulker teleport + Ravager stun
+    let (sc, ss) = slime_split_children(4, 1u64)
+    assert sc >= 2 && sc <= 4 && ss == 2
+    let (sc1, _) = slime_split_children(1, 1u64)
+    assert sc1 == 0
+    assert witch_select_drink_potion(false, true, 1.0, 100.0, false, 0u64) == EFF_FIRE_RESISTANCE
+    assert witch_select_throw_potion(100.0, 20.0f32, false, false, 0u64) == EFF_SLOWNESS
+    assert guardian_thorns_damage(true, 2) == 2.0f32
+    assert shulker_should_teleport(10.0f32, 30.0f32, 4u64)
+    let (stunned, st_ticks) = ravager_on_shield_block(0u64)
+    assert stunned && st_ticks == 40
+
+    // 4. Piglin exact 19-entry bartering table (incl. MC 26.4.1 dried_ghast=777) & zombification
+    let (dg, dg_cnt) = piglin_barter_roll(465u64)
+    assert dg == ITM_DRIED_GHAST && dg_cnt == 1
+    let ps = MobAiState.new()
+    ps.convert_ticks = 299
+    let pinp = MobTickInput.default()
+    pinp.dim_id = 0
+    let pa = mob_brain_tick(104, mut ps, pinp)
+    assert pa.convert_to_kind == 160
+
+    // 5. MC 26.4.1 Frostbite (57), Parched (100), Creaking (31), Sulfur Cube (135)
+    let fs = MobAiState.new()
+    let finp = MobTickInput.default()
+    finp.has_player = true; finp.player_dx = 8.0; finp.player_dist_sq = 64.0
+    let fa = mob_brain_tick(57, mut fs, finp)
+    assert fa.proj_kind == PROJ_ICE_BALL && fa.proj_effect_id == EFF_FREEZING
+
+    let prs = MobAiState.new()
+    let pra = mob_brain_tick(100, mut prs, finp)
+    assert pra.proj_kind == PROJ_ARROW && pra.proj_effect_id == EFF_WEAKNESS
+
+    let cs = MobAiState.new()
+    let cinp = MobTickInput.default()
+    cinp.has_player = true; cinp.player_dx = 5.0; cinp.player_dist_sq = 25.0; cinp.player_looking_at_mob = true
+    let ca_frozen = mob_brain_tick(31, mut cs, cinp)
+    assert !ca_frozen.has_move
+    let (cdmg, ctrail) = creaking_on_hurt(true, 10.0f32)
+    assert cdmg == 0.0f32 && ctrail
+
+    let scs = MobAiState.new()
+    let sc_int = mob_brain_interact(135, mut scs, ITM_FLINT_AND_STEEL, false, false, 1, 0u64)
+    assert sc_int.ignite_fuse && scs.fuse_ticks == 30
+}
+
+test "mob_brain passive, aquatic, utility, 26.4.1 mounts and interactions" {
+    // 1. Cat morning gift + Copper Golem waxing & oxidation
+    assert cat_morning_gift_roll(61u64) == ITM_PHANTOM_MEMBRANE
+    let cgs = MobAiState.new()
+    let cg_wax = mob_brain_interact(28, mut cgs, ITM_HONEYCOMB, false, false, 1, 0u64)
+    assert cg_wax.handled && (cgs.flag_bits & MFLAG_WAXED) != 0u32
+    let (ns, statue) = copper_golem_next_weather(3, false, 24000)
+    assert ns == 3 && statue
+
+    // 2. Nautilus (91) & Zombie Nautilus (158) Breath of the Nautilus aura + underwater dash
+    let nts = MobAiState.new()
+    let ntinp = MobTickInput.default()
+    ntinp.has_rider = true; ntinp.in_water = true
+    nts.timer = 39
+    let nta = mob_brain_tick(91, mut nts, ntinp)
+    assert nta.apply_target_effect == EFF_BREATH_OF_THE_NAUTILUS && nta.apply_target_effect_ticks == 60
+    let (ndx, _, ndz) = nautilus_dash_impulse(0.0, 0.0, true)
+    assert ndx > -0.01 && ndx < 0.01 && ndz > 1.19
+
+    // 3. Happy Ghast (60) rain regen + Froglight biome mapping + Armadillo roll/brush
+    let hgs = MobAiState.new()
+    hgs.timer = 19
+    let hginp = MobTickInput.default()
+    hginp.hp = 15.0f32; hginp.max_hp = 20.0f32; hginp.in_rain = true
+    let hga = mob_brain_tick(60, mut hgs, hginp)
+    assert hga.heal_self == 1.0f32
+
+    assert frog_froglight_for_variant(frog_variant_for_biome(0.8)) == ITM_OCHRE_FROGLIGHT
+    assert frog_froglight_for_variant(frog_variant_for_biome(2.0)) == ITM_PEARLESCENT_FROGLIGHT
+    assert frog_froglight_for_variant(frog_variant_for_biome(0.0)) == ITM_VERDANT_FROGLIGHT
+
+    let arms = MobAiState.new()
+    let arm_res = mob_brain_interact(4, mut arms, ITM_BRUSH, false, false, 1, 0u64)
+    assert arm_res.handled && arm_res.give_item_id == ITM_ARMADILLO_SCUTE
+
+    // 4. Dolphin's Grace, Pufferfish puff, Equine tame/jump, Ender Dragon & Wither phases
+    assert dolphin_grant_grace(true, 64.0)
+    let (pf, pft, pfd) = pufferfish_puff_state(4.0)
+    assert pf == 2 && pft == 120 && pfd == 3
+    let (tamed, _) = equine_tame_step(50, 100, 10u64)
+    assert tamed
+    assert equine_jump_impulse(100, 0.8) > 0.79
+    assert wither_is_armored(140.0f32, 300.0f32)
+    let (dp, _) = ender_dragon_phase_step(0, 360, 4, 400.0)
+    assert dp == 2 // LANDING_APPROACH
+}

@@ -1,0 +1,2461 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.server
+
+pub const LISTENER_TOKEN: u64 = 9223372036854775808u64
+pub const STDIN_TOKEN: u64 = 9223372036854775809u64
+pub const RCON_LISTENER_TOKEN: u64 = 9223372036854775810u64
+pub const QUERY_UDP_TOKEN: u64 = 9223372036854775811u64
+pub const SIGNAL_TOKEN: u64 = 9223372036854775812u64
+pub const METRICS_LISTENER_TOKEN: u64 = 9223372036854775813u64
+pub const RCON_CLIENT_BIT: u64 = 4611686018427387904u64
+pub const MAX_CLIENT_OUTBOX: u64 = 16_777_216u64
+pub const MAX_CLIENT_INBOX: u64 = 2_097_152u64
+pub const MAX_PKTS_PER_TICK: u32 = 64u32
+pub const MAX_ACTIONS_PER_TICK: u32 = 16u32
+
+pub struct RconClient {
+    pub fd: i32,
+    pub authed: bool,
+    pub inbox: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub closed: bool,
+}
+pub const TICK_NS: u64 = 50_000_000u64
+pub const DEFAULT_VIEW_DIST: i32 = 10
+pub const MAX_PLAYERS: i32 = 1000
+pub const WORLD_DIR: str = "world"
+pub const DEFAULT_SEED: u64 = 12345u64
+pub const AUTOSAVE_INTERVAL: i64 = 6000i64
+
+@derive(Copy, Eq)
+pub enum ConnState {
+    Handshake
+    Status
+    Login
+    Configuration
+    Play
+}
+
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+@derive(Copy)
+pub struct ItemEntity {
+    pub eid: i32,
+    pub dim: i32,
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub stack: crimson.survival.ItemStack,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub pickup_delay: i32,
+    pub age: i32,
+    pub on_ground: bool,
+    pub dead: bool,
+}
+
+pub struct FurnaceState {
+    pub input: crimson.survival.ItemStack,
+    pub fuel: crimson.survival.ItemStack,
+    pub output: crimson.survival.ItemStack,
+    pub burn_time: i16,
+    pub burn_total: i16,
+    pub cook_time: i16,
+    pub kind: u8, // 0=furnace, 1=blast_furnace, 2=smoker
+}
+
+pub fn FurnaceState.empty() -> FurnaceState {
+    FurnaceState.of_kind(0u8)
+}
+
+pub fn FurnaceState.of_kind(kind: u8) -> FurnaceState {
+    FurnaceState {
+        input: crimson.survival.ItemStack.empty(),
+        fuel: crimson.survival.ItemStack.empty(),
+        output: crimson.survival.ItemStack.empty(),
+        burn_time: 0i16,
+        burn_total: 0i16,
+        cook_time: 0i16,
+        kind: kind,
+    }
+}
+
+@derive(Copy)
+pub struct LiveProjectile {
+    pub eid: i32,
+    pub dim: i32,
+    pub owner_fd: i32,
+    pub owner_eid: i32,
+    pub entity_type: i32, // 6=arrow, 40=egg, 45=ender_pearl, 110=splash_potion, 111=lingering_potion, 125=snowball, 141=trident
+    pub st: crimson_mobs.projectiles_vehicles.ProjectileState,
+    pub potion_id: i16,
+    pub flame: bool,
+    pub punch: i32,
+    pub age: i32,
+    pub dead: bool,
+}
+
+@derive(Copy)
+pub struct LiveVehicle {
+    pub eid: i32,
+    pub dim: i32,
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub kind: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vz: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub rider_fd: i32,
+    pub fuel_ticks: i32,
+    pub dead: bool,
+}
+
+@derive(Copy)
+pub struct SculkSensorRec {
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub is_calibrated: bool,
+    pub active_until: i64,
+    pub last_freq: i32,
+    pub needs_rs: bool,
+}
+
+@derive(Copy)
+pub struct TimedResetRec {
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub reset_tick: i64,
+    pub orig_state: u16,
+}
+
+pub struct Conn {
+    pub fd: i32,
+    pub state: ConnState,
+    pub compression_threshold: i32,
+    pub encrypted: bool,
+    pub awaiting_key: bool,
+    pub awaiting_options_applied: bool,
+    pub forwarded_ip: str,
+    pub bungee_forwarded: bool,
+    pub awaiting_velocity: bool,
+    pub velocity_msg_id: i32,
+    pub awaiting_resource_pack: bool,
+    pub known_packs_done: bool,
+    pub enc_salt: i64,
+    pub enc_should_auth: bool,
+    pub enc_kp: crimson.crypto_mc.SessionKeyPair,
+    pub enc_tx: crimson.crypto_mc.Aes128Cfb8,
+    pub enc_rx: crimson.crypto_mc.Aes128Cfb8,
+    pub outbox_enc_pos: u64,
+    pub inbox: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub pkts_this_tick: u32,
+    pub actions_this_tick: u32,
+    pub entity_id: i32,
+    pub name: str,
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub gamemode: i32,
+    pub dim: i32,
+    pub portal_cd: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+    pub moved_this_tick: bool,
+    pub health: f32,
+    pub food: i32,
+    pub saturation: f32,
+    pub exhaustion: f32,
+    pub fall_distance: f64,
+    pub invuln_ticks: i32,
+    pub regen_ticks: i32,
+    pub dead: bool,
+    pub has_respawn: bool,
+    pub respawn_x: i32,
+    pub respawn_y: i32,
+    pub respawn_z: i32,
+    pub held_slot: u64,
+    pub inv: crimson.survival.Inventory,
+    pub open_container_id: i32,
+    pub open_menu_type: i32,
+    pub open_block_pos: i64,
+    pub open_block_pos2: i64,
+    pub bobber_eid: i32,
+    pub craft3: Vec<crimson.survival.ItemStack>,
+    pub work_slots: Vec<crimson.survival.ItemStack>,
+    pub stonecut_idx: i32,
+    pub anvil_name: str,
+    pub enchant_seed: i32,
+    pub trade_idx: i32,
+    pub xp_level: i32,
+    pub xp_total: i32,
+    pub xp_progress: f32,
+    pub air_supply: i32,
+    pub fire_ticks: i32,
+    pub riding_eid: i32,
+    pub eff_ids: Vec<i32>,
+    pub eff_amps: Vec<i32>,
+    pub eff_durs: Vec<i32>,
+    pub is_blocking: bool,
+    pub is_sleeping: bool,
+    pub write_watched: bool,
+    pub is_gliding: bool,
+    pub is_sneaking: bool,
+    pub is_sprinting: bool,
+    pub mace_safe_fall: bool,
+    pub ticks_since_rest: i64,
+    pub bundle_items: Vec<crimson.survival.ItemStack>,
+    pub horn_cd_until: i64,
+    pub attr_bases: Map<i32, f64>,
+    pub attr_mod_ids: Vec<(i32, str, f64, i32)>,
+    pub drag_mode: i32,
+    pub drag_slots: Vec<i16>,
+    pub next_cid: i32,
+    pub center_cx: i32,
+    pub center_cz: i32,
+    pub view_dist: i32,
+    pub awaiting_batch_ack: bool,
+    pub chunks_per_tick: f32,
+    pub sent_chunks: Set<i64>,
+    pub delivered_chunks: Set<i64>,
+    pub chunk_queue: Vec<i64>,
+    pub queue_head: u64,
+    pub advs: crimson_server_core.PlayerAdvancements,
+    pub stats: crimson_server_core.StatsCounter,
+    pub profile_props: Vec<crimson.auth.ProfileProperty>,
+    pub rb_open: [bool; 4],
+    pub rb_filt: [bool; 4],
+    pub stat_play_time: i32,
+    pub stat_deaths: i32,
+    pub stat_mob_kills: i32,
+    pub stat_walk_cm: i32,
+    pub stat_damage_dealt: i32,
+    pub stat_damage_taken: i32,
+    pub stat_killed_kinds: Map<i32, i32>,
+    pub is_flying: bool,
+    pub ping_ms: i32,
+    pub last_ka_ack_tick: i64,
+    pub last_sent_flags: u8,
+    pub last_sent_air: i32,
+    pub awaiting_teleport_id: i32,
+    pub awaiting_tp_ticks: i32,
+    pub last_bucket_tick: i64,
+    pub brushing_active: bool,
+    pub brushing_x: i32,
+    pub brushing_y: i32,
+    pub brushing_z: i32,
+    pub brushing_ticks: i32,
+    pub closed: bool,
+}
+
+pub fn Conn.new(fd: i32) -> Conn {
+    let c3: Vec<crimson.survival.ItemStack> = Vec.with_capacity(10)
+    for _ in 0..10u64 { c3.push(crimson.survival.ItemStack.empty()) }
+    let ws: Vec<crimson.survival.ItemStack> = Vec.with_capacity(5)
+    for _ in 0..5u64 { ws.push(crimson.survival.ItemStack.empty()) }
+    Conn {
+        fd: fd,
+        state: .Handshake,
+        compression_threshold: -1,
+        encrypted: false,
+        awaiting_key: false,
+        awaiting_options_applied: false,
+        forwarded_ip: "",
+        bungee_forwarded: false,
+        awaiting_velocity: false,
+        velocity_msg_id: 0,
+        awaiting_resource_pack: false,
+        known_packs_done: false,
+        enc_salt: 0i64,
+        enc_should_auth: false,
+        enc_kp: crimson.crypto_mc.SessionKeyPair.empty(),
+        enc_tx: crimson.crypto_mc.Aes128Cfb8.empty(),
+        enc_rx: crimson.crypto_mc.Aes128Cfb8.empty(),
+        outbox_enc_pos: 0u64,
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: std.bytes.Bytes.with_capacity(65536),
+        pkts_this_tick: 0u32,
+        actions_this_tick: 0u32,
+        entity_id: 0,
+        name: "",
+        uuid_hi: 0u64,
+        uuid_lo: 0u64,
+        gamemode: 0, // Survival default!
+        dim: crimson.sim.DIM_OVERWORLD,
+        portal_cd: 0,
+        x: 0.5,
+        y: 80.0,
+        z: 0.5,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: false,
+        moved_this_tick: false,
+        health: 20.0f32,
+        food: 20,
+        saturation: 5.0f32,
+        exhaustion: 0.0f32,
+        fall_distance: 0.0,
+        invuln_ticks: 0,
+        regen_ticks: 0,
+        dead: false,
+        has_respawn: false,
+        respawn_x: 0,
+        respawn_y: 80,
+        respawn_z: 0,
+        held_slot: 0u64,
+        inv: crimson.survival.Inventory.new(),
+        open_container_id: 0,
+        open_menu_type: 0,
+        open_block_pos: 0i64,
+        open_block_pos2: -1i64,
+        bobber_eid: -1,
+        craft3: c3,
+        work_slots: ws,
+        stonecut_idx: 0,
+        anvil_name: "",
+        enchant_seed: 1337,
+        trade_idx: 0,
+        xp_level: 0,
+        xp_total: 0,
+        xp_progress: 0.0f32,
+        air_supply: 300,
+        fire_ticks: 0,
+        riding_eid: -1,
+        eff_ids: [],
+        eff_amps: [],
+        eff_durs: [],
+        is_blocking: false,
+        is_sleeping: false,
+        write_watched: false,
+        is_gliding: false,
+        is_sneaking: false,
+        is_sprinting: false,
+        mace_safe_fall: false,
+        ticks_since_rest: 0i64,
+        bundle_items: [],
+        horn_cd_until: 0i64,
+        attr_bases: Map.new(),
+        attr_mod_ids: [],
+        drag_mode: -1,
+        drag_slots: [],
+        next_cid: 1,
+        center_cx: 0,
+        center_cz: 0,
+        view_dist: DEFAULT_VIEW_DIST,
+        awaiting_batch_ack: false,
+        chunks_per_tick: 16.0f32,
+        sent_chunks: Set.new(),
+        delivered_chunks: Set.new(),
+        chunk_queue: [],
+        queue_head: 0u64,
+        advs: crimson_server_core.player_advancements_new(),
+        stats: crimson_server_core.stats_new(),
+        profile_props: Vec.new(),
+        rb_open: [false, false, false, false],
+        rb_filt: [false, false, false, false],
+        stat_play_time: 0,
+        stat_deaths: 0,
+        stat_mob_kills: 0,
+        stat_walk_cm: 0,
+        stat_damage_dealt: 0,
+        stat_damage_taken: 0,
+        stat_killed_kinds: Map.new(),
+        is_flying: false,
+        ping_ms: 1,
+        last_ka_ack_tick: 0i64,
+        last_sent_flags: 0u8,
+        last_sent_air: 300,
+        awaiting_teleport_id: -1,
+        awaiting_tp_ticks: 0,
+        last_bucket_tick: -100i64,
+        brushing_active: false,
+        brushing_x: 0,
+        brushing_y: 0,
+        brushing_z: 0,
+        brushing_ticks: 0,
+        closed: false,
+    }
+}
+
+pub struct SignData {
+    pub front: Vec<str>,
+    pub back: Vec<str>,
+    pub be_kind: i32,
+    pub waxed: bool,
+    pub front_color: str,
+    pub front_glow: bool,
+    pub back_color: str,
+    pub back_glow: bool,
+}
+
+@derive(Copy)
+pub struct BeaconData {
+    pub dim: i32,
+    pub primary_eff: i32,
+    pub secondary_eff: i32,
+}
+
+pub struct CampfireData {
+    pub dim: i32,
+    pub raw_items: Vec<i32>,
+    pub out_items: Vec<i32>,
+    pub cook_ticks: Vec<i32>,
+}
+
+pub struct CustomBossBar {
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub title: str,
+    pub val: i32,
+    pub max_val: i32,
+    pub color: i32,
+    pub visible: bool,
+}
+
+pub enum BgStructReq {
+    CheckTerrain { key: i64 }
+    CheckDecorate3x3 {
+        key: i64,
+        cx: i32,
+        cz: i32,
+        seed: u64,
+        force_full: bool,
+        chunks9: Vec<crimson.chunk.Chunk>,
+    }
+}
+
+pub enum BgReq {
+    Terrain { key: i64 }
+    TerrainBearded { key: i64, beard: crimson.struct_placement.Beardifier }
+    Decorate3x3 {
+        key: i64,
+        cx: i32,
+        cz: i32,
+        seed: u64,
+        chunks9: Vec<crimson.chunk.Chunk>,
+    }
+    Decorate3x3Struct {
+        key: i64,
+        cx: i32,
+        cz: i32,
+        seed: u64,
+        chunks9: Vec<crimson.chunk.Chunk>,
+        jigs: Vec<crimson.struct_jigsaw.JigsawStart>,
+        clas: Vec<crimson.worldgen_pipeline.ClassicStart>,
+    }
+    LightWire {
+        key: i64,
+        cx: i32,
+        cz: i32,
+        sections: Vec<crimson.chunk.Section>,
+        surface_hm: Vec<i32>,
+        dim: i32,
+        threshold: i32,
+    }
+    Relight3x3 {
+        dim: i32,
+        cxs: Vec<i32>,
+        czs: Vec<i32>,
+        sec_lists: Vec<Vec<crimson.chunk.Section>>,
+        threshold: i32,
+    }
+}
+
+pub enum BgDone {
+    Terrain { key: i64, ch: crimson.chunk.Chunk }
+    Decorate3x3 {
+        key: i64,
+        cx: i32,
+        cz: i32,
+        chunks9: Vec<crimson.chunk.Chunk>,
+    }
+    LightWire {
+        key: i64,
+        sections: Vec<crimson.chunk.Section>,
+        surface_hm: Vec<i32>,
+        wire_cache: std.bytes.Bytes,
+        has_spawner: bool,
+        rt_mask: u32,
+    }
+    Relight3x3 {
+        dim: i32,
+        entries: Vec<crimson.lighting.ChunkLightEntry>,
+        pkts: Vec<std.bytes.Bytes>,
+    }
+}
+
+pub struct MoverPkt {
+    pub fd: i32,
+    pub dim: i32,
+    pub x: f64,
+    pub z: f64,
+    pub data: std.bytes.Bytes,
+}
+
+
+struct TrialSpawnerRun {
+    pub pk: i64,
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub ominous: bool,
+    pub eids: Vec<i32>,
+}
+
+@derive(Copy)
+struct BreathCloud {
+    pub eid: i32,
+    pub dim: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub radius: f32,
+    pub ttl: i32,
+}
+
+pub struct Server {
+    pub conns: Vec<Option<Conn>>,
+    pub active_fds: Vec<i32>,
+    pub chunks: Map<i64, crimson.chunk.Chunk>,
+    pub nether_chunks: Map<i64, crimson.chunk.Chunk>,
+    pub end_chunks: Map<i64, crimson.chunk.Chunk>,
+    pub worldgen: crimson.worldgen.Generator,
+    pub wg_pipe: crimson.worldgen_pipeline.WorldgenPipeline,
+    pub rt_states: crimson.ws_random_ticks.RtStates,
+    pub rt_visited: Set<i64>,
+    pub tickets: crimson.ws_spawn_chunks.TicketManager,
+    pub rand_tick_lcg: i32,
+    pub random_tick_speed: i32,
+    pub rt_rng: crimson.random.Lcg48Rng,
+    pub gen_buf: crimson.worldgen.GenChunk,
+    pub light_scratch: crimson.lighting.Scratch,
+    pub light_buf: crimson.lighting.Light,
+    pub tick_queue: crimson.sim.TickQueue,
+    pub due_ticks: Vec<crimson.sim.ScheduledTick>,
+    pub falling_blocks: Vec<crimson.sim.FallingBlock>,
+    pub tnts: Vec<crimson.sim.PrimedTnt>,
+    pub mobs: Vec<crimson.sim.MobEntity>,
+    pub projectiles: Vec<LiveProjectile>,
+    pub vehicles: Vec<LiveVehicle>,
+    pub tables: crimson.blocks.BlockTables,
+    pub survival: crimson.survival.SurvivalTables,
+    pub block_meta: crimson_gameplay.block_meta.BlockMetaTables,
+    pub loot_tables: crimson_gameplay.loot.LootTables,
+    pub place_tables: crimson_gameplay.placement_tables.PlacementTables,
+    pub redstone_tables: crimson_gameplay.redstone_tables.RedstoneTables,
+    pub ff_tables: crimson_entities.fluids_fire_tables.FluidsFireTables,
+    pub ff_rng: crimson_entities.fluids_fire.LegacyRng,
+    pub loot_rng: crimson_gameplay.loot.LegacyRng,
+    pub srv_state: crimson_server_core.ServerState,
+    pub adv_reg: crimson_server_core.AdvancementRegistry,
+    pub collision_tables: crimson_entities.collision_tables.CollisionTables,
+    pub item_tables: crimson_entities.item_tables.ItemTables,
+    pub recipe_db: crimson_entities.recipe_tables.RecipeDb,
+    pub entity_reg: crimson_mobs.entity_tables.EntityRegistry,
+    pub entity_loot_db: crimson_mobs.entity_tables.EntityLootDb,
+    pub mob_ai_db: crimson_mobs.mob_ai_tables.MobAiDb,
+    pub path_tables: crimson_mobs.path_tables.PathTables,
+    pub mob_paths: Map<i32, Vec<crimson_mobs.pathfinding.PathPos>>,
+    pub mob_path_idx: Map<i32, u64>,
+    pub mob_path_cd: Map<i32, i32>,
+    pub villager_gossip: Map<i32, crimson_mobs.mob_ai.GossipEntry>,
+    pub villager_econ_gossips: Map<i32, crimson.villager_economy.VillagerGossips>,
+    pub player_placed_chests: Map<i64, bool>,
+    pub chest_loot_tables: Map<i64, str>,
+    pub warden_brains: Map<i32, crimson.mob_brain.WardenBrain>,
+    pub has_warden: bool,
+    pub villager_brains: Map<i32, crimson.mob_brain.VillagerBrain>,
+    pub camel_dash_cd: Map<i32, i32>,
+    pub axolotl_play_dead: Map<i32, i32>,
+    pub dolphin_treasure_ticks: Map<i32, i32>,
+    pub bee_brains: Map<i32, crimson.mob_brain.BeeBrain>,
+    pub sniffer_brains: Map<i32, crimson.mob_brain.SnifferBrain>,
+    pub panda_genes: Map<i32, crimson.mob_brain.PandaGenes>,
+    pub fox_brains: Map<i32, crimson.mob_brain.FoxBrain>,
+    pub mob_tags: Map<i32, Vec<str>>,
+    pub mob_leashes: Map<i32, i32>,
+    pub datapacks: crimson.cmd_engine.DatapackStore,
+    pub custom_bossbars: Map<str, CustomBossBar>,
+    pub waterlog_lut: crimson.world_mechanics.WaterlogLut,
+    pub anvil_lut: crimson.anvil_lut.AnvilLut,
+    pub bookshelves: Map<i64, Vec<crimson.survival.ItemStack>>,
+    pub decorated_pots: Map<i64, crimson.survival.ItemStack>,
+    pub conduits: Map<i64, i32>,
+    pub last_cmd_result: i32,
+    pub registry_frames_comp: std.bytes.Bytes,
+    pub update_recipes_comp: std.bytes.Bytes,
+    pub tab_header: str,
+    pub tab_footer: str,
+    pub difficulty_locked: bool,
+    pub cmd_blocks: Map<i64, str>,
+    pub crafter_disabled: Map<i64, u16>,
+    pub tx: crimson.packets.PacketTx,
+    pub rx_isc: std.compress.deflate.InflateScratch,
+    pub rx_ibuf: Vec<u8>,
+    pub bcast: std.bytes.Bytes,
+    pub self_bcast: std.bytes.Bytes,
+    pub self_bcast_dim: i32,
+    pub in_tick: bool,
+    pub items: Vec<ItemEntity>,
+    pub chests: Map<i64, Vec<crimson.survival.ItemStack>>,
+    pub chest_keys: Vec<i64>,
+    pub furnaces: Map<i64, FurnaceState>,
+    pub furnace_keys: Vec<i64>,
+    pub brewing_stands: Map<i64, crimson_entities.recipes_be.BrewingStandBe>,
+    pub brewing_keys: Vec<i64>,
+    pub hoppers: Map<i64, Vec<crimson.survival.ItemStack>>,
+    pub hopper_keys: Vec<i64>,
+    pub hopper_dims: Map<i64, i32>,
+    pub hopper_cd: Map<i64, i32>,
+    pub dispensers: Map<i64, Vec<crimson.survival.ItemStack>>,
+    pub dirty_chunk_keys: Vec<i64>,
+    pub dirty_nether_keys: Vec<i64>,
+    pub dirty_end_keys: Vec<i64>,
+    pub dirty_light_chunks: Vec<(i32, i32, i32)>,
+    pub pending_light_bcasts: Vec<(i32, std.bytes.Bytes)>,
+    pub active_detector_rails: Vec<(i32, i32, i32, i32)>,
+    pub cmd_storage: Map<str, Map<str, str>>,
+    pub mob_ai_states: Map<i32, crimson.mob_brain.MobAiState>,
+    pub dragon_defeated: bool,
+    pub raid_active: bool,
+    pub raid_wave: i32,
+    pub raid_total_raiders: i32,
+    pub raid_x: f64,
+    pub raid_y: f64,
+    pub raid_z: f64,
+    pub raid_boss_hi: u64,
+    pub raid_boss_lo: u64,
+    pub raid_eids: Vec<i32>,
+    pub vault_opened: Map<i64, bool>,
+    pub trial_cd: Map<i64, i64>,
+    pub trial_mob_kinds: Map<i64, i32>,
+    pub trial_runs: Vec<TrialSpawnerRun>,
+    pub vault_player_opens: Map<i64, Vec<i32>>,
+    pub breath_clouds: Vec<BreathCloud>,
+    pub villager_profs: Map<i32, i32>,
+    // Bucket 3: Persistent entity NBT metadata maps (CustomName, Visible, Silent, Glowing, NoGravity, Invulnerable)
+    pub mob_custom_names: Map<i32, str>,
+    pub mob_name_visible: Map<i32, bool>,
+    pub mob_silent: Map<i32, bool>,
+    pub mob_glowing: Map<i32, bool>,
+    pub mob_no_gravity: Map<i32, bool>,
+    pub mob_invuln: Map<i32, bool>,
+    pub query_challenge: i32,
+    pub ops_list: Vec<Vec<u8>>,
+    pub enforce_op: bool,
+    pub signs: Map<i64, SignData>,
+    pub sign_keys: Vec<i64>,
+    pub beacons: Map<i64, BeaconData>,
+    pub beacon_keys: Vec<i64>,
+    pub jukeboxes: Map<i64, i32>,
+    pub sculk_sensors: Vec<SculkSensorRec>,
+    pub daylight_detectors: Vec<(i32, i32, i32, i32)>,
+    pub timed_resets: Vec<TimedResetRec>,
+    pub rs_scheduled_ticks: Vec<crimson.tech_mechanics.RsSchedTick>,
+    pub rs_block_events: Vec<crimson.tech_mechanics.RsBlockEvent>,
+    pub rs_sub_tick_seq: u64,
+    pub piston_ext_tick: Map<i64, i64>,
+    pub campfires: Map<i64, CampfireData>,
+    pub campfire_keys: Vec<i64>,
+    pub lectern_pages: Map<i64, i32>,
+    pub shulker_stash: Vec<Vec<crimson.survival.ItemStack>>,
+    pub favicon: str,
+    pub rcon_clients: Map<i32, RconClient>,
+    pub spiral_dx: Vec<i32>,
+    pub spiral_dz: Vec<i32>,
+    pub world_seed: u64,
+    pub cfg: crimson.config.ServerConfig,
+    pub spawn_x: i32,
+    pub spawn_y: i32,
+    pub spawn_z: i32,
+    pub next_entity_id: i32,
+    pub next_map_id: i32,
+    pub next_teleport_id: i32,
+    pub rng_state: u64,
+    pub online_play: u64,
+    pub tick_count: i64,
+    pub plugins: PluginManager,
+    pub restart_requested: bool,
+    pub day_time: i64,
+    pub last_raining: bool,
+    pub last_rain_level: f32,
+    pub last_thunder_level: f32,
+    pub tick_samples: Vec<u64>,
+    pub tick_sample_pos: u64,
+    pub prof_chunks_ns: Vec<u64>,
+    pub prof_redstone_ns: Vec<u64>,
+    pub prof_mobs_ns: Vec<u64>,
+    pub prof_entities_ns: Vec<u64>,
+    pub prof_lighting_ns: Vec<u64>,
+    pub prof_net_ns: Vec<u64>,
+    pub prof_samples: u64,
+    pub stdin_buf: std.bytes.Bytes,
+    pub stdin_active: bool,
+    pub running: bool,
+    pub total_chunks_generated: u64,
+    pub total_chunks_sent: u64,
+    pub pending_terrain: Set<i64>,
+    pub pending_lw: Set<i64>,
+    pub decor_queue: Vec<i64>,
+    pub decor_queued: Set<i64>,
+    pub decor_head: u64,
+    pub missing_regions: Set<i64>,
+    pub decor_locked: Set<i64>,
+    pub decor_inflight: u64,
+    pub banned_ips: Vec<str>,
+    pub default_gamemode: i32,
+    pub autosave_enabled: bool,
+    pub idle_timeout_minutes: i32,
+    pub scheduled_fns: Vec<crimson.cmd_engine.ScheduledFn>,
+    pub stopwatches: Vec<crimson.cmd_engine.StopwatchEntry>,
+    pub random_seqs: Map<str, u64>,
+    pub waypoints: Vec<crimson.cmd_engine.WaypointEntry>,
+    pub disabled_datapacks: Vec<str>,
+    pub posteffects: Vec<str>,
+    pub fn_return_flag: bool,
+    pub fn_return_val: i32,
+    pub debug_profiling: bool,
+    pub perf_profiling: bool,
+    pub jfr_profiling: bool,
+}
+
+fn build_spiral(radius: i32) -> (Vec<i32>, Vec<i32>) {
+    let dxs: Vec<i32> = []
+    let dzs: Vec<i32> = []
+    dxs.push(0)
+    dzs.push(0)
+    for r in 1..=(radius.to_u64()) {
+        let ri = r.to_i32()
+        for dz in (-ri)..=ri {
+            for dx in (-ri)..=ri {
+                let ax = if dx < 0 { -dx } else { dx }
+                let az = if dz < 0 { -dz } else { dz }
+                let cheb = if ax > az { ax } else { az }
+                if cheb == ri {
+                    dxs.push(dx)
+                    dzs.push(dz)
+                }
+            }
+        }
+    }
+    (dxs, dzs)
+}
+
+@overflow(wrap)
+fn next_rand(mut s: Server) -> u64 {
+    let x = s.rng_state + 0x9E37_79B9_7F4A_7C15u64
+    s.rng_state = x
+    let z = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+fn rand_unit(mut s: Server) -> f64 {
+    ((next_rand(mut s) >> 11u64).to_f64()) / 9007199254740992.0
+}
+
+pub fn Server.new(
+    move cfg: crimson.config.ServerConfig,
+    move config_burst_comp: std.bytes.Bytes,
+    move tables: crimson.blocks.BlockTables,
+    move survival: crimson.survival.SurvivalTables,
+    move tx: crimson.packets.PacketTx,
+) -> Server needs { std.sys.Fs, std.tasks.Tasks } {
+    let vd = cfg.view_distance
+    let seed = cfg.seed
+    let (dxs, dzs) = build_spiral(vd)
+    let samples = Vec.with_capacity(100)
+    for _ in 0..100u64 { samples.push(0u64) }
+    let wg_opt: Option<crimson.worldgen.Generator> = .None
+    let wp_opt: Option<crimson.worldgen_pipeline.WorldgenPipeline> = .None
+    let rdb_opt: Option<crimson_entities.recipe_tables.RecipeDb> = .None
+    scope(max_concurrency = 4) {
+        let lt_init = cfg.level_type
+        let t_wg = fork { crimson.worldgen.Generator.new_with_type(seed, lt_init) }
+        let t_wp = fork { crimson.worldgen_pipeline.WorldgenPipeline.new_parallel_with_type(seed, lt_init) }
+        let t_rd = fork { crimson_entities.recipe_tables.load_recipe_db() }
+        wg_opt = .Some(std.tasks.Task.join_ok(move t_wg))
+        wp_opt = .Some(std.tasks.Task.join_ok(move t_wp))
+        rdb_opt = .Some(std.tasks.Task.join_ok(move t_rd))
+    }
+    let .Some(init_wg) = move wg_opt else { assert false }
+    let .Some(init_wp) = move wp_opt else { assert false }
+    let .Some(rdb) = move rdb_opt else { assert false }
+    let ur_comp = std.bytes.Bytes.with_capacity(8192)
+    crimson.packets.write_update_recipes_from_db(mut ur_comp, mut tx, crimson.proto.COMPRESSION_THRESHOLD, rdb)
+    let th_init = "${cfg.tab_header}"
+    let tf_init = "${cfg.tab_footer}"
+    Server {
+        conns: [],
+        active_fds: [],
+        chunks: Map.new(),
+        nether_chunks: Map.new(),
+        end_chunks: Map.new(),
+        worldgen: move init_wg,
+        wg_pipe: move init_wp,
+        rt_states: crimson.ws_random_ticks.RtStates.load("data/rt_states.bin"),
+        tickets: crimson.ws_spawn_chunks.TicketManager.new(),
+        rt_visited: Set.new(),
+        rand_tick_lcg: 1234567,
+        random_tick_speed: 3,
+        rt_rng: crimson.random.Lcg48Rng.new(seed ^ 0x5EED_CAFEu64),
+        gen_buf: crimson.worldgen.GenChunk.new(),
+        light_scratch: crimson.lighting.Scratch.new(),
+        light_buf: crimson.lighting.Light.new(),
+        tick_queue: crimson.sim.TickQueue.new(),
+        due_ticks: Vec.with_capacity(64),
+        falling_blocks: [],
+        tnts: [],
+        mobs: [],
+        projectiles: [],
+        vehicles: [],
+        tables: move tables,
+        survival: move survival,
+        block_meta: crimson_gameplay.block_meta.BlockMetaTables.new(),
+        loot_tables: crimson_gameplay.loot.LootTables.new(),
+        place_tables: crimson_gameplay.placement_tables.PlacementTables.new(),
+        redstone_tables: crimson_gameplay.redstone_tables.build_redstone_tables(),
+        ff_tables: crimson_entities.fluids_fire_tables.load_fluids_fire_tables(),
+        ff_rng: crimson_entities.fluids_fire.legacy_rng_new(seed.to_i64() ^ 0xF17E_F100i64),
+        loot_rng: crimson_gameplay.loot.LegacyRng.new(seed.to_i64() ^ 0x1007_7AB1i64),
+        srv_state: crimson_server_core.server_state_new(seed.to_i64()),
+        adv_reg: crimson_server_core.load_all_advancements(),
+        collision_tables: crimson_entities.collision_tables.load_collision_tables(),
+        item_tables: crimson_entities.item_tables.load_item_tables(),
+        recipe_db: rdb,
+        entity_reg: crimson_mobs.entity_tables.load_entity_registry(),
+        entity_loot_db: crimson_mobs.entity_tables.load_entity_loot_db(),
+        mob_ai_db: crimson_mobs.mob_ai_tables.load_mob_ai_db(),
+        path_tables: crimson_mobs.path_tables.load_path_tables(),
+        mob_paths: Map.new(),
+        mob_path_idx: Map.new(),
+        mob_path_cd: Map.new(),
+        villager_gossip: Map.new(),
+        villager_econ_gossips: Map.new(),
+        player_placed_chests: Map.new(),
+        chest_loot_tables: Map.new(),
+        warden_brains: Map.new(),
+        has_warden: false,
+        villager_brains: Map.new(),
+        camel_dash_cd: Map.new(),
+        axolotl_play_dead: Map.new(),
+        dolphin_treasure_ticks: Map.new(),
+        bee_brains: Map.new(),
+        sniffer_brains: Map.new(),
+        panda_genes: Map.new(),
+        fox_brains: Map.new(),
+        mob_tags: Map.new(),
+        mob_leashes: Map.new(),
+        datapacks: crimson.cmd_engine.load_datapacks(cfg.world_dir),
+        custom_bossbars: Map.new(),
+        waterlog_lut: crimson.world_mechanics.WaterlogLut.load("data/waterlog_lut.bin"),
+        anvil_lut: crimson.anvil_lut.AnvilLut.load("data/anvil_lut.bin"),
+        bookshelves: Map.new(),
+        decorated_pots: Map.new(),
+        conduits: Map.new(),
+        last_cmd_result: 0,
+        registry_frames_comp: move config_burst_comp,
+        update_recipes_comp: move ur_comp,
+        tab_header: th_init,
+        tab_footer: tf_init,
+        difficulty_locked: false,
+        cmd_blocks: Map.new(),
+        crafter_disabled: Map.new(),
+        tx: move tx,
+        rx_isc: std.compress.deflate.InflateScratch.new(),
+        rx_ibuf: Vec.with_capacity(4096),
+        bcast: std.bytes.Bytes.with_capacity(8192),
+        items: [],
+        chests: Map.new(),
+        chest_keys: [],
+        furnaces: Map.new(),
+        furnace_keys: [],
+        brewing_stands: Map.new(),
+        brewing_keys: [],
+        hoppers: Map.new(),
+        hopper_keys: [],
+        hopper_dims: Map.new(),
+        hopper_cd: Map.new(),
+        dispensers: Map.new(),
+        dirty_chunk_keys: [],
+        dirty_nether_keys: [],
+        dirty_end_keys: [],
+        dirty_light_chunks: [],
+        pending_light_bcasts: [],
+        active_detector_rails: [],
+        cmd_storage: Map.new(),
+        mob_ai_states: Map.new(),
+        dragon_defeated: false,
+        raid_active: false,
+        raid_wave: 0,
+        raid_total_raiders: 0,
+        raid_x: 0.0,
+        raid_y: 64.0,
+        raid_z: 0.0,
+        raid_boss_hi: 0u64,
+        raid_boss_lo: 0u64,
+        raid_eids: [],
+        vault_opened: Map.new(),
+        trial_cd: Map.new(),
+        trial_mob_kinds: Map.new(),
+        trial_runs: [],
+        vault_player_opens: Map.new(),
+        breath_clouds: [],
+        villager_profs: Map.new(),
+        mob_custom_names: Map.new(),
+        mob_name_visible: Map.new(),
+        mob_silent: Map.new(),
+        mob_glowing: Map.new(),
+        mob_no_gravity: Map.new(),
+        mob_invuln: Map.new(),
+        query_challenge: 13374291,
+        ops_list: [],
+        enforce_op: false,
+        signs: Map.new(),
+        sign_keys: [],
+        beacons: Map.new(),
+        beacon_keys: [],
+        jukeboxes: Map.new(),
+        sculk_sensors: [],
+        daylight_detectors: [],
+        timed_resets: [],
+        rs_scheduled_ticks: [],
+        rs_block_events: [],
+        rs_sub_tick_seq: 1u64,
+        piston_ext_tick: Map.new(),
+        campfires: Map.new(),
+        campfire_keys: [],
+        lectern_pages: Map.new(),
+        shulker_stash: [],
+        favicon: load_server_icon_b64(),
+        rcon_clients: Map.new(),
+        spiral_dx: dxs,
+        spiral_dz: dzs,
+        world_seed: seed,
+        cfg: move cfg,
+        spawn_x: 0,
+        spawn_y: 80,
+        spawn_z: 0,
+        next_entity_id: 1,
+        next_map_id: 1,
+        next_teleport_id: 2,
+        rng_state: 0x1234_5678_9ABC_DEF0u64,
+        online_play: 0u64,
+        tick_count: 0i64,
+        plugins: plugin_manager_new(),
+        restart_requested: false,
+        day_time: 6000i64,
+        last_raining: false,
+        last_rain_level: 0.0f32,
+        last_thunder_level: 0.0f32,
+        tick_samples: samples.clone(),
+        tick_sample_pos: 0u64,
+        prof_chunks_ns: samples.clone(),
+        prof_redstone_ns: samples.clone(),
+        prof_mobs_ns: samples.clone(),
+        prof_entities_ns: samples.clone(),
+        prof_lighting_ns: samples.clone(),
+        prof_net_ns: samples.clone(),
+        prof_samples: 0u64,
+        stdin_buf: std.bytes.Bytes.with_capacity(256),
+        stdin_active: false,
+        running: true,
+        total_chunks_generated: 0u64,
+        total_chunks_sent: 0u64,
+        pending_terrain: Set.new(),
+        pending_lw: Set.new(),
+        decor_queue: [],
+        decor_queued: Set.new(),
+        decor_head: 0u64,
+        missing_regions: Set.new(),
+        decor_locked: Set.new(),
+        decor_inflight: 0u64,
+        banned_ips: [],
+        default_gamemode: 0,
+        autosave_enabled: true,
+        idle_timeout_minutes: 0,
+        scheduled_fns: [],
+        stopwatches: [],
+        random_seqs: Map.new(),
+        waypoints: [],
+        disabled_datapacks: [],
+        posteffects: [],
+        fn_return_flag: false,
+        fn_return_val: 0,
+        debug_profiling: false,
+        perf_profiling: false,
+        jfr_profiling: false,
+        self_bcast: std.bytes.Bytes.new(),
+        self_bcast_dim: -999,
+        in_tick: false,
+    }
+}
+
+fn log_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") ?? ()
+}
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+fn watch_client(mut poll: std.sys.Poller, fd: i32, want_write: bool) -> bool needs { std.sys.Poll } {
+    let interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 16384)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn flush_conn(mut poll: std.sys.Poller, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if c.outbox.len() == 0 {
+        return true
+    }
+    if c.encrypted && c.outbox_enc_pos < c.outbox.len() {
+        crimson.crypto_mc.Aes128Cfb8.encrypt_bytes_range(mut c.enc_tx, mut c.outbox, c.outbox_enc_pos, c.outbox.len())
+        c.outbox_enc_pos = c.outbox.len()
+    }
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(c.fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            if n > 0 {
+                c.outbox.consume(n)
+                if c.outbox_enc_pos >= n { c.outbox_enc_pos -= n } else { c.outbox_enc_pos = 0u64 }
+            }
+            let need_w = c.outbox.len() > 0u64
+            if need_w != c.write_watched {
+                let ok_w = watch_client(mut poll, c.fd, need_w)
+                if ok_w { c.write_watched = need_w }
+                ok_w
+            } else {
+                true
+            }
+        },
+        _ => false,
+    }
+}
+
+fn broadcast_play(mut s: Server, mut poll: std.sys.Poller, data: [u8], skip_fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    if data.len() == 0 { return }
+    for i in 0..s.active_fds.len() {
+        let fd = s.active_fds[i]
+        if fd == skip_fd { continue }
+        let idx = fd.to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(other) {
+            if other.state == .Play && !other.closed {
+                if other.outbox.len() >= MAX_CLIENT_OUTBOX {
+                    other.closed = true
+                } else {
+                    other.outbox.push_bytes(data)
+                    if !s.in_tick && !other.write_watched {
+                        let _ = watch_client(mut poll, other.fd, true)
+                        other.write_watched = true
+                    }
+                }
+            }
+            let _ = std.Vec.replace(mut s.conns, idx, .Some(move other)) ?? .None
+        }
+    }
+}
+
+fn broadcast_dim(mut s: Server, mut poll: std.sys.Poller, dim: i32, data: [u8], skip_fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    if data.len() == 0 { return }
+    if skip_fd < 0 && dim == s.self_bcast_dim {
+        s.self_bcast.push_bytes(data)
+    }
+    for i in 0..s.active_fds.len() {
+        let fd = s.active_fds[i]
+        if fd == skip_fd { continue }
+        let idx = fd.to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(other) {
+            if other.state == .Play && other.dim == dim && !other.closed {
+                if other.outbox.len() >= MAX_CLIENT_OUTBOX {
+                    other.closed = true
+                } else {
+                    other.outbox.push_bytes(data)
+                    if !s.in_tick && !other.write_watched {
+                        let _ = watch_client(mut poll, other.fd, true)
+                        other.write_watched = true
+                    }
+                }
+            }
+            let _ = std.Vec.replace(mut s.conns, idx, .Some(move other)) ?? .None
+        }
+    }
+}
+
+fn floor_coord(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f64() { i - 1 } else { i }
+}
+
+// ---- Persistence helpers ----
+
+
+fn remove_active_fd(mut fds: Vec<i32>, fd: i32) {
+    for i in 0..fds.len() {
+        if fds[i] == fd {
+            let last = fds.len() - 1
+            if i != last { fds[i] = fds[last] }
+            fds.truncate(last)
+            return
+        }
+    }
+}
+
+fn notify_player_left(mut s: Server, mut poll: std.sys.Poller, eid: i32, uuid_hi: u64, uuid_lo: u64, name: str, skip_fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    s.bcast.clear()
+    crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, bthr, eid)
+    crimson.packets.write_player_info_remove(mut s.bcast, mut s.tx, bthr, uuid_hi, uuid_lo)
+    crimson.packets.write_system_chat(mut s.bcast, mut s.tx, bthr, "$name left the game")
+    broadcast_play(mut s, mut poll, s.bcast.view_of(), skip_fd)
+    let _ = fire_plugin_event(mut s, mut poll, PL_EVT_PLAYER_QUIT, skip_fd, 0, 0, 0, 0, 0, name, "")
+}
+
+fn drop_conn(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, PluginBridge } {
+    let idx = fd.to_u64()
+    if idx < s.conns.len() {
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(c) {
+            if c.state == .Play {
+                // Save player position, gamemode, health, inventory to playerdata/<uuid>.dat!
+                save_conn_playerdata(mut s, c)
+                if s.online_play > 0 { s.online_play -= 1 }
+                log_line("[crimson] ${c.name} disconnected & saved (online=${s.online_play})")
+                notify_player_left(mut s, mut poll, c.entity_id, c.uuid_hi, c.uuid_lo, c.name, fd)
+            }
+        }
+    }
+    remove_active_fd(mut s.active_fds, fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener_fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let lf = std.os.from_raw(listener_fd)
+        let accepted: Option<std.os.Fd> = try {
+            let cfd = std.sys.Net.accept(lf)?
+            .Some(move cfd)
+        } catch { _ => .None }
+        let _ = std.os.into_raw(move lf)
+
+        let .Some(client_fd) = accepted else { break }
+        let ok_opts = try {
+            std.sys.Net.set_nonblocking(client_fd, true)?
+            true
+        } catch { _ => false }
+        let fd = std.os.into_raw(move client_fd)
+        if !ok_opts { close_fd(fd); continue }
+        if !watch_client(mut poll, fd, false) { close_fd(fd); continue }
+
+        let idx = fd.to_u64()
+        while s.conns.len() <= idx { s.conns.push(.None) }
+        let nc = Conn.new(fd)
+        nc.view_dist = s.cfg.view_distance
+        nc.gamemode = s.cfg.default_gamemode
+        let _ = std.Vec.replace(mut s.conns, idx, .Some(move nc)) ?? .None
+        s.active_fds.push(fd)
+    }
+}
+
+fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, readable: bool, writable: bool, bad: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks , std.sys.Process , PluginBridge} {
+    let idx = fd.to_u64()
+    if idx >= s.conns.len() { return }
+    let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+    let .Some(c) = held else { return }
+
+    let alive = !bad
+    if alive && readable {
+        loop {
+            let rx_before = c.inbox.len()
+            match read_some(fd, mut c.inbox) {
+                .Moved(n_read) => {
+                    if c.encrypted && n_read > 0u64 {
+                        crimson.crypto_mc.Aes128Cfb8.decrypt_bytes_range(mut c.enc_rx, mut c.inbox, rx_before, rx_before + n_read)
+                    }
+                    s.self_bcast.clear()
+                    s.self_bcast_dim = c.dim
+                    process_inbox(mut s, mut poll, mut c)
+                    s.self_bcast_dim = -999
+                    if s.self_bcast.len() > 0u64 {
+                        if c.outbox.len() < MAX_CLIENT_OUTBOX {
+                            c.outbox.push_bytes(s.self_bcast.view_of())
+                        } else {
+                            c.closed = true
+                        }
+                        s.self_bcast.clear()
+                    }
+                    if c.inbox.len() > MAX_CLIENT_INBOX {
+                        alive = false
+                        break
+                    }
+                    if c.closed { break }
+                },
+                .Blocked => break,
+                .Ended => { alive = false; break },
+                .Failed => { alive = false; break },
+            }
+        }
+    }
+    if alive && (writable || c.outbox.len() > 0) {
+        if !flush_conn(mut poll, mut c) { alive = false }
+    }
+    if c.closed && c.outbox.len() == 0 { alive = false }
+
+    let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+    if !alive {
+        drop_conn(mut s, mut poll, fd)
+    }
+}
+
+// ---- Stdin Console ----
+
+fn on_stdin(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs , PluginBridge} {
+    let f = std.os.from_raw(0)
+    let got: Step = try {
+        let n = std.sys.Fs.read_some(f, mut s.stdin_buf)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+
+    match got {
+        .Ended => {
+            s.stdin_active = false
+            std.sys.Poll.deregister(mut poll, 0) ?? ()
+            return
+        },
+        .Failed => {
+            s.stdin_active = false
+            std.sys.Poll.deregister(mut poll, 0) ?? ()
+            return
+        },
+        .Blocked => return,
+        .Moved(_) => (),
+    }
+
+    loop {
+        let nl_idx: i64 = -1
+        let sv = s.stdin_buf.view_of()
+        for i in 0..sv.len() {
+            if sv[i] == 10u8 {
+                nl_idx = i.to_i64()
+                break
+            }
+        }
+        if nl_idx < 0 { break }
+        let line = std.text.from_utf8_slice(s.stdin_buf.view_range(0, nl_idx.to_u64())) ?? ""
+        s.stdin_buf.consume(nl_idx.to_u64() + 1)
+        let trimmed = line.trim()
+        if trimmed == "stop" || trimmed == "quit" {
+            log_line("[crimson] Stopping server...")
+            s.running = false
+            break
+        } else if trimmed == "save" || trimmed == "save-all" {
+            save_all_world(mut s)
+            log_line("[crimson] Saved world.")
+        } else if trimmed == "list" {
+            log_line("[crimson] Online: ${s.online_play}/${MAX_PLAYERS} | Chunks: ${s.chunks.len()} | Items: ${s.items.len()}")
+        } else if trimmed == "tick query" {
+            let (l1, l2, l3) = format_tick_query_lines(s)
+            log_line(l1)
+            log_line(l2)
+            log_line(l3)
+        } else if trimmed == "crimson restart" || trimmed == "restart" {
+            log_line("[crimson] Graceful restart requested from console...")
+            s.restart_requested = true
+            s.running = false
+            break
+        } else if trimmed.starts_with("crimson plugins") || trimmed.starts_with("crimson plugin") {
+            let cparts = crimson.cmd_engine.split_cmd_args(trimmed)
+            let pmsg = handle_crimson_plugins_cmd(mut s, mut poll, cparts, 2u64)
+            log_line("[crimson] $pmsg")
+        } else if trimmed.starts_with("say ") {
+            let msg = std.text.strip_prefix(trimmed, "say ") ?? ""
+            let bthr = crimson.proto.COMPRESSION_THRESHOLD
+            s.bcast.clear()
+            crimson.packets.write_system_chat(mut s.bcast, mut s.tx, bthr, "[Server] $msg")
+            broadcast_play(mut s, mut poll, s.bcast.view_of(), -1)
+        } else if trimmed.len() > 0u64 {
+            let resp = exec_rcon_command(mut s, mut poll, trimmed)
+            if resp.len() > 0u64 { log_line("[crimson] $resp") }
+        }
+    }
+}
+
+// ---- 20 TPS Tick Loop ----
+
+fn tick_persistent_redstone(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    if s.rs_scheduled_ticks.len() > 0u64 {
+        let due: Vec<crimson.tech_mechanics.RsSchedTick> = []
+        let keep: Vec<crimson.tech_mechanics.RsSchedTick> = []
+        for i in 0u64..s.rs_scheduled_ticks.len() {
+            let e = s.rs_scheduled_ticks[i]
+            if e.trigger_tick <= s.tick_count && due.len() < 64u64 {
+                due.push(e)
+            } else {
+                keep.push(e)
+            }
+        }
+        s.rs_scheduled_ticks = keep
+        for di in 0u64..due.len() {
+            let e = due[di]
+            process_redstone_tick(mut s, mut poll, e.dim, e.x, e.y, e.z)
+        }
+    }
+    if s.rs_block_events.len() > 0u64 {
+        let evs = s.rs_block_events.clone()
+        s.rs_block_events = []
+        let cap = if evs.len() > 64u64 { 64u64 } else { evs.len() }
+        for ei in 0u64..cap {
+            let be = evs[ei]
+            process_redstone_tick(mut s, mut poll, be.dim, be.x, be.y, be.z)
+        }
+    }
+}
+
+fn run_tick(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    struct_req_ch: std.sync.Channel<BgStructReq>,
+    req_ch: std.sync.Channel<BgReq>,
+    done_ch: std.sync.Channel<BgDone>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks , PluginBridge} {
+    let t0 = std.sys.Clock.now()
+    s.in_tick = true
+    drain_bg_chunks(mut s, done_ch)
+    s.tick_count += 1i64
+    s.srv_state.game_time = s.tick_count
+    s.srv_state.day_time = s.day_time
+    crimson_server_core.tick_world_time_and_weather(mut s.srv_state)
+    s.day_time = s.srv_state.day_time % 24000i64
+    if s.srv_state.raining != s.last_raining || s.srv_state.rain_level != s.last_rain_level || s.srv_state.thunder_level != s.last_thunder_level {
+        let bthr_w = crimson.proto.COMPRESSION_THRESHOLD
+        s.bcast.clear()
+        if s.srv_state.raining != s.last_raining {
+            crimson.packets.write_game_event(mut s.bcast, mut s.tx, bthr_w, if s.srv_state.raining { 1u8 } else { 2u8 }, 0.0f32)
+        }
+        if s.srv_state.rain_level != s.last_rain_level {
+            crimson.packets.write_game_event(mut s.bcast, mut s.tx, bthr_w, 7u8, s.srv_state.rain_level)
+        }
+        if s.srv_state.thunder_level != s.last_thunder_level {
+            crimson.packets.write_game_event(mut s.bcast, mut s.tx, bthr_w, 8u8, s.srv_state.thunder_level)
+        }
+        s.last_raining = s.srv_state.raining
+        s.last_rain_level = s.srv_state.rain_level
+        s.last_thunder_level = s.srv_state.thunder_level
+        if s.bcast.len() > 0 {
+            broadcast_dim(mut s, mut poll, crimson.sim.DIM_OVERWORLD, s.bcast.view_of(), -1)
+        }
+    }
+
+    let send_time = (s.tick_count % 20i64) == 0i64
+    let send_ka = (s.tick_count % 200i64) == 0i64
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+
+    // Tick tickets, random ticks (exact Vanilla randomTickSpeed), scheduled block updates, falling blocks, TNT, mobs, items, furnaces
+    s.tickets.purge_stale_tickets()
+    let tp_chk0 = std.sys.Clock.now()
+    tick_random_blocks(mut s, mut poll)
+    let tp_chk_ns = std.sys.Clock.now() - tp_chk0
+    let tp_rs0 = std.sys.Clock.now()
+    if s.tick_queue.entries.len() > 0 {
+        tick_scheduled_blocks(mut s, mut poll)
+    }
+    if s.rs_scheduled_ticks.len() > 0u64 || s.rs_block_events.len() > 0u64 {
+        tick_persistent_redstone(mut s, mut poll)
+    }
+    if s.falling_blocks.len() > 0 {
+        tick_falling_blocks(mut s, mut poll)
+    }
+    if s.tnts.len() > 0 {
+        tick_tnts(mut s, mut poll)
+    }
+    let tp_rs_ns = std.sys.Clock.now() - tp_rs0
+    let tp_mob0 = std.sys.Clock.now()
+    if (s.tick_count % 10i64) == 0i64 {
+        tick_natural_mob_spawning(mut s, mut poll)
+    }
+    if s.projectiles.len() > 0 {
+        tick_projectiles(mut s, mut poll)
+    }
+    if s.mobs.len() > 0 {
+        tick_mobs(mut s, mut poll)
+    }
+    let tp_mob_ns = std.sys.Clock.now() - tp_mob0
+    if s.plugins.plugins.len() > 0u64 {
+        let _ = fire_plugin_event(mut s, mut poll, PL_EVT_TICK, -1, 0, 0, 0, 0, s.tick_count.to_i32(), "", "")
+    }
+    let tp_ent0 = std.sys.Clock.now()
+    if s.vehicles.len() > 0u64 || s.sculk_sensors.len() > 0u64 || s.daylight_detectors.len() > 0u64 || s.active_detector_rails.len() > 0u64 || s.timed_resets.len() > 0u64 {
+        tick_vehicles_and_tech(mut s, mut poll)
+    }
+    if s.items.len() > 0 {
+        tick_items(mut s, mut poll)
+    }
+    if s.scheduled_fns.len() > 0u64 {
+        let due_fns: Vec<str> = []
+        let kept_fns: Vec<crimson.cmd_engine.ScheduledFn> = []
+        for si in 0u64..s.scheduled_fns.len() {
+            let sf = s.scheduled_fns[si]
+            if s.tick_count >= sf.exec_tick {
+                due_fns.push(sf.fn_id.clone())
+            } else {
+                kept_fns.push(crimson.cmd_engine.ScheduledFn { fn_id: sf.fn_id.clone(), exec_tick: sf.exec_tick })
+            }
+        }
+        s.scheduled_fns = kept_fns
+        if due_fns.len() > 0u64 && s.active_fds.len() > 0u64 {
+            let fd0 = s.active_fds[0u64]
+            let idx0 = fd0.to_u64()
+            let held0 = std.Vec.replace(mut s.conns, idx0, .None) ?? .None
+            if held0 is .Some(c0) {
+                for di in 0u64..due_fns.len() {
+                    let _ = run_datapack_fn(mut s, mut poll, mut c0, due_fns[di])
+                }
+                let _ = flush_conn(mut poll, mut c0)
+                let _ = std.Vec.replace(mut s.conns, idx0, .Some(move c0)) ?? .None
+            }
+        }
+    }
+    if s.furnace_keys.len() > 0 {
+        tick_furnaces(mut s, mut poll)
+    }
+    if s.brewing_keys.len() > 0 {
+        tick_brewing_stands(mut s, mut poll)
+    }
+    if s.hopper_keys.len() > 0 {
+        tick_hoppers(mut s, mut poll)
+    }
+    if s.beacon_keys.len() > 0 || s.campfire_keys.len() > 0 || (s.tick_count % 40i64) == 20i64 {
+        tick_beacons_and_campfires(mut s, mut poll)
+    }
+    let tp_ent_ns = std.sys.Clock.now() - tp_ent0
+    let tp_lt0 = std.sys.Clock.now()
+    if s.dirty_light_chunks.len() > 0u64 || s.pending_light_bcasts.len() > 0u64 {
+        flush_dirty_light(mut s, mut poll, req_ch)
+    }
+    let tp_lt_ns = std.sys.Clock.now() - tp_lt0
+    if s.srv_state.thundering {
+        tick_thunder_lightning(mut s, mut poll)
+    }
+    // Weather snow accumulation (8589) & ice freezing (8597) in cold biomes during rain!
+    if s.srv_state.raining && (s.tick_count % 80i64) == 40i64 && s.active_fds.len() > 0u64 {
+        tick_weather_snow_ice(mut s, mut poll)
+    }
+    // Real Raid trigger (Bad Omen 30 near Villager) & Trial Spawner (37624..=37635) activation!
+    if (s.tick_count % 20i64) == 5i64 && s.active_fds.len() > 0u64 {
+        tick_raids_and_trials(mut s, mut poll)
+    }
+    // Periodic Villager trade restock (every 2400 ticks during daytime)!
+    if (s.tick_count % 2400i64) == 1200i64 {
+        for mi in 0..s.mobs.len() {
+            if !s.mobs[mi].dead && s.mobs[mi].kind == 145 {
+                let vm = s.mobs[mi]
+                vm.trade_uses = [0, 0, 0, 0, 0, 0, 0]
+                s.mobs[mi] = vm
+            }
+        }
+    }
+    // Active Mob Spawner (5444) ticking every 200 ticks around online players!
+    if (s.tick_count % 200i64) == 100i64 && s.mobs.len() < 80u64 {
+        for fi in 0..s.active_fds.len() {
+            let pfd = s.active_fds[fi]
+            let pidx = pfd.to_u64()
+            let pdim = 0
+            let px = 0
+            let py = 0
+            let pz = 0
+            let ok_sp = false
+            let ph = std.Vec.replace(mut s.conns, pidx, .None) ?? .None
+            if ph is .Some(pc) {
+                if pc.state == .Play && !pc.dead {
+                    pdim = pc.dim
+                    px = floor_coord(pc.x)
+                    py = floor_coord(pc.y)
+                    pz = floor_coord(pc.z)
+                    ok_sp = true
+                }
+                let _ = std.Vec.replace(mut s.conns, pidx, .Some(move pc)) ?? .None
+            }
+            if !ok_sp { continue }
+            let any_ms_near = false
+            let mcx0 = crimson.chunk.floor_div(px - 6, 16)
+            let mcx1 = crimson.chunk.floor_div(px + 6, 16)
+            let mcz0 = crimson.chunk.floor_div(pz - 6, 16)
+            let mcz1 = crimson.chunk.floor_div(pz + 6, 16)
+            let mcxi = mcx0
+            while mcxi <= mcx1 && !any_ms_near {
+                let mczi = mcz0
+                while mczi <= mcz1 {
+                    let mck = crimson.chunk.chunk_key(mcxi, mczi)
+                    let hsp = if pdim == crimson.sim.DIM_OVERWORLD {
+                        if s.chunks.get_view(mck) is .Some(ch) { ch.has_spawner } else { false }
+                    } else if pdim == crimson.sim.DIM_THE_NETHER {
+                        if s.nether_chunks.get_view(mck) is .Some(ch) { ch.has_spawner } else { false }
+                    } else {
+                        if s.end_chunks.get_view(mck) is .Some(ch) { ch.has_spawner } else { false }
+                    }
+                    if hsp { any_ms_near = true; break }
+                    mczi += 1
+                }
+                mcxi += 1
+            }
+            if !any_ms_near { continue }
+            let found_sp = false
+            let spx = 0
+            let spy = 0
+            let spz = 0
+            for dx_s in (-6i32)..=6i32 {
+                for dy_s in (-3i32)..=3i32 {
+                    for dz_s in (-6i32)..=6i32 {
+                        if world_get_block_dim(s, pdim, px + dx_s, py + dy_s, pz + dz_s) == 5444u16 {
+                            spx = px + dx_s; spy = py + dy_s; spz = pz + dz_s; found_sp = true; break
+                        }
+                    }
+                    if found_sp { break }
+                }
+                if found_sp { break }
+            }
+            if found_sp {
+                let sp_kind = if spy < 0 { crimson.sim.ENTITY_CAVE_SPIDER } else { crimson.sim.ENTITY_ZOMBIE }
+                let _ = spawn_mob_world(mut s, mut poll, pdim, sp_kind, spx.to_f64() + 1.5, spy.to_f64() + 0.1, spz.to_f64() + 0.5, -1)
+                s.bcast.clear()
+                crimson.packets.write_level_event(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, 2004, spx, spy, spz, 0, false)
+                broadcast_dim(mut s, mut poll, pdim, s.bcast.view_of(), -1)
+            }
+        }
+    }
+
+    // Collect movement updates + tick player timers (invuln, portal_cd, natural regen)
+    let movers: Vec<MoverPkt> = []
+    for i in 0..s.active_fds.len() {
+        let fd = s.active_fds[i]
+        let idx = fd.to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(c) {
+            c.pkts_this_tick = 0u32
+            c.actions_this_tick = 0u32
+            if c.state == .Play {
+                c.stat_play_time += 1
+                if c.invuln_ticks > 0 { c.invuln_ticks -= 1 }
+                if c.portal_cd > 0 { c.portal_cd -= 1 }
+                if c.awaiting_tp_ticks > 0 {
+                    c.awaiting_tp_ticks -= 1
+                    if c.awaiting_tp_ticks == 0 { c.awaiting_teleport_id = -1 }
+                }
+                if !c.dead && c.gamemode == 0 {
+                    let old_hp = c.health
+                    let old_food = c.food
+                    let old_sat = c.saturation
+                    let fs0 = crimson_entities.combat.FoodState {
+                        food: c.food, saturation: c.saturation, exhaustion: c.exhaustion,
+                        tick_timer: c.regen_ticks, hp: c.health,
+                    }
+                    let diff_i = if s.srv_state.difficulty.len() == 0u64 { 2i32 }
+                        else if s.srv_state.difficulty[0u64] == 112u8 { 0i32 }
+                        else if s.srv_state.difficulty[0u64] == 101u8 { 1i32 }
+                        else if s.srv_state.difficulty[0u64] == 104u8 { 3i32 }
+                        else { 2i32 }
+                    let fs1 = crimson_entities.combat.food_tick(fs0, diff_i)
+                    c.food = fs1.food
+                    c.saturation = fs1.saturation
+                    c.exhaustion = fs1.exhaustion
+                    c.regen_ticks = fs1.tick_timer
+                    if fs1.hp > old_hp {
+                        if gr_bool(s, "natural_health_regeneration") {
+                            c.health = fs1.hp
+                        }
+                    } else if fs1.hp < old_hp {
+                        c.health = fs1.hp
+                    }
+                    if c.health != old_hp || c.food != old_food || c.saturation != old_sat {
+                        crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
+                    }
+                    // Tick active status effects (Regen, Poison, Wither, Saturation, Hunger, Instant Health/Damage)
+                    if c.eff_ids.len() > 0u64 {
+                        let eids: Vec<i32> = []
+                        let eamps: Vec<i32> = []
+                        let edurs: Vec<i32> = []
+                        for ei in 0..c.eff_ids.len() {
+                            let eid_v = c.eff_ids[ei]
+                            let eamp = c.eff_amps[ei]
+                            let edur = c.eff_durs[ei] - 1
+                            if eid_v == 9 && (edur % 50) == 0 && c.health < 20.0f32 {
+                                c.health = if c.health + 1.0f32 > 20.0f32 { 20.0f32 } else { c.health + 1.0f32 }
+                                crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
+                            } else if eid_v == 18 && c.health > 1.0f32 {
+                                let p_iv = if eamp >= 4 { 1 } else { 25 >> eamp }
+                                if (edur % (if p_iv < 1 { 1 } else { p_iv })) == 0 {
+                                    c.health = if c.health - 1.0f32 < 1.0f32 { 1.0f32 } else { c.health - 1.0f32 }
+                                    crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
+                                }
+                            } else if eid_v == 19 {
+                                let w_iv = if eamp >= 5 { 1 } else { 40 >> eamp }
+                                if (edur % (if w_iv < 1 { 1 } else { w_iv })) == 0 {
+                                    apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "withered away")
+                                }
+                            } else if eid_v == 22 {
+                                c.food = if c.food + eamp + 1 > 20 { 20 } else { c.food + eamp + 1 }
+                                crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
+                            } else if eid_v == 16 {
+                                c.exhaustion = if c.exhaustion + 0.005f32 * (eamp + 1).to_f32() > 40.0f32 { 40.0f32 } else { c.exhaustion + 0.005f32 * (eamp + 1).to_f32() }
+                            }
+                            if edur > 0 {
+                                eids.push(eid_v)
+                                eamps.push(eamp)
+                                edurs.push(edur)
+                            } else {
+                                crimson.packets.write_remove_mob_effect(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, eid_v)
+                            }
+                        }
+                        c.eff_ids = eids
+                        c.eff_amps = eamps
+                        c.eff_durs = edurs
+                    }
+                    // Environmental Fire / Lava / Underwater Drowning
+                    let pbx = floor_coord(c.x)
+                    let pby = floor_coord(c.y)
+                    let pbz = floor_coord(c.z)
+                    let feet_st = world_get_block_dim(s, c.dim, pbx, pby, pbz)
+                    let head_st = world_get_block_dim(s, c.dim, pbx, pby + 1, pbz)
+                    let in_water = head_st >= 89u16 && head_st <= 104u16
+                    if (s.tick_count % 40i64) == 0i64 {
+                        let fbn = s.anvil_lut.state_block_name(feet_st)
+                        if fbn != "minecraft:air" && fbn != "minecraft:cave_air" {
+                            fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_ENTER_BLOCK, fbn)
+                        }
+                        let pcx_b = crimson.chunk.floor_div(pbx, 16)
+                        let pcz_b = crimson.chunk.floor_div(pbz, 16)
+                        let pck_b = crimson.chunk.chunk_key(pcx_b, pcz_b)
+                        let cur_bid: i32 = -1
+                        if c.dim == crimson.sim.DIM_OVERWORLD {
+                            if s.chunks.get_view(pck_b) is .Some(bch) {
+                                let si_b = (pby + 64) / 16
+                                if si_b >= 0 && si_b.to_u64() < bch.sections.len() { cur_bid = bch.sections[si_b.to_u64()].biome }
+                            }
+                        } else if c.dim == crimson.sim.DIM_THE_NETHER {
+                            if s.nether_chunks.get_view(pck_b) is .Some(bch) {
+                                let si_b = pby / 16
+                                if si_b >= 0 && si_b.to_u64() < bch.sections.len() { cur_bid = bch.sections[si_b.to_u64()].biome }
+                            }
+                        } else if c.dim == crimson.sim.DIM_THE_END {
+                            if s.end_chunks.get_view(pck_b) is .Some(bch) {
+                                let si_b = pby / 16
+                                if si_b >= 0 && si_b.to_u64() < bch.sections.len() { cur_bid = bch.sections[si_b.to_u64()].biome }
+                            }
+                        }
+                        if cur_bid >= 0 {
+                            fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_LOCATION, s.anvil_lut.biome_name(cur_bid))
+                        }
+                    }
+                    let feet_water = feet_st >= 89u16 && feet_st <= 104u16
+                    let in_lava = (feet_st >= 105u16 && feet_st <= 120u16) || (head_st >= 105u16 && head_st <= 120u16)
+                    let fire_bid_env = s.ff_tables.states[s.ff_tables.fire_ids[0u64].to_u64()].block_id
+                    let in_fire = feet_st.to_u64() < s.block_meta.states.len() && s.block_meta.states[feet_st.to_u64()].block_id == fire_bid_env
+                    let below_env = world_get_block_dim(s, c.dim, pbx, floor_coord(c.y - 0.05), pbz)
+                    let on_magma = below_env == 17655u16 && c.on_ground && !c.is_sneaking && crimson.survival.ItemStack.ench_level(c.inv.slots[8], 14) == 0
+                    let in_lit_campfire = (feet_st >= 25063u16 && feet_st <= 25094u16 && ((feet_st - 25063u16) % 8u16) < 4u16)
+                        || (below_env >= 25063u16 && below_env <= 25094u16 && ((below_env - 25063u16) % 8u16) < 4u16)
+                    let in_lit_soul_cf = (feet_st >= 25095u16 && feet_st <= 25126u16 && ((feet_st - 25095u16) % 8u16) < 4u16)
+                        || (below_env >= 25095u16 && below_env <= 25126u16 && ((below_env - 25095u16) % 8u16) < 4u16)
+                    if feet_water || in_water { c.fire_ticks = 0 }
+                    tick_player_wave13_env(mut s, mut poll, mut c, pbx, pby, pbz, feet_st, below_env)
+                    if on_magma && !conn_has_effect(c, 11) && (s.tick_count % 10i64) == 0i64 {
+                        apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "discovered the floor was lava")
+                    }
+                    if (in_lit_campfire || in_lit_soul_cf) && !conn_has_effect(c, 11) && (s.tick_count % 10i64) == 0i64 {
+                        let cf_dmg = if in_lit_soul_cf { 2.0f32 } else { 1.0f32 }
+                        apply_damage(mut s, mut poll, mut c, cf_dmg, crimson.packets.DAMAGE_GENERIC, -1, "went up in flames")
+                    }
+                    if in_lava && !conn_has_effect(c, 11) {
+                        c.fire_ticks = 300
+                        if (s.tick_count % 10i64) == 0i64 {
+                            apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_GENERIC, -1, "tried to swim in lava")
+                        }
+                    } else if in_fire && !conn_has_effect(c, 11) {
+                        if c.fire_ticks < 160 { c.fire_ticks = 160 }
+                        if (s.tick_count % 10i64) == 0i64 {
+                            apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "went up in flames")
+                        }
+                    } else if c.fire_ticks > 0 {
+                        c.fire_ticks -= 1
+                        if !conn_has_effect(c, 11) && (c.fire_ticks % 20) == 0 {
+                            apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "burned to death")
+                        }
+                    }
+                    if in_water && !conn_has_effect(c, 12) {
+                        let resp_lvl = crimson.survival.ItemStack.ench_level(c.inv.slots[5], 31)
+                        if resp_lvl == 0 || (s.tick_count % (resp_lvl + 1).to_i64()) == 0i64 {
+                            c.air_supply -= 1
+                        }
+                        if c.air_supply <= -20 {
+                            c.air_supply = 0
+                            apply_damage(mut s, mut poll, mut c, 2.0f32, crimson.packets.DAMAGE_GENERIC, -1, "drowned")
+                        }
+                    } else if c.air_supply < 300 {
+                        c.air_supply = if c.air_supply + 4 > 300 { 300 } else { c.air_supply + 4 }
+                    }
+                    // Sync player shared flags (on_fire/sneak/sprint/glide) and HUD underwater air bubbles via CB 102!
+                    let cur_eflags: u8 = (if c.fire_ticks > 0 { 0x01u8 } else { 0u8 })
+                        | (if c.is_sneaking { 0x02u8 } else { 0u8 })
+                        | (if c.is_sprinting { 0x08u8 } else { 0u8 })
+                        | (if conn_has_effect(c, 13) { 0x20u8 } else { 0u8 })
+                        | (if c.is_gliding { 0x80u8 } else { 0u8 })
+                    if cur_eflags != c.last_sent_flags || c.air_supply != c.last_sent_air {
+                        crimson.packets.write_entity_flags_and_air(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, cur_eflags, c.air_supply)
+                        if cur_eflags != c.last_sent_flags {
+                            s.bcast.clear()
+                            crimson.packets.write_entity_shared_flags(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, c.entity_id, cur_eflags)
+                            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                        }
+                        c.last_sent_flags = cur_eflags
+                        c.last_sent_air = c.air_supply
+                    }
+                }
+                c.ticks_since_rest += 1i64
+                if (s.tick_count % 40i64) == 0i64 && c.gamemode == 0 && !c.dead {
+                    if crimson.mob_brain.phantom_eligible(c.ticks_since_rest, s.day_time, s.srv_state.thundering, c.dim, c.y, true) {
+                        let ph_near = false
+                        for mi in 0..s.mobs.len() {
+                            let pm = s.mobs[mi]
+                            if !pm.dead && pm.dim == c.dim && pm.kind == crimson.sim.ENTITY_PHANTOM {
+                                let d2 = (pm.x - c.x) * (pm.x - c.x) + (pm.z - c.z) * (pm.z - c.z)
+                                if d2 < 2304.0 { ph_near = true; break }
+                            }
+                        }
+                        if !ph_near {
+                            let pm = spawn_mob_world(mut s, mut poll, c.dim, crimson.sim.ENTITY_PHANTOM, c.x + 2.0, c.y + 20.0, c.z + 2.0, -1)
+                            crimson.packets.write_add_entity(mut c.outbox, mut s.tx, c.compression_threshold, pm.eid, pm.uuid_hi, pm.uuid_lo, pm.kind, pm.x, pm.y, pm.z, pm.yaw, pm.pitch, 0, 0.0, 0.0, 0.0)
+                            let _ = flush_conn(mut poll, mut c)
+                        }
+                    }
+                }
+                if c.moved_this_tick {
+                    c.moved_this_tick = false
+                    if !c.is_sneaking && (s.tick_count % 10i64) == 0i64 {
+                        notify_warden_vibration(mut s, c.dim, c.entity_id, c.x, c.y, c.z, 35)
+                        emit_sculk_vibration(mut s, c.dim, c.x, c.y, c.z, crimson.tech_mechanics.VIB_STEP)
+                    }
+                    if s.online_play > 1 {
+                        let mbuf = std.bytes.Bytes.with_capacity(96)
+                        crimson.packets.write_teleport_entity(mut mbuf, mut s.tx, bthr, c.entity_id, c.x, c.y, c.z, c.yaw, c.pitch, c.on_ground)
+                        crimson.packets.write_rotate_head(mut mbuf, mut s.tx, bthr, c.entity_id, c.yaw)
+                        movers.push(MoverPkt { fd: fd, dim: c.dim, x: c.x, z: c.z, data: move mbuf })
+                    }
+                }
+            }
+            let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+        }
+    }
+
+    // Pump 100% off-thread Terrain + Structures + Feature Decoration + Lighting + Zlib workers (0.000ms main-thread worldgen!)
+    if s.datapacks.tick_fns.len() > 0u64 && s.online_play > 0u64 {
+        let tf_list: Vec<str> = []
+        for tfi in 0u64..s.datapacks.tick_fns.len() { tf_list.push(s.datapacks.tick_fns[tfi].clone()) }
+        let first_fd: i32 = -1
+        for fi in 0u64..s.active_fds.len() {
+            let pfd = s.active_fds[fi]
+            if s.conns[pfd.to_u64()] is .Some(pc) {
+                if pc.state == .Play { first_fd = pfd; break }
+            }
+        }
+        if first_fd >= 0 {
+            let fidx = first_fd.to_u64()
+            let held_t = std.Vec.replace(mut s.conns, fidx, .None) ?? .None
+            if held_t is .Some(fc) {
+                // Save outbox so #minecraft:tick commands don't spam system chat every tick (Vanilla parity)
+                let saved_out_len = fc.outbox.len()
+                let saved_out = std.bytes.Bytes.with_capacity(saved_out_len)
+                if saved_out_len > 0u64 { saved_out.push_bytes(fc.outbox.view_of()) }
+                for tfi in 0u64..tf_list.len() {
+                    let _ = run_datapack_fn(mut s, mut poll, mut fc, tf_list[tfi])
+                }
+                fc.outbox.clear()
+                if saved_out.len() > 0u64 { fc.outbox.push_bytes(saved_out.view_of()) }
+                if (s.tick_count % 4i64) == 0i64 {
+                    sync_scoreboard_scores_only(mut s, mut fc.outbox, fc.compression_threshold)
+                }
+                let _ = std.Vec.replace(mut s.conns, fidx, .Some(move fc)) ?? .None
+            }
+        }
+    }
+    let tp_chk1 = std.sys.Clock.now()
+    if s.online_play > 0u64 {
+        pump_async_chunks(mut s, struct_req_ch, req_ch, done_ch)
+    }
+    if (s.tick_count % 20i64) == 2i64 {
+        evict_far_ow_chunks(mut s)
+    }
+
+    let tp_chk_ns2 = tp_chk_ns + (std.sys.Clock.now() - tp_chk1)
+    let tp_net0 = std.sys.Clock.now()
+    // Build O(M) 128x128-block spatial hash for movers (eliminates O(P^2) MoverPkt scan!)
+    let mv_cell_head: Map<i64, i64> = Map.new()
+    let mv_cell_next: Vec<i64> = Vec.with_capacity(movers.len())
+    let mv_fd: Vec<i32> = Vec.with_capacity(movers.len())
+    let mv_dim: Vec<i32> = Vec.with_capacity(movers.len())
+    let mv_x: Vec<f64> = Vec.with_capacity(movers.len())
+    let mv_z: Vec<f64> = Vec.with_capacity(movers.len())
+    for mi in 0..movers.len() {
+        let mv = movers[mi]
+        mv_fd.push(mv.fd)
+        mv_dim.push(mv.dim)
+        mv_x.push(mv.x)
+        mv_z.push(mv.z)
+        let mck = crimson.chunk.chunk_key(
+            crimson.chunk.floor_div(floor_coord(mv.x), 128),
+            crimson.chunk.floor_div(floor_coord(mv.z), 128),
+        )
+        let prev_mv = mv_cell_head.get(mck) ?? -1i64
+        mv_cell_next.push(prev_mv)
+        mv_cell_head.insert(mck, mi.to_i64())
+    }
+    let dead_fds: Vec<i32> = []
+    for i in 0..s.active_fds.len() {
+        let fd = s.active_fds[i]
+        let idx = fd.to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        let .Some(c) = held else { continue }
+        let ok = true
+        if c.state == .Play {
+            if send_time {
+                crimson.packets.write_set_time(mut c.outbox, mut s.tx, c.compression_threshold, s.tick_count, s.day_time)
+            }
+            if send_ka {
+                crimson.packets.write_keep_alive(mut c.outbox, mut s.tx, c.compression_threshold, s.tick_count)
+            }
+            if movers.len() > 0u64 {
+                let ccx128 = crimson.chunk.floor_div(floor_coord(c.x), 128)
+                let ccz128 = crimson.chunk.floor_div(floor_coord(c.z), 128)
+                for ox in (-1i32)..=1i32 {
+                    for oz in (-1i32)..=1i32 {
+                        let cur_mv = mv_cell_head.get(crimson.chunk.chunk_key(ccx128 + ox, ccz128 + oz)) ?? -1i64
+                        while cur_mv >= 0i64 {
+                            let mi = cur_mv.to_u64()
+                            if mv_fd[mi] != fd && mv_dim[mi] == c.dim {
+                                let mdx = mv_x[mi] - c.x
+                                let mdz = mv_z[mi] - c.z
+                                if mdx * mdx + mdz * mdz <= 16384.0 {
+                                    c.outbox.push_bytes(movers[mi].data.view_of())
+                                }
+                            }
+                            cur_mv = mv_cell_next[mi]
+                        }
+                    }
+                }
+            }
+            if !c.awaiting_batch_ack && c.queue_head < c.chunk_queue.len() {
+                let b = c.chunks_per_tick.to_u64()
+                let batch = if b < 4 { 4 } else if b > 24 { 24 } else { b }
+                send_chunk_batch_ready(mut s, mut c, batch)
+            }
+            if c.closed || c.outbox.len() > MAX_CLIENT_OUTBOX {
+                ok = false
+            } else if c.outbox.len() > 0 {
+                ok = flush_conn(mut poll, mut c)
+                if ok && c.outbox.len() > MAX_CLIENT_OUTBOX {
+                    ok = false
+                }
+            }
+        }
+        let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+        if !ok { dead_fds.push(fd) }
+    }
+    for i in 0..dead_fds.len() {
+        drop_conn(mut s, mut poll, dead_fds[i])
+    }
+    s.in_tick = false
+
+    // Periodic autosave (every 30s)
+    if s.autosave_enabled && (s.tick_count % AUTOSAVE_INTERVAL) == 0i64 {
+        save_all_world(mut s)
+    }
+
+    let tp_net_ns = std.sys.Clock.now() - tp_net0
+    let dt = std.sys.Clock.now() - t0
+    let pi_s = s.tick_sample_pos
+    s.tick_samples[pi_s] = dt
+    s.prof_chunks_ns[pi_s] = tp_chk_ns2
+    s.prof_redstone_ns[pi_s] = tp_rs_ns
+    s.prof_mobs_ns[pi_s] = tp_mob_ns
+    s.prof_entities_ns[pi_s] = tp_ent_ns
+    s.prof_lighting_ns[pi_s] = tp_lt_ns
+    s.prof_net_ns[pi_s] = tp_net_ns
+    s.tick_sample_pos = (pi_s + 1u64) % 100u64
+    if s.prof_samples < 100u64 { s.prof_samples += 1u64 }
+}
+
+fn ring_avg_p99_us(arr: Vec<u64>, n: u64) -> (f64, f64) {
+    if n == 0u64 { return (0.0, 0.0) }
+    let sum: u64 = 0u64
+    let vals: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        sum += arr[i]
+        vals.push(arr[i])
+    }
+    // Insertion sort on <=100 items
+    for i in 1u64..vals.len() {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+    }
+    let avg_us = (sum.to_f64() / n.to_f64()) / 1000.0
+    let p99_i = if n >= 2u64 { (n * 99u64) / 100u64 } else { 0u64 }
+    let p99_us = vals[if p99_i < n { p99_i } else { n - 1u64 }].to_f64() / 1000.0
+    (avg_us, p99_us)
+}
+
+fn format_crimson_profile(s: Server) -> str {
+    let n = if s.prof_samples > 0u64 { s.prof_samples } else { 1u64 }
+    let (tot_avg, tot_p99) = ring_avg_p99_us(s.tick_samples, n)
+    let (chk_avg, _) = ring_avg_p99_us(s.prof_chunks_ns, n)
+    let (rs_avg, _) = ring_avg_p99_us(s.prof_redstone_ns, n)
+    let (mob_avg, _) = ring_avg_p99_us(s.prof_mobs_ns, n)
+    let (ent_avg, _) = ring_avg_p99_us(s.prof_entities_ns, n)
+    let (lt_avg, _) = ring_avg_p99_us(s.prof_lighting_ns, n)
+    let (net_avg, _) = ring_avg_p99_us(s.prof_net_ns, n)
+    let mspt = tot_avg / 1000.0
+    let p99_ms = tot_p99 / 1000.0
+    let tps = if mspt <= 50.0 { 20.0 } else { 1000.0 / mspt }
+    "Crimson Profile (last ${n}t): TPS=${tps} MSPT=${mspt}ms P99=${p99_ms}ms | chunks=${chk_avg}us mobs=${mob_avg}us redstone=${rs_avg}us entities=${ent_avg}us lighting=${lt_avg}us net=${net_avg}us | online=${s.online_play} loaded_chunks=${s.chunks.len()} mobs=${s.mobs.len()}"
+}
+
+fn format_prometheus_metrics(s: Server) -> str {
+    let n = if s.prof_samples > 0u64 { s.prof_samples } else { 1u64 }
+    let (tot_avg, tot_p99) = ring_avg_p99_us(s.tick_samples, n)
+    let (chk_avg, _) = ring_avg_p99_us(s.prof_chunks_ns, n)
+    let (rs_avg, _) = ring_avg_p99_us(s.prof_redstone_ns, n)
+    let (mob_avg, _) = ring_avg_p99_us(s.prof_mobs_ns, n)
+    let (ent_avg, _) = ring_avg_p99_us(s.prof_entities_ns, n)
+    let (lt_avg, _) = ring_avg_p99_us(s.prof_lighting_ns, n)
+    let (net_avg, _) = ring_avg_p99_us(s.prof_net_ns, n)
+    let mspt = tot_avg / 1000.0
+    let p99_ms = tot_p99 / 1000.0
+    let tps = if mspt <= 50.0 { 20.0 } else { 1000.0 / mspt }
+    let p1 = "# HELP crimson_tps Current server ticks per second\n# TYPE crimson_tps gauge\ncrimson_tps ${tps}\n# HELP crimson_mspt_avg_ms Mean tick duration in milliseconds\n# TYPE crimson_mspt_avg_ms gauge\ncrimson_mspt_avg_ms ${mspt}\n# HELP crimson_mspt_p99_ms P99 tick duration in milliseconds\n# TYPE crimson_mspt_p99_ms gauge\ncrimson_mspt_p99_ms ${p99_ms}\n"
+    let p2 = "# HELP crimson_players_online Online Play players\n# TYPE crimson_players_online gauge\ncrimson_players_online ${s.online_play}\n# HELP crimson_chunks_loaded Loaded Overworld chunks\n# TYPE crimson_chunks_loaded gauge\ncrimson_chunks_loaded ${s.chunks.len()}\n# HELP crimson_mobs_active Active mob entities\n# TYPE crimson_mobs_active gauge\ncrimson_mobs_active ${s.mobs.len()}\n"
+    let p3 = "# HELP crimson_tick_phase_us Mean microseconds per tick subsystem\n# TYPE crimson_tick_phase_us gauge\ncrimson_tick_phase_us{phase=\"chunks\"} ${chk_avg}\ncrimson_tick_phase_us{phase=\"redstone\"} ${rs_avg}\ncrimson_tick_phase_us{phase=\"mobs\"} ${mob_avg}\ncrimson_tick_phase_us{phase=\"entities\"} ${ent_avg}\ncrimson_tick_phase_us{phase=\"lighting\"} ${lt_avg}\ncrimson_tick_phase_us{phase=\"net\"} ${net_avg}\n"
+    "${p1}${p2}${p3}"
+}
+
+fn on_metrics_accept(s: Server, metrics_lfd: i32) needs { std.sys.Net } {
+    let lf = std.os.from_raw(metrics_lfd)
+    loop {
+        let accepted = try {
+            let conn = std.sys.Net.accept(lf)?
+            std.os.into_raw(move conn)
+        } catch { _ => -1 }
+        if accepted < 0 { break }
+        let req_buf = std.bytes.Bytes.with_capacity(512)
+        let _ = read_some(accepted, mut req_buf)
+        let body = format_prometheus_metrics(s)
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let out_b = std.bytes.Bytes.with_capacity(resp.len())
+        for bi in 0u64..resp.len() { out_b.push_byte(resp.byte(bi)) }
+        let off: u64 = 0u64
+        while off < out_b.len() {
+            match write_some(accepted, out_b, off) {
+                .Moved { n } => { off += n },
+                _ => { break },
+            }
+        }
+        close_fd(accepted)
+    }
+    let _ = std.os.into_raw(move lf)
+}
+
+fn disconnect_all_for_shutdown(mut s: Server, mut poll: std.sys.Poller, reason: str) needs { std.sys.Poll, std.sys.Net } {
+    for i in 0u64..s.active_fds.len() {
+        let fd = s.active_fds[i]
+        let idx = fd.to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(c) {
+            if c.state == .Play {
+                crimson.packets.write_play_disconnect(mut c.outbox, mut s.tx, c.compression_threshold, reason)
+                let _ = flush_conn(mut poll, mut c)
+            }
+            let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+        }
+    }
+}
+
+pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Signals, PluginBridge } fails { std.sys.IoError } {
+    let start_ns = std.sys.Clock.now()
+    // Crash-safe world/session.lock (exclusive non-blocking flock prevents double-launch corruption!)
+    std.sys.Fs.make_dir_all(cfg.world_dir) ?? ()
+    let lock_path = "${cfg.world_dir}/session.lock"
+    let opened_lock: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(lock_path, .ReadWriteCreate)?) } catch { _ => .None }; let lock_raw_fd: i32 = match move opened_lock {
+        .Some(lfd) => {
+            let locked = try { std.sys.Fs.lock(lfd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+            if locked {
+                let ts_bytes = std.bytes.Bytes.with_capacity(8)
+                ts_bytes.push_u64_be(std.sys.Clock.now())
+                let _ = try { std.sys.Fs.truncate(lfd, 0u64)?; std.sys.Fs.write_all(lfd, ts_bytes.view_of())? } catch { _ => () }
+                std.os.into_raw(move lfd)
+            } else {
+                let _ = try { std.sys.Fs.close(move lfd)? } catch { _ => () }
+                -1
+            }
+        }
+        .None => -1
+    }
+    if lock_raw_fd < 0 {
+        log_line("FATAL: Failed to acquire exclusive lock on $lock_path (another server instance is already using this world!)")
+        std.sys.Process.exit(1u8)
+        return false
+    }
+    let port = cfg.port
+    let wdir_init = cfg.world_dir
+    crimson.persist.ensure_world_dirs(wdir_init)
+
+    let raw_burst = crimson.registries.load_config_burst()?
+    let tables = crimson.blocks.BlockTables.load()?
+    let survival = crimson.survival.SurvivalTables.load()?
+    let tx = crimson.packets.PacketTx.new()
+    let comp_burst = crimson.proto.reframe_uncompressed_burst(raw_burst, crimson.proto.COMPRESSION_THRESHOLD, mut tx.cs, mut tx.cbuf)
+
+    let s = Server.new(move cfg, move comp_burst, move tables, move survival, move tx)
+
+    // Load world/level.dat if it exists
+    let had_level = false
+    // Sync initial difficulty from server.properties into ServerState
+    let dstr = if s.cfg.difficulty == 0 { "peaceful" } else if s.cfg.difficulty == 1 { "easy" } else if s.cfg.difficulty == 3 { "hard" } else { "normal" }
+    s.srv_state.difficulty.clear()
+    for di in 0..dstr.len() { s.srv_state.difficulty.push(dstr.byte(di)) }
+
+    if crimson.persist.load_level(s.cfg.world_dir, mut s.rx_isc, mut s.rx_ibuf) is .Some(lvl) {
+        had_level = true
+        if lvl.seed != s.world_seed {
+            s.world_seed = lvl.seed
+            s.worldgen = crimson.worldgen.Generator.new_with_type(s.world_seed, s.cfg.level_type)
+            s.wg_pipe = crimson.worldgen_pipeline.WorldgenPipeline.new_parallel_with_type(s.world_seed, s.cfg.level_type)
+        }
+        s.tick_count = lvl.game_time
+        s.day_time = lvl.day_time
+        s.spawn_x = lvl.spawn_x
+        s.spawn_y = lvl.spawn_y
+        s.spawn_z = lvl.spawn_z
+        let dstr = if lvl.difficulty == 0 { "peaceful" } else if lvl.difficulty == 1 { "easy" } else if lvl.difficulty == 3 { "hard" } else { "normal" }
+        let dbytes: Vec<u8> = []
+        for di in 0..dstr.len() { dbytes.push(dstr.byte(di)) }
+        s.srv_state.difficulty = dbytes
+        s.srv_state.raining = lvl.raining
+        s.srv_state.rain_level = if lvl.raining { 1.0f32 } else { 0.0f32 }
+        s.srv_state.border.cx = lvl.border_cx
+        s.srv_state.border.cz = lvl.border_cz
+        if lvl.border_size > 0.0 {
+            s.srv_state.border.size = lvl.border_size
+            s.srv_state.border.lerp_from = lvl.border_size
+            s.srv_state.border.lerp_to = lvl.border_size
+        }
+    }
+
+    // Load saved chests & furnaces
+    let (saved_chests, saved_furnaces) = crimson.persist.load_containers(s.cfg.world_dir, mut s.rx_isc, mut s.rx_ibuf)
+    for i in 0..saved_chests.len() {
+        let sc = saved_chests[i]
+        s.chest_keys.push(sc.pos_key)
+        s.chests.insert(sc.pos_key, move sc.slots)
+    }
+    for i in 0..saved_furnaces.len() {
+        let sf = saved_furnaces[i]
+        s.furnace_keys.push(sf.pos_key)
+        s.furnaces.insert(sf.pos_key, FurnaceState {
+            input: sf.input, fuel: sf.fuel, output: sf.output,
+            burn_time: sf.burn_time, burn_total: sf.burn_total, cook_time: sf.cook_time, kind: sf.kind,
+        })
+    }
+
+    // Exact MC 26.4.1 NoiseSpawnFinder for fresh worlds!
+    if !had_level {
+        let sp = crimson.ws_spawn_chunks.find_overworld_spawn_with_type(s.world_seed, s.cfg.level_type)
+        s.spawn_x = sp.x
+        s.spawn_z = sp.z
+    }
+    let scx = crimson.chunk.floor_div(s.spawn_x, 16)
+    let scz = crimson.chunk.floor_div(s.spawn_z, 16)
+    let _ = s.tickets.add_with_radius(crimson.ws_spawn_chunks.TT_FORCED, scx, scz, 2)
+    // Pre-warm 3x3 spawn chunks in parallel for instant 9-chunk login & zero spawn decor_locked contention
+    let spawn_keys: Vec<i64> = Vec.with_capacity(9)
+    for dz in (-1i32)..=1i32 {
+        for dx in (-1i32)..=1i32 {
+            spawn_keys.push(crimson.chunk.chunk_key(scx + dx, scz + dz))
+        }
+    }
+    pregen_overworld_parallel(mut s, spawn_keys)
+    if !had_level {
+        s.spawn_y = surface_y_at(mut s, s.spawn_x, s.spawn_z) + 1
+    }
+
+    let l_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), port),
+            std.sys.ListenOptions {}
+        )?)
+    } catch { _ => .None }
+    let .Some(listener) = move l_opt else {
+        log_line("[crimson] fatal: failed to bind port $port")
+        std.sys.Process.exit(1u8)
+        return false
+    }
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch { err => .Some(err) }
+    let listener_fd = std.os.into_raw(move listener)
+    if nb_err is .Some(e) {
+        close_fd(listener_fd)
+        fail e
+    }
+
+    s.srv_state.whitelist = load_name_list_file("${s.cfg.world_dir}/whitelist.txt")
+    s.srv_state.banned = load_name_list_file("${s.cfg.world_dir}/banned-players.txt")
+    let (has_ops_txt, ops_txt) = load_name_list_file_checked("${s.cfg.world_dir}/ops.txt")
+    let (has_ops_json_w, ops_jw) = load_ops_json_file("${s.cfg.world_dir}/ops.json")
+    let (has_ops_json_c, ops_jc) = load_ops_json_file("ops.json")
+    s.ops_list = ops_txt
+    for oi in 0u64..ops_jw.len() {
+        let nm = std.text.from_utf8_slice(ops_jw[oi].view_of()) ?? ""
+        if nm.len() > 0u64 && !vec_contains_name(s.ops_list, nm) { s.ops_list.push(ops_jw[oi].clone()) }
+    }
+    for oi in 0u64..ops_jc.len() {
+        let nm = std.text.from_utf8_slice(ops_jc[oi].view_of()) ?? ""
+        if nm.len() > 0u64 && !vec_contains_name(s.ops_list, nm) { s.ops_list.push(ops_jc[oi].clone()) }
+    }
+    s.enforce_op = has_ops_txt || has_ops_json_w || has_ops_json_c
+    let mca_mobs = crimson.anvil_entities.load_all_entities_mca(
+        s.cfg.world_dir, s.anvil_lut, mut s.next_entity_id, mut s.rx_isc, mut s.rx_ibuf,
+    )
+    if mca_mobs.len() > 0u64 {
+        for mi in 0u64..mca_mobs.len() { s.mobs.push(mca_mobs[mi]) }
+    } else {
+        load_persistent_mobs(mut s, "${s.cfg.world_dir}/entities.dat")
+    }
+    load_crimson_meta(mut s, s.cfg.world_dir)
+    let _ = crimson.persist.load_nested_pool(s.cfg.world_dir, mut s.tx.nested_pool, mut s.tx.nested_is_bundle)
+    let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let .Some(poll) = move poll_opt else {
+        log_line("[crimson] fatal: failed to open poller")
+        std.sys.Process.exit(1u8)
+        return false
+    }
+    // Execute #minecraft:load datapack functions on server boot (Vanilla MC 26.4.1 parity)!
+    if s.datapacks.load_fns.len() > 0u64 {
+        let lf_boot: Vec<str> = []
+        for lfi in 0u64..s.datapacks.load_fns.len() { lf_boot.push(s.datapacks.load_fns[lfi].clone()) }
+        for lfi in 0u64..lf_boot.len() {
+            let lines_b: Vec<str> = []
+            if s.datapacks.fns.get_view(lf_boot[lfi]) is .Some(lv) {
+                for li in 0u64..lv.len() { lines_b.push(lv[li].clone()) }
+            }
+            for li in 0u64..lines_b.len() {
+                let _ = exec_rcon_command(mut s, mut poll, lines_b[li])
+            }
+        }
+    }
+    let _ = watch_token(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable))
+
+    let rcon_lfd: i32 = if s.cfg.enable_rcon && s.cfg.rcon_password.len() > 0u64 {
+        try {
+            let rl = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), s.cfg.rcon_port),
+                std.sys.ListenOptions {}
+            )?
+            let ok_rnb = try { std.sys.Net.set_nonblocking(rl, true)?; true } catch { _ => false }
+            let rfd = std.os.into_raw(move rl)
+            if ok_rnb { rfd } else { close_fd(rfd); -1 }
+        } catch { _ => -1 }
+    } else { -1 }
+    if rcon_lfd >= 0 {
+        let _ = watch_token(mut poll, rcon_lfd, RCON_LISTENER_TOKEN, std.sys.Interest.of(.Readable))
+        log_line("[crimson] RCON listening on 0.0.0.0:${s.cfg.rcon_port}")
+    }
+
+    let query_ufd: i32 = if s.cfg.enable_query {
+        try {
+            let qu = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), s.cfg.query_port))?
+            let ok_qnb = try { std.sys.Net.set_nonblocking(qu, true)?; true } catch { _ => false }
+            let qfd = std.os.into_raw(move qu)
+            if ok_qnb { qfd } else { close_fd(qfd); -1 }
+        } catch { _ => -1 }
+    } else { -1 }
+    if query_ufd >= 0 {
+        let _ = watch_token(mut poll, query_ufd, QUERY_UDP_TOKEN, std.sys.Interest.of(.Readable))
+        log_line("[crimson] Query UDP listening on 0.0.0.0:${s.cfg.query_port}")
+    }
+
+    let metrics_lfd: i32 = if s.cfg.metrics_port > 0u16 {
+        try {
+            let ml = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), s.cfg.metrics_port),
+                std.sys.ListenOptions {}
+            )?
+            let ok_mnb = try { std.sys.Net.set_nonblocking(ml, true)?; true } catch { _ => false }
+            let mfd = std.os.into_raw(move ml)
+            if ok_mnb { mfd } else { close_fd(mfd); -1 }
+        } catch { _ => -1 }
+    } else { -1 }
+    if metrics_lfd >= 0 {
+        let _ = watch_token(mut poll, metrics_lfd, METRICS_LISTENER_TOKEN, std.sys.Interest.of(.Readable))
+        log_line("[crimson] Prometheus /metrics listening on 0.0.0.0:${s.cfg.metrics_port}")
+    }
+
+    // Register non-blocking stdin if interactive/pipe (deregisters cleanly on EOF)
+    let stdf = std.os.from_raw(0)
+    let stdin_nb = try {
+        std.sys.Net.set_nonblocking(stdf, true)?
+        true
+    } catch { _ => false }
+    let _ = std.os.into_raw(move stdf)
+    if stdin_nb && watch_token(mut poll, 0, STDIN_TOKEN, std.sys.Interest.of(.Readable)) {
+        s.stdin_active = true
+    }
+
+    let bg_wg_opt: Option<crimson.worldgen.Generator> = .None
+    let bg_fctx_opt: Option<crimson.feat_core.FeatCtx> = .None
+    let bg_wp_opt: Option<crimson.worldgen_pipeline.WorldgenPipeline> = .None
+    let bg_seed = s.world_seed
+    let bg_lt = s.cfg.level_type
+    scope(max_concurrency = 3) {
+        let t_bwg = fork { crimson.worldgen.Generator.new_with_type(bg_seed, bg_lt) }
+        let t_bfc = fork {
+            let ft = crimson.feat_tables.FeatTables.load("data/feat_data.bin")
+            let bt = crimson.wg_biomes.BiomeTables.load("data/wg_rtree.bin")
+            crimson.feat_core.FeatCtx.new(move ft, move bt)
+        }
+        let t_bwp = fork { crimson.worldgen_pipeline.WorldgenPipeline.new_parallel_with_type(bg_seed, bg_lt) }
+        bg_wg_opt = .Some(std.tasks.Task.join_ok(move t_bwg))
+        bg_fctx_opt = .Some(std.tasks.Task.join_ok(move t_bfc))
+        bg_wp_opt = .Some(std.tasks.Task.join_ok(move t_bwp))
+    }
+    let .Some(bg_wg) = move bg_wg_opt else {
+        return false
+    }
+    let .Some(bg_fctx) = move bg_fctx_opt else {
+        return false
+    }
+    let .Some(bg_wp) = move bg_wp_opt else {
+        return false
+    }
+    let pl_cnt = load_plugins_dir(mut s, mut poll)
+    if pl_cnt > 0u64 {
+        log_line("[crimson] Active plugins: ${format_plugins_list(s)}")
+    }
+    if sig_w_opt is .Some(sw_ref) {
+        if std.sys.Signals.poll_fd(sw_ref) is .Some(sbfd) {
+            let _ = watch_token(mut poll, sbfd.raw_fd(), SIGNAL_TOKEN, std.sys.Interest.of(.Readable))
+        }
+    }
+
+    let boot_ms = ((std.sys.Clock.now() - start_ns) / 1000u64).to_f64() / 1000.0
+    log_line("Done (${boot_ms}ms)! Crimson MC 26.4.1 (proto 779) on 0.0.0.0:$port (level=${crimson.config.level_type_name(s.cfg.level_type)}, comp=${crimson.proto.COMPRESSION_THRESHOLD}B, config=${s.registry_frames_comp.len()}B, recipes=${s.survival.shaped.len() + s.survival.shapeless.len()}, smelt=${s.survival.smelting.len()}, spawn_chunks=${s.chunks.len()})")
+
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let next_tick = std.sys.Clock.now() + TICK_NS
+    let bg_s_st = bg_wp.sctx.st.clone()
+    let bg_s_ctbl = bg_wp.classic_tbl.clone()
+    let bg_s_clib = bg_wp.classic_lib.clone()
+    let wp_ch = std.sync.Channel.unbounded<crimson.worldgen_pipeline.WorldgenPipeline>()
+    let _ = std.sync.Channel.send(wp_ch, move bg_wp)
+    std.sync.Channel.close(wp_ch)
+    let struct_req_ch = std.sync.Channel.unbounded<BgStructReq>()
+    let req_ch = std.sync.Channel.unbounded<BgReq>()
+    let done_ch = std.sync.Channel.unbounded<BgDone>()
+
+    scope(max_concurrency = 9) {
+        let ws = fork { bg_struct_worker(bg_wg, wp_ch, struct_req_ch, req_ch, done_ch) }
+        let bg_rt_lut = s.rt_states.tickable_lut.clone()
+        let w0 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
+        let w1 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
+        let w2 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
+        let w3 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
+        let w4 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
+        let w5 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
+        let w6 = fork { bg_chunk_worker(bg_wg, bg_fctx, bg_s_st, bg_s_ctbl, bg_s_clib, bg_rt_lut, req_ch, done_ch) }
+
+        while s.running {
+            let now = std.sys.Clock.now()
+            let wait_ns = if next_tick > now { next_tick - now } else { 0u64 }
+            let work_active = s.online_play > 0u64 && (
+                s.pending_terrain.len() > 0u64
+                || s.decor_inflight > 0u64
+                || s.pending_lw.len() > 0u64
+                || s.decor_head < s.decor_queue.len()
+            )
+            let poll_ns = if work_active && wait_ns > 4_000_000u64 { 4_000_000u64 } else { wait_ns }
+            let _ = try {
+                std.sys.Poll.wait(mut poll, mut ready, .Some(poll_ns))?
+            } catch { _ => 0u64 }
+            let drained = drain_bg_chunks(mut s, done_ch)
+            if drained > 0u64 && s.online_play > 0u64 {
+                pump_async_chunks(mut s, struct_req_ch, req_ch, done_ch)
+                flush_ready_chunks_all(mut s, mut poll)
+            }
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == SIGNAL_TOKEN {
+                    if sig_w_opt is .Some(sw_ref) {
+                        let got_sig = try { std.sys.Signals.try_recv(sw_ref)? } catch { _ => .None }
+                        if got_sig is .Some(_) {
+                            log_line("[crimson] Received SIGTERM/SIGINT - disconnecting players & flushing world...")
+                            disconnect_all_for_shutdown(mut s, mut poll, "Server closed")
+                            s.running = false
+                        }
+                    }
+                } else if ev.token.raw == LISTENER_TOKEN {
+                    accept_all(mut s, mut poll, listener_fd)
+                } else if ev.token.raw == RCON_LISTENER_TOKEN && rcon_lfd >= 0 {
+                    accept_rcon(mut s, mut poll, rcon_lfd)
+                } else if ev.token.raw == QUERY_UDP_TOKEN && query_ufd >= 0 {
+                    on_query_udp(mut s, query_ufd)
+                } else if ev.token.raw == METRICS_LISTENER_TOKEN && metrics_lfd >= 0 {
+                    on_metrics_accept(s, metrics_lfd)
+                } else if (ev.token.raw & RCON_CLIENT_BIT) != 0u64 {
+                    let rfd = (ev.token.raw ^ RCON_CLIENT_BIT).to_i32()
+                    on_rcon_client(mut s, mut poll, rfd, ev.readable, ev.writable, ev.hangup || ev.error)
+                } else if ev.token.raw == STDIN_TOKEN {
+                    if ev.hangup || ev.error {
+                        s.stdin_active = false
+                        std.sys.Poll.deregister(mut poll, 0) ?? ()
+                    } else {
+                        on_stdin(mut s, mut poll)
+                    }
+                } else {
+                    let fd = (ev.token.raw - 1u64).to_i32()
+                    on_client(mut s, mut poll, fd, ev.readable, ev.writable, ev.hangup || ev.error)
+                }
+            }
+            let after = std.sys.Clock.now()
+            if after >= next_tick {
+                run_tick(mut s, mut poll, struct_req_ch, req_ch, done_ch)
+                next_tick = next_tick + TICK_NS
+                if next_tick + TICK_NS < after {
+                    next_tick = after + TICK_NS
+                }
+            }
+        }
+
+        std.sync.Channel.close(struct_req_ch)
+        std.tasks.Task.join_ok(move ws)
+        std.sync.Channel.close(req_ch)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        std.tasks.Task.join_ok(move w4)
+        std.tasks.Task.join_ok(move w5)
+        std.tasks.Task.join_ok(move w6)
+    }
+    let _ = drain_bg_chunks(mut s, done_ch)
+    std.sync.Channel.release(move wp_ch)
+    std.sync.Channel.release(move struct_req_ch)
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move done_ch)
+
+    for ci in 0u64..s.conns.len() {
+        let held_c = std.Vec.replace(mut s.conns, ci, .None) ?? .None
+        if held_c is .Some(cc) {
+            if cc.state == .Play && cc.name.len() > 0u64 {
+                save_conn_playerdata(mut s, cc)
+            }
+            close_fd(cc.fd)
+        }
+    }
+    let want_restart = s.restart_requested
+    unload_all_plugins(mut s, mut poll)
+    save_all_world(mut s)
+    std.sys.Poll.close(mut poll) ?? ()
+    if metrics_lfd >= 0 { close_fd(metrics_lfd) }
+    if query_ufd >= 0 { close_fd(query_ufd) }
+    if rcon_lfd >= 0 { close_fd(rcon_lfd) }
+    close_fd(listener_fd)
+    if lock_raw_fd >= 0 {
+        let lfd_close = std.os.from_raw(lock_raw_fd)
+        let _ = try { std.sys.Fs.close(move lfd_close)? } catch { _ => () }
+    }
+    want_restart
+}

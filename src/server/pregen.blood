@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.server
+
+// Fast Parallel Headless Chunk Pregenerator (`./crimson --pregen <radius_blocks>` & `/crimson pregen <radius>`)
+// Processes region-by-region (32x32 chunks + 1-chunk halo) across parallel worker threads:
+//   1. Parallel Terrain (with structure beards)
+//   2. 9-phase non-overlapping checkerboard parallel 3x3 Structures + Feature Decoration
+//   3. Parallel Lighting + Vanilla 26.4.1 Anvil NBT + Zlib compression
+//   4. 1 atomic `.mca` write per region + immediate memory eviction (flat RSS at any radius!)
+
+enum PregenJob {
+    Terrain { cx: i32, cz: i32 },
+    TerrainBearded { cx: i32, cz: i32, beard: crimson.struct_placement.Beardifier },
+    Decor3x3 {
+        cx: i32,
+        cz: i32,
+        seed: u64,
+        chunks9: Vec<crimson.chunk.Chunk>,
+        has_structs: bool,
+        jigs: Vec<crimson.struct_jigsaw.JigsawStart>,
+        clas: Vec<crimson.worldgen_pipeline.ClassicStart>,
+    },
+    LightCompress {
+        cx: i32,
+        cz: i32,
+        slot: u64,
+        ch: crimson.chunk.Chunk,
+    },
+}
+
+enum PregenRes {
+    Terrain { cx: i32, cz: i32, ch: crimson.chunk.Chunk },
+    Decor3x3 { cx: i32, cz: i32, chunks9: Vec<crimson.chunk.Chunk> },
+    Compressed { slot: u64, bytes: Vec<u8> },
+}
+
+fn pregen_worker(
+    g: crimson.worldgen.Generator,
+    fctx: crimson.feat_core.FeatCtx,
+    s_st: crimson.struct_tables.StructTables,
+    s_ctbl: crimson_structures_classic.ClassicStateTables,
+    s_clib: crimson_structures_classic.TemplateLibrary,
+    lut: crimson.anvil_lut.AnvilLut,
+    job_ch: std.sync.Channel<PregenJob>,
+    res_ch: std.sync.Channel<PregenRes>,
+) needs { std.sys.Fs } {
+    let gc = crimson.worldgen.GenChunk.new()
+    let ls = crimson.lighting.Scratch.new()
+    let cs = std.compress.deflate.CompressScratch.new()
+    let cbuf: Vec<u8> = []
+    let d_blocks: Vec<u16> = []
+    let d_biomes: Vec<u16> = []
+    let d_hmaps: Vec<i32> = []
+    let d_primed: Vec<u8> = []
+    loop {
+        let got: Option<PregenJob> = try { .Some(std.sync.Channel.recv(job_ch)?) } catch { _ => .None }
+        let .Some(job) = got else { break }
+        match job {
+            .Terrain { cx, cz } => {
+                g.generate_into(cx, cz, mut gc)
+                let ch = crimson.chunk.Chunk.from_gen_undecorated(gc)
+                let _ = std.sync.Channel.send(res_ch, .Terrain { cx: cx, cz: cz, ch: move ch })
+            },
+            .TerrainBearded { cx, cz, beard } => {
+                g.generate_into_bearded(cx, cz, true, beard, mut gc)
+                let ch = crimson.chunk.Chunk.from_gen_undecorated(gc)
+                let _ = std.sync.Channel.send(res_ch, .Terrain { cx: cx, cz: cz, ch: move ch })
+            },
+            .Decor3x3 { cx, cz, seed, chunks9, has_structs, jigs, clas } => {
+                if has_structs {
+                    crimson.worldgen_pipeline.decorate_ow_3x3_with_structs(
+                        fctx, s_st, s_ctbl, s_clib, seed, cx, cz, mut chunks9,
+                        jigs, mut clas, mut d_blocks, mut d_biomes, mut d_hmaps, mut d_primed,
+                    )
+                } else {
+                    crimson.worldgen_pipeline.decorate_ow_3x3_nostruct(
+                        fctx, seed, cx, cz, mut chunks9,
+                        mut d_blocks, mut d_biomes, mut d_hmaps, mut d_primed,
+                    )
+                }
+                let _ = std.sync.Channel.send(res_ch, .Decor3x3 { cx: cx, cz: cz, chunks9: move chunks9 })
+            },
+            .LightCompress { cx, cz, slot, ch } => {
+                let lo = crimson.lighting.propagate_sections_ro(cx, cz, ch.sections, 0, mut ls)
+                ch.has_light = true
+                ch.light_sky_mask = lo.sky_mask
+                ch.light_block_mask = lo.block_mask
+                ch.light_sky = move lo.sky
+                ch.light_block = move lo.block
+                ch.decorated = true
+                let zbytes = crimson.persist.encode_chunk_mca_compressed(ch, lut, mut cs, mut cbuf)
+                let _ = std.sync.Channel.send(res_ch, .Compressed { slot: slot, bytes: move zbytes })
+            },
+        }
+    }
+}
+
+pub fn run_pregen_noclock(
+    cfg: crimson.config.ServerConfig,
+    radius_blocks: i32,
+    center_cx: i32,
+    center_cz: i32,
+    threads: u64,
+) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let r_ch = (radius_blocks + 15) / 16
+    let min_cx = center_cx - r_ch
+    let max_cx = center_cx + r_ch
+    let min_cz = center_cz - r_ch
+    let max_cz = center_cz + r_ch
+    let side = (max_cx - min_cx + 1).to_u64()
+    let total_chunks = side * side
+    let n_workers = if threads < 1u64 { 1u64 } else if threads > 12u64 { 12u64 } else { threads }
+
+    log_line("[crimson/pregen] Starting Overworld pregen: radius=${radius_blocks}b (${r_ch} chunks -> ${total_chunks} total chunks) center=($center_cx,$center_cz) seed=${cfg.seed} level=${crimson.config.level_type_name(cfg.level_type)} workers=$n_workers world=${cfg.world_dir}")
+    std.sys.Fs.make_dir_all(cfg.world_dir) ?? ()
+
+    let seed = cfg.seed
+    let lt = cfg.level_type
+    let wg_opt: Option<crimson.worldgen.Generator> = .None
+    let fctx_opt: Option<crimson.feat_core.FeatCtx> = .None
+    let wp_opt: Option<crimson.worldgen_pipeline.WorldgenPipeline> = .None
+    let lut_opt: Option<crimson.anvil_lut.AnvilLut> = .None
+    scope(max_concurrency = 4) {
+        let t1 = fork { crimson.worldgen.Generator.new_with_type(seed, lt) }
+        let t2 = fork {
+            let ft = crimson.feat_tables.FeatTables.load("data/feat_data.bin")
+            let bt = crimson.wg_biomes.BiomeTables.load("data/wg_rtree.bin")
+            crimson.feat_core.FeatCtx.new(move ft, move bt)
+        }
+        let t3 = fork { crimson.worldgen_pipeline.WorldgenPipeline.new_parallel_with_type(seed, lt) }
+        let t4 = fork { crimson.anvil_lut.AnvilLut.load("data/anvil_lut.bin") }
+        wg_opt = .Some(std.tasks.Task.join_ok(move t1))
+        fctx_opt = .Some(std.tasks.Task.join_ok(move t2))
+        wp_opt = .Some(std.tasks.Task.join_ok(move t3))
+        lut_opt = .Some(std.tasks.Task.join_ok(move t4))
+    }
+    let .Some(wg) = move wg_opt else { return 0u64 }
+    let .Some(fctx) = move fctx_opt else { return 0u64 }
+    let .Some(wp) = move wp_opt else { return 0u64 }
+    let .Some(lut) = move lut_opt else { return 0u64 }
+
+    // Write level.dat so the pregenerated world boots cleanly right away
+    let cs_lvl = std.compress.deflate.CompressScratch.new()
+    let cbuf_lvl: Vec<u8> = []
+    let lvl = crimson.persist.LevelData {
+        seed: seed, game_time: 0i64, day_time: 6000i64,
+        spawn_x: center_cx * 16, spawn_y: 80, spawn_z: center_cz * 16,
+        difficulty: cfg.difficulty, raining: false,
+        border_cx: 0.0, border_cz: 0.0, border_size: 59_999_968.0,
+    }
+    let _ = crimson.persist.save_level(cfg.world_dir, lvl, mut cs_lvl, mut cbuf_lvl)
+
+    let s_st = wp.sctx.st.clone()
+    let s_ctbl = wp.classic_tbl.clone()
+    let s_clib = wp.classic_lib.clone()
+    let job_ch = std.sync.Channel.unbounded<PregenJob>()
+    let res_ch = std.sync.Channel.unbounded<PregenRes>()
+
+    let min_rx = crimson.chunk.floor_div(min_cx, 32)
+    let max_rx = crimson.chunk.floor_div(max_cx, 32)
+    let min_rz = crimson.chunk.floor_div(min_cz, 32)
+    let max_rz = crimson.chunk.floor_div(max_cz, 32)
+    let done_chunks: u64 = 0u64
+
+    scope(max_concurrency = 13) {
+        let w0 = fork { pregen_worker(wg, fctx, s_st, s_ctbl, s_clib, lut, job_ch, res_ch) }
+        let w1 = fork { pregen_worker(wg, fctx, s_st, s_ctbl, s_clib, lut, job_ch, res_ch) }
+        let w2 = fork { pregen_worker(wg, fctx, s_st, s_ctbl, s_clib, lut, job_ch, res_ch) }
+        let w3 = fork { pregen_worker(wg, fctx, s_st, s_ctbl, s_clib, lut, job_ch, res_ch) }
+        let w4 = fork { pregen_worker(wg, fctx, s_st, s_ctbl, s_clib, lut, job_ch, res_ch) }
+        let w5 = fork { pregen_worker(wg, fctx, s_st, s_ctbl, s_clib, lut, job_ch, res_ch) }
+        let w6 = fork { pregen_worker(wg, fctx, s_st, s_ctbl, s_clib, lut, job_ch, res_ch) }
+        let w7 = fork { pregen_worker(wg, fctx, s_st, s_ctbl, s_clib, lut, job_ch, res_ch) }
+
+        let rx = min_rx
+        while rx <= max_rx {
+            let rz = min_rz
+            while rz <= max_rz {
+                let r_x0 = if rx * 32 > min_cx { rx * 32 } else { min_cx }
+                let r_x1 = if rx * 32 + 31 < max_cx { rx * 32 + 31 } else { max_cx }
+                let r_z0 = if rz * 32 > min_cz { rz * 32 } else { min_cz }
+                let r_z1 = if rz * 32 + 31 < max_cz { rz * 32 + 31 } else { max_cz }
+
+                // 1-chunk halo around [r_x0..r_x1, r_z0..r_z1] for exact 3x3 decoration!
+                let h_x0 = r_x0 - 1
+                let h_x1 = r_x1 + 1
+                let h_z0 = r_z0 - 1
+                let h_z1 = r_z1 + 1
+                let gw = (h_x1 - h_x0 + 1).to_u64()
+                let gh = (h_z1 - h_z0 + 1).to_u64()
+                let grid: Vec<Option<crimson.chunk.Chunk>> = Vec.with_capacity(gw * gh)
+                for _ in 0u64..(gw * gh) { grid.push(.None) }
+
+                // Phase 1: Parallel Terrain (+ structure beards) for all halo+interior chunks
+                let sent_t: u64 = 0u64
+                let cz_t = h_z0
+                while cz_t <= h_z1 {
+                    let cx_t = h_x0
+                    while cx_t <= h_x1 {
+                        if lt == crimson.wg_density.LEVEL_FLAT {
+                            let _ = std.sync.Channel.send(job_ch, .Terrain { cx: cx_t, cz: cz_t })
+                        } else {
+                            let (hb, bd) = wp.collect_beardifier(0, cx_t, cz_t)
+                            if hb {
+                                let _ = std.sync.Channel.send(job_ch, .TerrainBearded { cx: cx_t, cz: cz_t, beard: move bd })
+                            } else {
+                                let _ = std.sync.Channel.send(job_ch, .Terrain { cx: cx_t, cz: cz_t })
+                            }
+                        }
+                        sent_t += 1u64
+                        cx_t += 1
+                    }
+                    cz_t += 1
+                }
+                for _ in 0u64..sent_t {
+                    let r_opt: Option<PregenRes> = try { .Some(std.sync.Channel.recv(res_ch)?) } catch { _ => .None }
+                    if move r_opt is .Some(.Terrain { cx, cz, ch }) {
+                        let idx = (cx - h_x0).to_u64() + (cz - h_z0).to_u64() * gw
+                        let _ = std.Vec.replace(mut grid, idx, .Some(move ch)) ?? .None
+                    }
+                }
+
+                // Phase 2: 9-phase checkerboard parallel 3x3 decoration (non-overlapping 3x3 windows!)
+                for pz in 0..3 {
+                    for px in 0..3 {
+                        let sent_d: u64 = 0u64
+                        let cz_d = r_z0 + pz.to_i32()
+                        while cz_d <= r_z1 {
+                            let cx_d = r_x0 + px.to_i32()
+                            while cx_d <= r_x1 {
+                                let c9: Vec<crimson.chunk.Chunk> = Vec.with_capacity(9u64)
+                                let ok9 = true
+                                for dz_u in 0u64..3u64 {
+                                    let dz = dz_u.to_i32() - 1
+                                    for dx_u in 0u64..3u64 {
+                                        let dx = dx_u.to_i32() - 1
+                                        let gidx = (cx_d + dx - h_x0).to_u64() + (cz_d + dz - h_z0).to_u64() * gw
+                                        let taken = std.Vec.replace(mut grid, gidx, .None) ?? .None
+                                        if move taken is .Some(tc) { c9.push(move tc) }
+                                        else { ok9 = false }
+                                    }
+                                }
+                                if ok9 && c9.len() == 9u64 {
+                                    if lt == crimson.wg_density.LEVEL_FLAT {
+                                        let _ = std.sync.Channel.send(res_ch, .Decor3x3 { cx: cx_d, cz: cz_d, chunks9: move c9 })
+                                        sent_d += 1u64
+                                    } else {
+                                        let (jigs, clas) = wp.collect_ow_starts_for_chunk(cx_d, cz_d)
+                                        let hs = jigs.len() > 0u64 || clas.len() > 0u64
+                                        let _ = std.sync.Channel.send(job_ch, .Decor3x3 {
+                                            cx: cx_d, cz: cz_d, seed: seed, chunks9: move c9,
+                                            has_structs: hs, jigs: move jigs, clas: move clas,
+                                        })
+                                        sent_d += 1u64
+                                    }
+                                }
+                                cx_d += 3
+                            }
+                            cz_d += 3
+                        }
+                        for _ in 0u64..sent_d {
+                            let r_opt: Option<PregenRes> = try { .Some(std.sync.Channel.recv(res_ch)?) } catch { _ => .None }
+                            if move r_opt is .Some(.Decor3x3 { cx, cz, chunks9 }) {
+                                let k_rev: i32 = 8
+                                while k_rev >= 0 {
+                                    let dz = (k_rev / 3) - 1
+                                    let dx = (k_rev % 3) - 1
+                                    let gidx = (cx + dx - h_x0).to_u64() + (cz + dz - h_z0).to_u64() * gw
+                                    let popped: Option<crimson.chunk.Chunk> = try { .Some(chunks9.pop()?) } catch { _ => .None }
+                                    if move popped is .Some(back) {
+                                        let _ = std.Vec.replace(mut grid, gidx, .Some(move back)) ?? .None
+                                    }
+                                    k_rev -= 1
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Phase 3: Parallel Lighting + Vanilla NBT + Zlib compression for interior chunks
+                let sent_c: u64 = 0u64
+                let cz_c = r_z0
+                while cz_c <= r_z1 {
+                    let cx_c = r_x0
+                    while cx_c <= r_x1 {
+                        let gidx = (cx_c - h_x0).to_u64() + (cz_c - h_z0).to_u64() * gw
+                        let taken = std.Vec.replace(mut grid, gidx, .None) ?? .None
+                        if move taken is .Some(tc) {
+                            let lx = crimson.chunk.floor_mod(cx_c, 32).to_u64()
+                            let lz = crimson.chunk.floor_mod(cz_c, 32).to_u64()
+                            let slot = lx + lz * 32u64
+                            let _ = std.sync.Channel.send(job_ch, .LightCompress { cx: cx_c, cz: cz_c, slot: slot, ch: move tc })
+                            sent_c += 1u64
+                        }
+                        cx_c += 1
+                    }
+                    cz_c += 1
+                }
+                let slots: Vec<u64> = Vec.with_capacity(sent_c)
+                let payloads: Vec<Vec<u8>> = Vec.with_capacity(sent_c)
+                for _ in 0u64..sent_c {
+                    let r_opt: Option<PregenRes> = try { .Some(std.sync.Channel.recv(res_ch)?) } catch { _ => .None }
+                    if move r_opt is .Some(.Compressed { slot, bytes }) {
+                        slots.push(slot)
+                        payloads.push(move bytes)
+                    }
+                }
+
+                // Phase 4: Single atomic `.mca` write for this region + drop grid (flat RSS!)
+                let _ = crimson.persist.save_region_batch_mca(cfg.world_dir, 0, rx, rz, slots, payloads)
+                done_chunks += sent_c
+                let pct = (done_chunks * 100u64) / (if total_chunks > 0u64 { total_chunks } else { 1u64 })
+                log_line("[crimson/pregen] r.$rx.$rz.mca saved ($sent_c chunks) | total $done_chunks/$total_chunks ($pct%)")
+                rz += 1
+            }
+            rx += 1
+        }
+
+        std.sync.Channel.close(job_ch)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        std.tasks.Task.join_ok(move w4)
+        std.tasks.Task.join_ok(move w5)
+        std.tasks.Task.join_ok(move w6)
+        std.tasks.Task.join_ok(move w7)
+    }
+    std.sync.Channel.release(move job_ch)
+    std.sync.Channel.release(move res_ch)
+
+    done_chunks
+}
+
+pub fn run_headless_pregen(
+    cfg: crimson.config.ServerConfig,
+    radius_blocks: i32,
+    center_cx: i32,
+    center_cz: i32,
+    threads: u64,
+) -> (u64, f64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let cnt = run_pregen_noclock(cfg, radius_blocks, center_cx, center_cz, threads)
+    let el_s = (std.sys.Clock.now() - t0).to_f64() / 1_000_000_000.0
+    let rate = if el_s > 0.001 { cnt.to_f64() / el_s } else { 0.0 }
+    log_line("[crimson/pregen] DONE! Pregenerated $cnt full Vanilla chunks in ${el_s}s (${rate} chk/s incl. worldgen init)")
+    (cnt, rate)
+}

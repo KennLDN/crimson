@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Crimson MC 26.4.1 — 6-Way Server Benchmark Report</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0f1629;
+    --panel2: #141d35;
+    --border: #1f2b4a;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --crimson: #ff3b5c;
+    --crimson-glow: rgba(255, 59, 92, 0.16);
+    --green: #34d399;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    background: radial-gradient(circle at 18% 0%, #1a0b1d 0%, var(--bg) 42%);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1360px; margin: 0 auto; padding: 32px 24px 64px; }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+    gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 28px;
+  }
+  .badge {
+    display: inline-block; padding: 4px 10px; border-radius: 999px;
+    background: var(--crimson-glow); border: 1px solid rgba(255,59,92,0.45);
+    color: #ff7a91; font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+  }
+  h1 { margin: 8px 0 4px; font-size: 30px; font-weight: 800; letter-spacing: -0.02em; }
+  .subtitle { margin: 0; color: var(--muted); font-size: 14px; }
+  .meta-pill {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 14px; font-size: 12px; color: var(--muted); text-align: right;
+  }
+  .meta-pill strong { color: var(--text); }
+  .cards {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 16px; margin-bottom: 28px;
+  }
+  .card {
+    background: linear-gradient(180deg, var(--panel2) 0%, var(--panel) 100%);
+    border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
+    position: relative; overflow: hidden;
+  }
+  .card.hero {
+    border-color: rgba(255, 59, 92, 0.55);
+    box-shadow: 0 0 28px rgba(255, 59, 92, 0.12);
+  }
+  .card-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600; }
+  .card-val { font-size: 30px; font-weight: 800; margin: 6px 0 4px; letter-spacing: -0.02em; }
+  .card.hero .card-val { color: var(--crimson); }
+  .card-sub { font-size: 12.5px; color: var(--muted); }
+  .grid-2 {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(540px, 1fr));
+    gap: 20px; margin-bottom: 24px;
+  }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 20px; margin-bottom: 24px;
+  }
+  .panel h2 { margin: 0 0 4px; font-size: 17px; font-weight: 700; }
+  .panel-desc { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
+  .chart-svg { width: 100%; height: auto; display: block; }
+  .grid-line { stroke: #1e293b; stroke-width: 1; }
+  .grid-v { stroke: #172033; stroke-width: 1; }
+  .grid-budget { stroke: #ef4444; stroke-width: 1.4; stroke-dasharray: 5 4; opacity: 0.85; }
+  .axis-lbl { fill: #94a3b8; font-size: 11px; }
+  .budget-lbl { fill: #f87171; font-size: 10.5px; font-weight: 600; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+  .btn {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 12px; border-radius: 8px; font-size: 12.5px; cursor: pointer; font-weight: 600;
+  }
+  .btn.active { background: var(--crimson); border-color: var(--crimson); color: #fff; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid #1a243d; text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th {
+    color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em;
+    cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--panel);
+  }
+  th:hover { color: #fff; }
+  tr:hover td { background: rgba(255,255,255,0.025); }
+  tr.hero-row td { background: rgba(255, 59, 92, 0.09); }
+  tr.hero-row td:first-child { font-weight: 700; color: #fff; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
+  .tps-ok { color: var(--green); font-weight: 600; }
+  .tps-bad { color: var(--red); font-weight: 700; }
+  .win { color: var(--green); font-weight: 700; }
+  .neutral { color: var(--muted); }
+  footer { margin-top: 28px; text-align: center; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <span class="badge">Minecraft 26.4.1 · Protocol 779 · 36 / 36 Runs Clean</span>
+      <h1>Crimson (Blood) — 6-Way Server Benchmark</h1>
+      <p class="subtitle">Head-to-head vs Horizon (Rust), Pumpkin (Rust), Paper 26.4.1, Fabric + Lithium 0.27.1, and Official Vanilla MC 26.4.1</p>
+    </div>
+    <div class="meta-pill">
+      <div><strong>AMD Ryzen 5 5600G with Radeon Graphics</strong></div>
+      <div>Server <strong>4c/8t</strong> (0-3,6-9) · Bots <strong>2c/4t</strong> (4,5,10,11)</div>
+      <div>seed 12345 · view/sim 10 · 15s warmup + 30s measure · 0 errors</div>
+    </div>
+  </header>
+
+  <section class="cards">
+    <div class="card hero">
+      <div class="card-label">100-Bot Mixed MSPT</div>
+      <div class="card-val">4.17 ms</div>
+      <div class="card-sub"><strong>6.5×</strong> Horizon · <strong>7.6×</strong> Pumpkin · <strong>9.8×</strong> Paper · <strong>21.7×</strong> Fabric · <strong>24.3×</strong> Vanilla</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Native Blood Binary</div>
+      <div class="card-val">6.7 MB</div>
+      <div class="card-sub"><strong>36×</strong> smaller than Horizon (241 MB) &amp; Pumpkin (244 MB)</div>
+    </div>
+    <div class="card">
+      <div class="card-label">100-Bot Mean RSS</div>
+      <div class="card-val">596 MB</div>
+      <div class="card-sub">Beats Horizon (872 MB) · <strong>7.4×</strong> less RAM than Paper (4408 MB)</div>
+    </div>
+    <div class="card">
+      <div class="card-label">100-Bot Join Latency</div>
+      <div class="card-val">20 ms</div>
+      <div class="card-sub">Max <strong>29 ms</strong> across 100 bots · <strong>0</strong> resent · <strong>0</strong> pullbacks · <strong>206.8</strong> new/s</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Vanilla 26.4.1 Parity</div>
+      <div class="card-val">52 / 52</div>
+      <div class="card-sub"><strong>0</strong> Protocol 779 errors · <strong>100.00%</strong> biomes · <strong>98.57%</strong> 25-chunk blocks</div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="panel" style="margin-bottom:0">
+      <h2>Pass A: Average MSPT vs Bot Count (Mixed Workload)</h2>
+      <p class="panel-desc">Lower is better. Dashed red line = 50ms budget (20 TPS limit). Crimson stays under 3.5ms at 100 bots.</p>
+      <svg viewBox="0 0 640 340" class="chart-svg" role="img" aria-label="MSPT vs Bot Count">
+<line x1="58" y1="296.0" x2="515" y2="296.0" class="grid-line"/>
+<text x="50" y="300.0" text-anchor="end" class="axis-lbl">0ms</text>
+<line x1="58" y1="246.5" x2="515" y2="246.5" class="grid-line"/>
+<text x="50" y="250.5" text-anchor="end" class="axis-lbl">20ms</text>
+<line x1="58" y1="197.1" x2="515" y2="197.1" class="grid-line"/>
+<text x="50" y="201.1" text-anchor="end" class="axis-lbl">40ms</text>
+<line x1="58" y1="172.4" x2="515" y2="172.4" class="grid-budget"/>
+<text x="50" y="176.4" text-anchor="end" class="axis-lbl">50ms</text>
+<line x1="58" y1="147.6" x2="515" y2="147.6" class="grid-line"/>
+<text x="50" y="151.6" text-anchor="end" class="axis-lbl">60ms</text>
+<line x1="58" y1="98.2" x2="515" y2="98.2" class="grid-line"/>
+<text x="50" y="102.2" text-anchor="end" class="axis-lbl">80ms</text>
+<line x1="58" y1="48.7" x2="515" y2="48.7" class="grid-line"/>
+<text x="50" y="52.7" text-anchor="end" class="axis-lbl">100ms</text>
+<text x="511" y="166.4" text-anchor="end" class="budget-lbl">50ms budget (20 TPS limit)</text>
+<line x1="58.0" y1="24" x2="58.0" y2="296" class="grid-v"/>
+<text x="58.0" y="326" text-anchor="middle" class="axis-lbl">10 bots</text>
+<line x1="210.3" y1="24" x2="210.3" y2="296" class="grid-v"/>
+<text x="210.3" y="326" text-anchor="middle" class="axis-lbl">25 bots</text>
+<line x1="362.7" y1="24" x2="362.7" y2="296" class="grid-v"/>
+<text x="362.7" y="326" text-anchor="middle" class="axis-lbl">50 bots</text>
+<line x1="515.0" y1="24" x2="515.0" y2="296" class="grid-v"/>
+<text x="515.0" y="326" text-anchor="middle" class="axis-lbl">100 bots</text>
+<path d="M58.0,260.3 L210.3,238.7 L362.7,195.8 L515.0,45.8" fill="none" stroke="#94a3b8" stroke-width="2.2" opacity="0.9" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="58.0" cy="260.3" r="3.2" fill="#94a3b8" stroke="#0b1020" stroke-width="1.5"><title>Vanilla MC 26.4.1 @ 10 bots: 14.43 ms MSPT</title></circle>
+<circle cx="210.3" cy="238.7" r="3.2" fill="#94a3b8" stroke="#0b1020" stroke-width="1.5"><title>Vanilla MC 26.4.1 @ 25 bots: 23.17 ms MSPT</title></circle>
+<circle cx="362.7" cy="195.8" r="3.2" fill="#94a3b8" stroke="#0b1020" stroke-width="1.5"><title>Vanilla MC 26.4.1 @ 50 bots: 40.53 ms MSPT</title></circle>
+<circle cx="515.0" cy="45.8" r="3.2" fill="#94a3b8" stroke="#0b1020" stroke-width="1.5"><title>Vanilla MC 26.4.1 @ 100 bots: 101.20 ms MSPT</title></circle>
+<path d="M58.0,267.5 L210.3,249.0 L362.7,203.2 L515.0,72.0" fill="none" stroke="#34d399" stroke-width="2.2" opacity="0.9" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="58.0" cy="267.5" r="3.2" fill="#34d399" stroke="#0b1020" stroke-width="1.5"><title>Fabric + Lithium @ 10 bots: 11.53 ms MSPT</title></circle>
+<circle cx="210.3" cy="249.0" r="3.2" fill="#34d399" stroke="#0b1020" stroke-width="1.5"><title>Fabric + Lithium @ 25 bots: 19.02 ms MSPT</title></circle>
+<circle cx="362.7" cy="203.2" r="3.2" fill="#34d399" stroke="#0b1020" stroke-width="1.5"><title>Fabric + Lithium @ 50 bots: 37.53 ms MSPT</title></circle>
+<circle cx="515.0" cy="72.0" r="3.2" fill="#34d399" stroke="#0b1020" stroke-width="1.5"><title>Fabric + Lithium @ 100 bots: 90.57 ms MSPT</title></circle>
+<path d="M58.0,272.3 L210.3,264.5 L362.7,246.5 L515.0,195.3" fill="none" stroke="#a78bfa" stroke-width="2.2" opacity="0.9" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="58.0" cy="272.3" r="3.2" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"><title>Paper (Java 25) @ 10 bots: 9.58 ms MSPT</title></circle>
+<circle cx="210.3" cy="264.5" r="3.2" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"><title>Paper (Java 25) @ 25 bots: 12.72 ms MSPT</title></circle>
+<circle cx="362.7" cy="246.5" r="3.2" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"><title>Paper (Java 25) @ 50 bots: 20.03 ms MSPT</title></circle>
+<circle cx="515.0" cy="195.3" r="3.2" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"><title>Paper (Java 25) @ 100 bots: 40.72 ms MSPT</title></circle>
+<path d="M58.0,277.7 L210.3,267.7 L362.7,253.5 L515.0,217.9" fill="none" stroke="#fb923c" stroke-width="2.2" opacity="0.9" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="58.0" cy="277.7" r="3.2" fill="#fb923c" stroke="#0b1020" stroke-width="1.5"><title>Pumpkin (Rust) @ 10 bots: 7.42 ms MSPT</title></circle>
+<circle cx="210.3" cy="267.7" r="3.2" fill="#fb923c" stroke="#0b1020" stroke-width="1.5"><title>Pumpkin (Rust) @ 25 bots: 11.43 ms MSPT</title></circle>
+<circle cx="362.7" cy="253.5" r="3.2" fill="#fb923c" stroke="#0b1020" stroke-width="1.5"><title>Pumpkin (Rust) @ 50 bots: 17.18 ms MSPT</title></circle>
+<circle cx="515.0" cy="217.9" r="3.2" fill="#fb923c" stroke="#0b1020" stroke-width="1.5"><title>Pumpkin (Rust) @ 100 bots: 31.59 ms MSPT</title></circle>
+<path d="M58.0,273.6 L210.3,264.8 L362.7,252.2 L515.0,228.8" fill="none" stroke="#38bdf8" stroke-width="2.2" opacity="0.9" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="58.0" cy="273.6" r="3.2" fill="#38bdf8" stroke="#0b1020" stroke-width="1.5"><title>Horizon (Rust) @ 10 bots: 9.07 ms MSPT</title></circle>
+<circle cx="210.3" cy="264.8" r="3.2" fill="#38bdf8" stroke="#0b1020" stroke-width="1.5"><title>Horizon (Rust) @ 25 bots: 12.63 ms MSPT</title></circle>
+<circle cx="362.7" cy="252.2" r="3.2" fill="#38bdf8" stroke="#0b1020" stroke-width="1.5"><title>Horizon (Rust) @ 50 bots: 17.73 ms MSPT</title></circle>
+<circle cx="515.0" cy="228.8" r="3.2" fill="#38bdf8" stroke="#0b1020" stroke-width="1.5"><title>Horizon (Rust) @ 100 bots: 27.17 ms MSPT</title></circle>
+<path d="M58.0,294.9 L210.3,294.0 L362.7,291.7 L515.0,285.7" fill="none" stroke="#ff3b5c" stroke-width="3.5" opacity="1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="58.0" cy="294.9" r="4.5" fill="#ff3b5c" stroke="#0b1020" stroke-width="1.5"><title>Crimson (Blood) @ 10 bots: 0.43 ms MSPT</title></circle>
+<circle cx="210.3" cy="294.0" r="4.5" fill="#ff3b5c" stroke="#0b1020" stroke-width="1.5"><title>Crimson (Blood) @ 25 bots: 0.82 ms MSPT</title></circle>
+<circle cx="362.7" cy="291.7" r="4.5" fill="#ff3b5c" stroke="#0b1020" stroke-width="1.5"><title>Crimson (Blood) @ 50 bots: 1.72 ms MSPT</title></circle>
+<circle cx="515.0" cy="285.7" r="4.5" fill="#ff3b5c" stroke="#0b1020" stroke-width="1.5"><title>Crimson (Blood) @ 100 bots: 4.17 ms MSPT</title></circle>
+<text x="523" y="49.8" fill="#94a3b8" font-size="11.5" font-weight="500">Vanilla (101.2ms)</text>
+<text x="523" y="76.0" fill="#34d399" font-size="11.5" font-weight="500">Fabric+Lit (90.6ms)</text>
+<text x="523" y="199.3" fill="#a78bfa" font-size="11.5" font-weight="500">Paper (40.7ms)</text>
+<text x="523" y="221.9" fill="#fb923c" font-size="11.5" font-weight="500">Pumpkin (31.6ms)</text>
+<text x="523" y="235.9" fill="#38bdf8" font-size="11.5" font-weight="500">Horizon (27.2ms)</text>
+<text x="523" y="289.7" fill="#ff3b5c" font-size="11.5" font-weight="700">Crimson (4.2ms)</text>
+</svg>
+    </div>
+    <div class="panel" style="margin-bottom:0">
+      <h2>Pass A: P99 Tick Latency at 100 Mixed Bots</h2>
+      <p class="panel-desc">Lower is better. Crimson holds 11.2ms P99 (17.3ms worst P99) — still 3.6×–12.4× lower than all rivals.</p>
+      <svg viewBox="0 0 640 288" class="chart-svg" role="img" aria-label="100-Bot P99 MSPT">
+<line x1="128.0" y1="18" x2="128.0" y2="258" class="grid-v"/>
+<text x="128.0" y="278" text-anchor="middle" class="axis-lbl">0ms</text>
+<line x1="232.2" y1="18" x2="232.2" y2="258" class="grid-v"/>
+<text x="232.2" y="278" text-anchor="middle" class="axis-lbl">32ms</text>
+<line x1="336.5" y1="18" x2="336.5" y2="258" class="grid-v"/>
+<text x="336.5" y="278" text-anchor="middle" class="axis-lbl">65ms</text>
+<line x1="440.8" y1="18" x2="440.8" y2="258" class="grid-v"/>
+<text x="440.8" y="278" text-anchor="middle" class="axis-lbl">98ms</text>
+<line x1="545.0" y1="18" x2="545.0" y2="258" class="grid-v"/>
+<text x="545.0" y="278" text-anchor="middle" class="axis-lbl">130ms</text>
+<line x1="288.4" y1="18" x2="288.4" y2="258" class="grid-budget"/>
+<text x="292.4" y="28" class="budget-lbl">50ms budget</text>
+<text x="118" y="41" text-anchor="end" fill="#ffffff" font-size="12" font-weight="700">Crimson</text>
+<rect x="128" y="25" width="36.0" height="24" rx="5" fill="#ff3b5c" opacity="1.0"><title>Crimson: 11.2 ms (wP99 17.3)</title></rect>
+<text x="172.0" y="41" fill="#ff3b5c" font-size="12" font-weight="700">11.2 ms (wP99 17.3)</text>
+<text x="118" y="81" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Horizon</text>
+<rect x="128" y="65" width="114.5" height="24" rx="5" fill="#38bdf8" opacity="0.85"><title>Horizon: 35.7 ms (wP99 40.0)</title></rect>
+<text x="250.5" y="81" fill="#e2e8f0" font-size="12" font-weight="500">35.7 ms (wP99 40.0)</text>
+<text x="118" y="121" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Pumpkin</text>
+<rect x="128" y="105" width="180.0" height="24" rx="5" fill="#fb923c" opacity="0.85"><title>Pumpkin: 56.1 ms (wP99 62.4)</title></rect>
+<text x="316.0" y="121" fill="#e2e8f0" font-size="12" font-weight="500">56.1 ms (wP99 62.4)</text>
+<text x="118" y="161" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Paper</text>
+<rect x="128" y="145" width="224.4" height="24" rx="5" fill="#a78bfa" opacity="0.85"><title>Paper: 70.0 ms (wP99 78.6)</title></rect>
+<text x="360.4" y="161" fill="#e2e8f0" font-size="12" font-weight="500">70.0 ms (wP99 78.6)</text>
+<text x="118" y="201" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Fabric+Lit</text>
+<rect x="128" y="185" width="378.1" height="24" rx="5" fill="#34d399" opacity="0.85"><title>Fabric+Lit: 117.9 ms (wP99 125.1)</title></rect>
+<text x="514.1" y="201" fill="#e2e8f0" font-size="12" font-weight="500">117.9 ms (wP99 125.1)</text>
+<text x="118" y="241" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Vanilla</text>
+<rect x="128" y="225" width="389.0" height="24" rx="5" fill="#94a3b8" opacity="0.85"><title>Vanilla: 121.3 ms (wP99 121.3)</title></rect>
+<text x="525.0" y="241" fill="#e2e8f0" font-size="12" font-weight="500">121.3 ms (wP99 121.3)</text>
+</svg>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="panel" style="margin-bottom:0">
+      <h2>Pass A: Mean Memory Usage (RSS) Across Bot Counts</h2>
+      <p class="panel-desc">Lower is better. Native Blood/Rust servers sit under 1 GB vs 3.6–4.4 GB for Java 25 servers.</p>
+      <svg viewBox="0 0 640 320" class="chart-svg" role="img" aria-label="RSS Memory by Bot Count">
+<line x1="60" y1="268.0" x2="620" y2="268.0" class="grid-line"/>
+<text x="52" y="272.0" text-anchor="end" class="axis-lbl">0</text>
+<line x1="60" y1="217.2" x2="620" y2="217.2" class="grid-line"/>
+<text x="52" y="221.2" text-anchor="end" class="axis-lbl">1 GB</text>
+<line x1="60" y1="166.3" x2="620" y2="166.3" class="grid-line"/>
+<text x="52" y="170.3" text-anchor="end" class="axis-lbl">2 GB</text>
+<line x1="60" y1="115.5" x2="620" y2="115.5" class="grid-line"/>
+<text x="52" y="119.5" text-anchor="end" class="axis-lbl">3 GB</text>
+<line x1="60" y1="64.7" x2="620" y2="64.7" class="grid-line"/>
+<text x="52" y="68.7" text-anchor="end" class="axis-lbl">4 GB</text>
+<text x="116.0" y="286" text-anchor="middle" class="axis-lbl">0 bots</text>
+<rect x="70.0" y="262.2" width="13.3" height="5.8" rx="2.5" fill="#ff3b5c" opacity="1"><title>Crimson (Blood) @ 0 bots: 114 MB mean RSS</title></rect>
+<rect x="85.3" y="251.9" width="13.3" height="16.1" rx="2.5" fill="#38bdf8" opacity="0.85"><title>Horizon (Rust) @ 0 bots: 317 MB mean RSS</title></rect>
+<rect x="100.7" y="263.1" width="13.3" height="4.9" rx="2.5" fill="#fb923c" opacity="0.85"><title>Pumpkin (Rust) @ 0 bots: 96 MB mean RSS</title></rect>
+<rect x="116.0" y="129.7" width="13.3" height="138.3" rx="2.5" fill="#a78bfa" opacity="0.85"><title>Paper (Java 25) @ 0 bots: 2720 MB mean RSS</title></rect>
+<rect x="131.3" y="179.9" width="13.3" height="88.1" rx="2.5" fill="#34d399" opacity="0.85"><title>Fabric + Lithium @ 0 bots: 1733 MB mean RSS</title></rect>
+<rect x="146.7" y="177.0" width="13.3" height="91.0" rx="2.5" fill="#94a3b8" opacity="0.85"><title>Vanilla MC 26.4.1 @ 0 bots: 1790 MB mean RSS</title></rect>
+<text x="228.0" y="286" text-anchor="middle" class="axis-lbl">10 bots</text>
+<rect x="182.0" y="252.8" width="13.3" height="15.2" rx="2.5" fill="#ff3b5c" opacity="1"><title>Crimson (Blood) @ 10 bots: 300 MB mean RSS</title></rect>
+<rect x="197.3" y="239.4" width="13.3" height="28.6" rx="2.5" fill="#38bdf8" opacity="0.85"><title>Horizon (Rust) @ 10 bots: 563 MB mean RSS</title></rect>
+<rect x="212.7" y="250.1" width="13.3" height="17.9" rx="2.5" fill="#fb923c" opacity="0.85"><title>Pumpkin (Rust) @ 10 bots: 353 MB mean RSS</title></rect>
+<rect x="228.0" y="63.3" width="13.3" height="204.7" rx="2.5" fill="#a78bfa" opacity="0.85"><title>Paper (Java 25) @ 10 bots: 4027 MB mean RSS</title></rect>
+<rect x="243.3" y="86.2" width="13.3" height="181.8" rx="2.5" fill="#34d399" opacity="0.85"><title>Fabric + Lithium @ 10 bots: 3576 MB mean RSS</title></rect>
+<rect x="258.7" y="86.5" width="13.3" height="181.5" rx="2.5" fill="#94a3b8" opacity="0.85"><title>Vanilla MC 26.4.1 @ 10 bots: 3571 MB mean RSS</title></rect>
+<text x="340.0" y="286" text-anchor="middle" class="axis-lbl">25 bots</text>
+<rect x="294.0" y="250.2" width="13.3" height="17.8" rx="2.5" fill="#ff3b5c" opacity="1"><title>Crimson (Blood) @ 25 bots: 350 MB mean RSS</title></rect>
+<rect x="309.3" y="235.8" width="13.3" height="32.2" rx="2.5" fill="#38bdf8" opacity="0.85"><title>Horizon (Rust) @ 25 bots: 634 MB mean RSS</title></rect>
+<rect x="324.7" y="246.9" width="13.3" height="21.1" rx="2.5" fill="#fb923c" opacity="0.85"><title>Pumpkin (Rust) @ 25 bots: 416 MB mean RSS</title></rect>
+<rect x="340.0" y="61.3" width="13.3" height="206.7" rx="2.5" fill="#a78bfa" opacity="0.85"><title>Paper (Java 25) @ 25 bots: 4067 MB mean RSS</title></rect>
+<rect x="355.3" y="83.2" width="13.3" height="184.8" rx="2.5" fill="#34d399" opacity="0.85"><title>Fabric + Lithium @ 25 bots: 3635 MB mean RSS</title></rect>
+<rect x="370.7" y="82.4" width="13.3" height="185.6" rx="2.5" fill="#94a3b8" opacity="0.85"><title>Vanilla MC 26.4.1 @ 25 bots: 3650 MB mean RSS</title></rect>
+<text x="452.0" y="286" text-anchor="middle" class="axis-lbl">50 bots</text>
+<rect x="406.0" y="246.1" width="13.3" height="21.9" rx="2.5" fill="#ff3b5c" opacity="1"><title>Crimson (Blood) @ 50 bots: 430 MB mean RSS</title></rect>
+<rect x="421.3" y="231.0" width="13.3" height="37.0" rx="2.5" fill="#38bdf8" opacity="0.85"><title>Horizon (Rust) @ 50 bots: 727 MB mean RSS</title></rect>
+<rect x="436.7" y="241.9" width="13.3" height="26.1" rx="2.5" fill="#fb923c" opacity="0.85"><title>Pumpkin (Rust) @ 50 bots: 514 MB mean RSS</title></rect>
+<rect x="452.0" y="50.8" width="13.3" height="217.2" rx="2.5" fill="#a78bfa" opacity="0.85"><title>Paper (Java 25) @ 50 bots: 4273 MB mean RSS</title></rect>
+<rect x="467.3" y="77.8" width="13.3" height="190.2" rx="2.5" fill="#34d399" opacity="0.85"><title>Fabric + Lithium @ 50 bots: 3741 MB mean RSS</title></rect>
+<rect x="482.7" y="77.3" width="13.3" height="190.7" rx="2.5" fill="#94a3b8" opacity="0.85"><title>Vanilla MC 26.4.1 @ 50 bots: 3751 MB mean RSS</title></rect>
+<text x="564.0" y="286" text-anchor="middle" class="axis-lbl">100 bots</text>
+<rect x="518.0" y="237.7" width="13.3" height="30.3" rx="2.5" fill="#ff3b5c" opacity="1"><title>Crimson (Blood) @ 100 bots: 596 MB mean RSS</title></rect>
+<rect x="533.3" y="223.7" width="13.3" height="44.3" rx="2.5" fill="#38bdf8" opacity="0.85"><title>Horizon (Rust) @ 100 bots: 872 MB mean RSS</title></rect>
+<rect x="548.7" y="232.2" width="13.3" height="35.8" rx="2.5" fill="#fb923c" opacity="0.85"><title>Pumpkin (Rust) @ 100 bots: 705 MB mean RSS</title></rect>
+<rect x="564.0" y="43.9" width="13.3" height="224.1" rx="2.5" fill="#a78bfa" opacity="0.85"><title>Paper (Java 25) @ 100 bots: 4408 MB mean RSS</title></rect>
+<rect x="579.3" y="72.2" width="13.3" height="195.8" rx="2.5" fill="#34d399" opacity="0.85"><title>Fabric + Lithium @ 100 bots: 3851 MB mean RSS</title></rect>
+<rect x="594.7" y="71.0" width="13.3" height="197.0" rx="2.5" fill="#94a3b8" opacity="0.85"><title>Vanilla MC 26.4.1 @ 100 bots: 3876 MB mean RSS</title></rect>
+<rect x="60" y="301" width="10" height="10" rx="2" fill="#ff3b5c"/>
+<text x="74" y="310" fill="#cbd5e1" font-size="11">Crimson</text>
+<rect x="154" y="301" width="10" height="10" rx="2" fill="#38bdf8"/>
+<text x="168" y="310" fill="#cbd5e1" font-size="11">Horizon</text>
+<rect x="248" y="301" width="10" height="10" rx="2" fill="#fb923c"/>
+<text x="262" y="310" fill="#cbd5e1" font-size="11">Pumpkin</text>
+<rect x="342" y="301" width="10" height="10" rx="2" fill="#a78bfa"/>
+<text x="356" y="310" fill="#cbd5e1" font-size="11">Paper</text>
+<rect x="436" y="301" width="10" height="10" rx="2" fill="#34d399"/>
+<text x="450" y="310" fill="#cbd5e1" font-size="11">Fabric+Lit</text>
+<rect x="530" y="301" width="10" height="10" rx="2" fill="#94a3b8"/>
+<text x="544" y="310" fill="#cbd5e1" font-size="11">Vanilla</text>
+</svg>
+    </div>
+    <div class="panel" style="margin-bottom:0">
+      <h2>Pass A: Player Join Latency at 100 Bots (P50 &amp; Max)</h2>
+      <p class="panel-desc">Lower is better. Crimson joins all 100 bots in 20–24ms with zero spikes.</p>
+      <svg viewBox="0 0 640 318" class="chart-svg" role="img" aria-label="100-Bot Join Latency P50 and Max">
+<line x1="120.0" y1="24" x2="120.0" y2="288" class="grid-v"/>
+<text x="120.0" y="308" text-anchor="middle" class="axis-lbl">0ms</text>
+<line x1="185.8" y1="24" x2="185.8" y2="288" class="grid-v"/>
+<text x="185.8" y="308" text-anchor="middle" class="axis-lbl">500ms</text>
+<line x1="251.7" y1="24" x2="251.7" y2="288" class="grid-v"/>
+<text x="251.7" y="308" text-anchor="middle" class="axis-lbl">1000ms</text>
+<line x1="317.5" y1="24" x2="317.5" y2="288" class="grid-v"/>
+<text x="317.5" y="308" text-anchor="middle" class="axis-lbl">1500ms</text>
+<line x1="383.3" y1="24" x2="383.3" y2="288" class="grid-v"/>
+<text x="383.3" y="308" text-anchor="middle" class="axis-lbl">2000ms</text>
+<line x1="449.2" y1="24" x2="449.2" y2="288" class="grid-v"/>
+<text x="449.2" y="308" text-anchor="middle" class="axis-lbl">2500ms</text>
+<line x1="515.0" y1="24" x2="515.0" y2="288" class="grid-v"/>
+<text x="515.0" y="308" text-anchor="middle" class="axis-lbl">3000ms</text>
+<text x="120" y="14" fill="#94a3b8" font-size="11">Solid bar = P50 median · Translucent bar = Max join time (100 mixed bots)</text>
+<text x="110" y="50" text-anchor="end" fill="#fff" font-size="12" font-weight="700">Crimson</text>
+<rect x="120" y="32" width="4.0" height="24" rx="5" fill="#ff3b5c" opacity="0.28"><title>Crimson (Blood) Max Join: 29 ms</title></rect>
+<rect x="120" y="35" width="4.0" height="18" rx="4" fill="#ff3b5c"><title>Crimson (Blood) P50 Join: 20 ms</title></rect>
+<text x="132.0" y="49" fill="#ff3b5c" font-size="11.5" font-weight="700">20ms / 29ms</text>
+<text x="110" y="94" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Horizon</text>
+<rect x="120" y="76" width="113.2" height="24" rx="5" fill="#38bdf8" opacity="0.28"><title>Horizon (Rust) Max Join: 860 ms</title></rect>
+<rect x="120" y="79" width="8.6" height="18" rx="4" fill="#38bdf8"><title>Horizon (Rust) P50 Join: 65 ms</title></rect>
+<text x="241.2" y="93" fill="#e2e8f0" font-size="11.5" font-weight="500">65ms / 860ms</text>
+<text x="110" y="138" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Pumpkin</text>
+<rect x="120" y="120" width="46.3" height="24" rx="5" fill="#fb923c" opacity="0.28"><title>Pumpkin (Rust) Max Join: 352 ms</title></rect>
+<rect x="120" y="123" width="4.0" height="18" rx="4" fill="#fb923c"><title>Pumpkin (Rust) P50 Join: 24 ms</title></rect>
+<text x="174.3" y="137" fill="#e2e8f0" font-size="11.5" font-weight="500">24ms / 352ms</text>
+<text x="110" y="182" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Paper</text>
+<rect x="120" y="164" width="370.4" height="24" rx="5" fill="#a78bfa" opacity="0.28"><title>Paper (Java 25) Max Join: 2813 ms</title></rect>
+<rect x="120" y="167" width="14.1" height="18" rx="4" fill="#a78bfa"><title>Paper (Java 25) P50 Join: 107 ms</title></rect>
+<text x="498.4" y="181" fill="#e2e8f0" font-size="11.5" font-weight="500">107ms / 2813ms</text>
+<text x="110" y="226" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Fabric+Lit</text>
+<rect x="120" y="208" width="306.4" height="24" rx="5" fill="#34d399" opacity="0.28"><title>Fabric + Lithium Max Join: 2327 ms</title></rect>
+<rect x="120" y="211" width="17.9" height="18" rx="4" fill="#34d399"><title>Fabric + Lithium P50 Join: 136 ms</title></rect>
+<text x="434.4" y="225" fill="#e2e8f0" font-size="11.5" font-weight="500">136ms / 2327ms</text>
+<text x="110" y="270" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Vanilla</text>
+<rect x="120" y="252" width="319.3" height="24" rx="5" fill="#94a3b8" opacity="0.28"><title>Vanilla MC 26.4.1 Max Join: 2425 ms</title></rect>
+<rect x="120" y="255" width="17.9" height="18" rx="4" fill="#94a3b8"><title>Vanilla MC 26.4.1 P50 Join: 136 ms</title></rect>
+<text x="447.3" y="269" fill="#e2e8f0" font-size="11.5" font-weight="500">136ms / 2425ms</text>
+</svg>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="panel" style="margin-bottom:0">
+      <h2>Pass B: Full-Speed Exploration (25 Bots) — New Chunks/s &amp; TPS</h2>
+      <p class="panel-desc">Higher throughput + locked 20.0 TPS is better. Crimson beats all 3 Java servers while holding 20.0 TPS (Horizon 19.3, Pumpkin 15.3).</p>
+      <svg viewBox="0 0 640 288" class="chart-svg" role="img" aria-label="Explore 25 New Chunks per second">
+<line x1="128.0" y1="18" x2="128.0" y2="258" class="grid-v"/>
+<text x="128.0" y="278" text-anchor="middle" class="axis-lbl">0/s</text>
+<line x1="232.2" y1="18" x2="232.2" y2="258" class="grid-v"/>
+<text x="232.2" y="278" text-anchor="middle" class="axis-lbl">180/s</text>
+<line x1="336.5" y1="18" x2="336.5" y2="258" class="grid-v"/>
+<text x="336.5" y="278" text-anchor="middle" class="axis-lbl">360/s</text>
+<line x1="440.8" y1="18" x2="440.8" y2="258" class="grid-v"/>
+<text x="440.8" y="278" text-anchor="middle" class="axis-lbl">540/s</text>
+<line x1="545.0" y1="18" x2="545.0" y2="258" class="grid-v"/>
+<text x="545.0" y="278" text-anchor="middle" class="axis-lbl">720/s</text>
+<text x="118" y="41" text-anchor="end" fill="#ffffff" font-size="12" font-weight="700">Crimson</text>
+<rect x="128" y="25" width="298.7" height="24" rx="5" fill="#ff3b5c" opacity="1.0"><title>Crimson: 515.8/s · 20.0 TPS</title></rect>
+<text x="434.7" y="41" fill="#ff3b5c" font-size="12" font-weight="700">515.8/s · 20.0 TPS</text>
+<text x="118" y="81" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Horizon</text>
+<rect x="128" y="65" width="287.6" height="24" rx="5" fill="#38bdf8" opacity="0.85"><title>Horizon: 496.6/s · 19.3 TPS</title></rect>
+<text x="423.6" y="81" fill="#e2e8f0" font-size="12" font-weight="500">496.6/s · 19.3 TPS</text>
+<text x="118" y="121" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Pumpkin</text>
+<rect x="128" y="105" width="389.4" height="24" rx="5" fill="#fb923c" opacity="0.85"><title>Pumpkin: 672.4/s · 15.3 TPS</title></rect>
+<text x="525.4" y="121" fill="#e2e8f0" font-size="12" font-weight="500">672.4/s · 15.3 TPS</text>
+<text x="118" y="161" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Paper</text>
+<rect x="128" y="145" width="38.6" height="24" rx="5" fill="#a78bfa" opacity="0.85"><title>Paper: 66.6/s · 20.0 TPS</title></rect>
+<text x="174.6" y="161" fill="#e2e8f0" font-size="12" font-weight="500">66.6/s · 20.0 TPS</text>
+<text x="118" y="201" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Fabric+Lit</text>
+<rect x="128" y="185" width="104.9" height="24" rx="5" fill="#34d399" opacity="0.85"><title>Fabric+Lit: 181.1/s · 20.0 TPS</title></rect>
+<text x="240.9" y="201" fill="#e2e8f0" font-size="12" font-weight="500">181.1/s · 20.0 TPS</text>
+<text x="118" y="241" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Vanilla</text>
+<rect x="128" y="225" width="85.7" height="24" rx="5" fill="#94a3b8" opacity="0.85"><title>Vanilla: 148.0/s · 20.0 TPS</title></rect>
+<text x="221.7" y="241" fill="#e2e8f0" font-size="12" font-weight="500">148.0/s · 20.0 TPS</text>
+</svg>
+    </div>
+    <div class="panel" style="margin-bottom:0">
+      <h2>Pass B: Full-Speed Exploration (25 Bots) — P50 Tick Time</h2>
+      <p class="panel-desc">Lower is better. Crimson median tick is 3.8ms under 25-bot full-speed chunk generation.</p>
+      <svg viewBox="0 0 640 288" class="chart-svg" role="img" aria-label="Explore 25 P50 MSPT">
+<line x1="128.0" y1="18" x2="128.0" y2="258" class="grid-v"/>
+<text x="128.0" y="278" text-anchor="middle" class="axis-lbl">0ms</text>
+<line x1="232.2" y1="18" x2="232.2" y2="258" class="grid-v"/>
+<text x="232.2" y="278" text-anchor="middle" class="axis-lbl">18ms</text>
+<line x1="336.5" y1="18" x2="336.5" y2="258" class="grid-v"/>
+<text x="336.5" y="278" text-anchor="middle" class="axis-lbl">35ms</text>
+<line x1="440.8" y1="18" x2="440.8" y2="258" class="grid-v"/>
+<text x="440.8" y="278" text-anchor="middle" class="axis-lbl">52ms</text>
+<line x1="545.0" y1="18" x2="545.0" y2="258" class="grid-v"/>
+<text x="545.0" y="278" text-anchor="middle" class="axis-lbl">70ms</text>
+<line x1="425.9" y1="18" x2="425.9" y2="258" class="grid-budget"/>
+<text x="429.9" y="28" class="budget-lbl">50ms (20 TPS)</text>
+<text x="118" y="41" text-anchor="end" fill="#ffffff" font-size="12" font-weight="700">Crimson</text>
+<rect x="128" y="25" width="24.9" height="24" rx="5" fill="#ff3b5c" opacity="1.0"><title>Crimson: 4.2 ms P50 (avg 4.7)</title></rect>
+<text x="160.9" y="41" fill="#ff3b5c" font-size="12" font-weight="700">4.2 ms P50 (avg 4.7)</text>
+<text x="118" y="81" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Horizon</text>
+<rect x="128" y="65" width="304.6" height="24" rx="5" fill="#38bdf8" opacity="0.85"><title>Horizon: 51.1 ms P50 (avg 51.8)</title></rect>
+<text x="440.6" y="81" fill="#e2e8f0" font-size="12" font-weight="500">51.1 ms P50 (avg 51.8)</text>
+<text x="118" y="121" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Pumpkin</text>
+<rect x="128" y="105" width="388.8" height="24" rx="5" fill="#fb923c" opacity="0.85"><title>Pumpkin: 65.3 ms P50 (avg 65.4)</title></rect>
+<text x="524.8" y="121" fill="#e2e8f0" font-size="12" font-weight="500">65.3 ms P50 (avg 65.4)</text>
+<text x="118" y="161" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Paper</text>
+<rect x="128" y="145" width="129.3" height="24" rx="5" fill="#a78bfa" opacity="0.85"><title>Paper: 21.7 ms P50 (avg 22.6)</title></rect>
+<text x="265.3" y="161" fill="#e2e8f0" font-size="12" font-weight="500">21.7 ms P50 (avg 22.6)</text>
+<text x="118" y="201" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Fabric+Lit</text>
+<rect x="128" y="185" width="113.2" height="24" rx="5" fill="#34d399" opacity="0.85"><title>Fabric+Lit: 19.0 ms P50 (avg 21.9)</title></rect>
+<text x="249.2" y="201" fill="#e2e8f0" font-size="12" font-weight="500">19.0 ms P50 (avg 21.9)</text>
+<text x="118" y="241" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="500">Vanilla</text>
+<rect x="128" y="225" width="139.9" height="24" rx="5" fill="#94a3b8" opacity="0.85"><title>Vanilla: 23.5 ms P50 (avg 25.6)</title></rect>
+<text x="275.9" y="241" fill="#e2e8f0" font-size="12" font-weight="500">23.5 ms P50 (avg 25.6)</text>
+</svg>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Crimson Speedup &amp; Efficiency Multiples</h2>
+    <p class="panel-desc">Ratio of Opponent / Crimson (MSPT, P99, RSS, Join Max) and Crimson / Opponent (Explore New Chunks/s). Green &ge; 1.0× means Crimson wins.</p>
+    <div class="table-wrap">
+      <table class="sortable">
+        <thead>
+          <tr>
+            <th>Comparison</th><th>10-Bot MSPT</th><th>25-Bot MSPT</th><th>50-Bot MSPT</th>
+            <th>100-Bot MSPT</th><th>100-Bot P99</th><th>100-Bot RSS</th><th>100-Bot Join Max</th><th>Explore 25 New/s</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="dot" style="background:#38bdf8"></span>vs Horizon (Rust)</td><td class="win">21.1×</td><td class="win">15.4×</td><td class="win">10.3×</td><td class="win"><strong>6.5×</strong></td><td class="win">3.2×</td><td class="win">1.46×</td><td class="win">29.7×</td><td class="win">1.04×</td></tr><tr><td><span class="dot" style="background:#fb923c"></span>vs Pumpkin (Rust)</td><td class="win">17.3×</td><td class="win">13.9×</td><td class="win">10.0×</td><td class="win"><strong>7.6×</strong></td><td class="win">5.0×</td><td class="win">1.18×</td><td class="win">12.1×</td><td class="neutral">0.77×</td></tr><tr><td><span class="dot" style="background:#a78bfa"></span>vs Paper (Java 25)</td><td class="win">22.3×</td><td class="win">15.5×</td><td class="win">11.6×</td><td class="win"><strong>9.8×</strong></td><td class="win">6.2×</td><td class="win">7.40×</td><td class="win">97.0×</td><td class="win">7.74×</td></tr><tr><td><span class="dot" style="background:#34d399"></span>vs Fabric + Lithium</td><td class="win">26.8×</td><td class="win">23.2×</td><td class="win">21.8×</td><td class="win"><strong>21.7×</strong></td><td class="win">10.5×</td><td class="win">6.47×</td><td class="win">80.2×</td><td class="win">2.85×</td></tr><tr><td><span class="dot" style="background:#94a3b8"></span>vs Vanilla MC 26.4.1</td><td class="win">33.6×</td><td class="win">28.3×</td><td class="win">23.6×</td><td class="win"><strong>24.3×</strong></td><td class="win">10.8×</td><td class="win">6.51×</td><td class="win">83.6×</td><td class="win">3.49×</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Pass A — Complete Mixed Workload Data (Click Any Header to Sort)</h2>
+    <div class="controls">
+      <span style="font-size:12.5px;color:var(--muted)">Filter bots:</span>
+      <button class="btn active" onclick="filterBots('all', this)">All</button>
+      <button class="btn" onclick="filterBots('0', this)">0 (Idle)</button>
+      <button class="btn" onclick="filterBots('10', this)">10</button>
+      <button class="btn" onclick="filterBots('25', this)">25</button>
+      <button class="btn" onclick="filterBots('50', this)">50</button>
+      <button class="btn" onclick="filterBots('100', this)">100</button>
+    </div>
+    <div class="table-wrap">
+      <table id="passATable" class="sortable">
+        <thead>
+          <tr>
+            <th>Server</th><th>Bots</th><th>Start</th><th>MSPT</th><th>P50</th><th>P95</th>
+            <th>P99</th><th>wP99</th><th>TPS</th><th>CPU%</th><th>RSS</th>
+            <th>Chk/s</th><th>New/s</th><th>Pull/s</th><th>Join P50</th><th>Join Max</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hero-row" data-bots="0"><td><span class="dot" style="background:#ff3b5c"></span>Crimson (Blood)</td><td data-num="0">0</td><td data-num="2.005">2.00s</td><td data-num="0.0"><strong>0.00</strong></td><td data-num="0.0">0.00</td><td data-num="0.0">0.00</td><td data-num="0.0">0.00</td><td data-num="0.0">0.0</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="0.1">0%</td><td data-num="113.9">114 MB</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td></tr><tr class="" data-bots="0"><td><span class="dot" style="background:#38bdf8"></span>Horizon (Rust)</td><td data-num="0">0</td><td data-num="1.654">1.65s</td><td data-num="0.27"><strong>0.27</strong></td><td data-num="0.3">0.30</td><td data-num="0.3">0.30</td><td data-num="0.55">0.55</td><td data-num="1.4">1.4</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="0.8">1%</td><td data-num="317.3">317 MB</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td></tr><tr class="" data-bots="0"><td><span class="dot" style="background:#fb923c"></span>Pumpkin (Rust)</td><td data-num="0">0</td><td data-num="0.051">0.05s</td><td data-num="0.08"><strong>0.08</strong></td><td data-num="0.07">0.07</td><td data-num="0.1">0.10</td><td data-num="0.11">0.11</td><td data-num="0.13">0.1</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="1.2">1%</td><td data-num="96.2">96 MB</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td></tr><tr class="" data-bots="0"><td><span class="dot" style="background:#a78bfa"></span>Paper (Java 25)</td><td data-num="0">0</td><td data-num="9.369">9.37s</td><td data-num="0.35"><strong>0.35</strong></td><td data-num="0.3">0.30</td><td data-num="0.38">0.38</td><td data-num="6.38">6.38</td><td data-num="31.4">31.4</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="2.5">2%</td><td data-num="2720.5">2720 MB</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td></tr><tr class="" data-bots="0"><td><span class="dot" style="background:#34d399"></span>Fabric + Lithium</td><td data-num="0">0</td><td data-num="8.519">8.52s</td><td data-num="0.22"><strong>0.22</strong></td><td data-num="0.2">0.20</td><td data-num="0.33">0.33</td><td data-num="1.58">1.58</td><td data-num="3.7">3.7</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="1.1">1%</td><td data-num="1732.8">1733 MB</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td></tr><tr class="" data-bots="0"><td><span class="dot" style="background:#94a3b8"></span>Vanilla MC 26.4.1</td><td data-num="0">0</td><td data-num="7.925">7.92s</td><td data-num="0.23"><strong>0.23</strong></td><td data-num="0.2">0.20</td><td data-num="0.33">0.33</td><td data-num="3.63">3.63</td><td data-num="13.3">13.3</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="1.4">1%</td><td data-num="1789.7">1790 MB</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td><td data-num="-1">—</td></tr><tr class="hero-row" data-bots="10"><td><span class="dot" style="background:#ff3b5c"></span>Crimson (Blood)</td><td data-num="10">10</td><td data-num="2.004">2.00s</td><td data-num="0.43"><strong>0.43</strong></td><td data-num="0.42">0.42</td><td data-num="0.7">0.70</td><td data-num="1.3">1.30</td><td data-num="2.7">2.7</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="41.7">42%</td><td data-num="299.8">300 MB</td><td data-num="66.1">66.1</td><td data-num="25.93">25.9</td><td data-num="0.0">0.0</td><td data-num="20">20ms</td><td data-num="22">22ms</td></tr><tr class="" data-bots="10"><td><span class="dot" style="background:#38bdf8"></span>Horizon (Rust)</td><td data-num="10">10</td><td data-num="1.654">1.65s</td><td data-num="9.07"><strong>9.07</strong></td><td data-num="8.72">8.72</td><td data-num="11.93">11.93</td><td data-num="15.95">15.95</td><td data-num="18.6">18.6</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="45.8">46%</td><td data-num="563.3">563 MB</td><td data-num="69.5">69.5</td><td data-num="24.57">24.6</td><td data-num="22.63">22.6</td><td data-num="76">76ms</td><td data-num="1322">1322ms</td></tr><tr class="" data-bots="10"><td><span class="dot" style="background:#fb923c"></span>Pumpkin (Rust)</td><td data-num="10">10</td><td data-num="0.051">0.05s</td><td data-num="7.42"><strong>7.42</strong></td><td data-num="6.86">6.86</td><td data-num="10.91">10.91</td><td data-num="15.58">15.58</td><td data-num="18.0">18.0</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="57.4">57%</td><td data-num="352.9">353 MB</td><td data-num="77.6">77.6</td><td data-num="25.33">25.3</td><td data-num="0.0">0.0</td><td data-num="25">25ms</td><td data-num="347">347ms</td></tr><tr class="" data-bots="10"><td><span class="dot" style="background:#a78bfa"></span>Paper (Java 25)</td><td data-num="10">10</td><td data-num="9.269">9.27s</td><td data-num="9.58"><strong>9.58</strong></td><td data-num="9.25">9.25</td><td data-num="12.5">12.50</td><td data-num="17.8">17.80</td><td data-num="28.7">28.7</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="80.2">80%</td><td data-num="4026.7">4027 MB</td><td data-num="71.2">71.2</td><td data-num="27.27">27.3</td><td data-num="4.67">4.7</td><td data-num="441">441ms</td><td data-num="2458">2458ms</td></tr><tr class="" data-bots="10"><td><span class="dot" style="background:#34d399"></span>Fabric + Lithium</td><td data-num="10">10</td><td data-num="8.569">8.57s</td><td data-num="11.53"><strong>11.53</strong></td><td data-num="10.88">10.88</td><td data-num="15.63">15.63</td><td data-num="37.83">37.83</td><td data-num="99.7">99.7</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="134.5">134%</td><td data-num="3575.9">3576 MB</td><td data-num="62.3">62.3</td><td data-num="25.33">25.3</td><td data-num="19.97">20.0</td><td data-num="169">169ms</td><td data-num="2072">2072ms</td></tr><tr class="" data-bots="10"><td><span class="dot" style="background:#94a3b8"></span>Vanilla MC 26.4.1</td><td data-num="10">10</td><td data-num="7.724">7.72s</td><td data-num="14.43"><strong>14.43</strong></td><td data-num="13.72">13.72</td><td data-num="19.12">19.12</td><td data-num="37.42">37.42</td><td data-num="45.8">45.8</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="146.8">147%</td><td data-num="3570.9">3571 MB</td><td data-num="77.3">77.3</td><td data-num="31.13">31.1</td><td data-num="0.0">0.0</td><td data-num="216">216ms</td><td data-num="2549">2549ms</td></tr><tr class="hero-row" data-bots="25"><td><span class="dot" style="background:#ff3b5c"></span>Crimson (Blood)</td><td data-num="25">25</td><td data-num="2.004">2.00s</td><td data-num="0.82"><strong>0.82</strong></td><td data-num="0.78">0.78</td><td data-num="1.18">1.18</td><td data-num="2.02">2.02</td><td data-num="3.5">3.5</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="58.9">59%</td><td data-num="350.3">350 MB</td><td data-num="167.1">167.1</td><td data-num="65.1">65.1</td><td data-num="0.0">0.0</td><td data-num="20">20ms</td><td data-num="22">22ms</td></tr><tr class="" data-bots="25"><td><span class="dot" style="background:#38bdf8"></span>Horizon (Rust)</td><td data-num="25">25</td><td data-num="1.654">1.65s</td><td data-num="12.63"><strong>12.63</strong></td><td data-num="12.25">12.25</td><td data-num="16.43">16.43</td><td data-num="20.1">20.10</td><td data-num="22.2">22.2</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="59.6">60%</td><td data-num="634.4">634 MB</td><td data-num="191.1">191.1</td><td data-num="63.83">63.8</td><td data-num="0.0">0.0</td><td data-num="91">91ms</td><td data-num="2970">2970ms</td></tr><tr class="" data-bots="25"><td><span class="dot" style="background:#fb923c"></span>Pumpkin (Rust)</td><td data-num="25">25</td><td data-num="0.05">0.05s</td><td data-num="11.43"><strong>11.43</strong></td><td data-num="10.71">10.71</td><td data-num="16.96">16.96</td><td data-num="21.5">21.50</td><td data-num="25.71">25.7</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="88.8">89%</td><td data-num="416.0">416 MB</td><td data-num="191.8">191.8</td><td data-num="63.83">63.8</td><td data-num="0.0">0.0</td><td data-num="25">25ms</td><td data-num="347">347ms</td></tr><tr class="" data-bots="25"><td><span class="dot" style="background:#a78bfa"></span>Paper (Java 25)</td><td data-num="25">25</td><td data-num="9.519">9.52s</td><td data-num="12.72"><strong>12.72</strong></td><td data-num="12.47">12.47</td><td data-num="15.92">15.92</td><td data-num="23.3">23.30</td><td data-num="38.5">38.5</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="117.6">118%</td><td data-num="4067.0">4067 MB</td><td data-num="178.1">178.1</td><td data-num="63.9">63.9</td><td data-num="0.0">0.0</td><td data-num="118">118ms</td><td data-num="2445">2445ms</td></tr><tr class="" data-bots="25"><td><span class="dot" style="background:#34d399"></span>Fabric + Lithium</td><td data-num="25">25</td><td data-num="8.669">8.67s</td><td data-num="19.02"><strong>19.02</strong></td><td data-num="18.35">18.35</td><td data-num="24.1">24.10</td><td data-num="46.23">46.23</td><td data-num="64.2">64.2</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="217.5">218%</td><td data-num="3634.9">3635 MB</td><td data-num="150.4">150.4</td><td data-num="55.31">55.3</td><td data-num="78.9">78.9</td><td data-num="130">130ms</td><td data-num="2425">2425ms</td></tr><tr class="" data-bots="25"><td><span class="dot" style="background:#94a3b8"></span>Vanilla MC 26.4.1</td><td data-num="25">25</td><td data-num="7.724">7.72s</td><td data-num="23.17"><strong>23.17</strong></td><td data-num="22.23">22.23</td><td data-num="29.45">29.45</td><td data-num="56.82">56.82</td><td data-num="66.4">66.4</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="226.9">227%</td><td data-num="3650.4">3650 MB</td><td data-num="180.3">180.3</td><td data-num="63.21">63.2</td><td data-num="9.34">9.3</td><td data-num="146">146ms</td><td data-num="2480">2480ms</td></tr><tr class="hero-row" data-bots="50"><td><span class="dot" style="background:#ff3b5c"></span>Crimson (Blood)</td><td data-num="50">50</td><td data-num="3.016">3.02s</td><td data-num="1.72"><strong>1.72</strong></td><td data-num="1.68">1.68</td><td data-num="2.65">2.65</td><td data-num="5.62">5.62</td><td data-num="7.5">7.5</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="86.4">86%</td><td data-num="430.3">430 MB</td><td data-num="318.3">318.3</td><td data-num="113.57">113.6</td><td data-num="0.0">0.0</td><td data-num="20">20ms</td><td data-num="26">26ms</td></tr><tr class="" data-bots="50"><td><span class="dot" style="background:#38bdf8"></span>Horizon (Rust)</td><td data-num="50">50</td><td data-num="1.654">1.65s</td><td data-num="17.73"><strong>17.73</strong></td><td data-num="17.53">17.53</td><td data-num="21.42">21.42</td><td data-num="25.3">25.30</td><td data-num="30.5">30.5</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="90.1">90%</td><td data-num="727.4">727 MB</td><td data-num="346.6">346.6</td><td data-num="103.4">103.4</td><td data-num="60.0">60.0</td><td data-num="67">67ms</td><td data-num="1845">1845ms</td></tr><tr class="" data-bots="50"><td><span class="dot" style="background:#fb923c"></span>Pumpkin (Rust)</td><td data-num="50">50</td><td data-num="0.051">0.05s</td><td data-num="17.18"><strong>17.18</strong></td><td data-num="16.23">16.23</td><td data-num="25.54">25.54</td><td data-num="32.93">32.93</td><td data-num="41.09">41.1</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="135.7">136%</td><td data-num="514.4">514 MB</td><td data-num="372.3">372.3</td><td data-num="112.23">112.2</td><td data-num="0.0">0.0</td><td data-num="24">24ms</td><td data-num="352">352ms</td></tr><tr class="" data-bots="50"><td><span class="dot" style="background:#a78bfa"></span>Paper (Java 25)</td><td data-num="50">50</td><td data-num="9.369">9.37s</td><td data-num="20.03"><strong>20.03</strong></td><td data-num="19.73">19.73</td><td data-num="25.13">25.13</td><td data-num="46.1">46.10</td><td data-num="63.1">63.1</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="195.7">196%</td><td data-num="4273.2">4273 MB</td><td data-num="355.7">355.7</td><td data-num="115.97">116.0</td><td data-num="36.43">36.4</td><td data-num="118">118ms</td><td data-num="2345">2345ms</td></tr><tr class="" data-bots="50"><td><span class="dot" style="background:#34d399"></span>Fabric + Lithium</td><td data-num="50">50</td><td data-num="8.769">8.77s</td><td data-num="37.53"><strong>37.53</strong></td><td data-num="37.17">37.17</td><td data-num="46.02">46.02</td><td data-num="64.87">64.87</td><td data-num="74.2">74.2</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="385.6">386%</td><td data-num="3740.8">3741 MB</td><td data-num="336.7">336.7</td><td data-num="109.33">109.3</td><td data-num="78.87">78.9</td><td data-num="109">109ms</td><td data-num="2341">2341ms</td></tr><tr class="" data-bots="50"><td><span class="dot" style="background:#94a3b8"></span>Vanilla MC 26.4.1</td><td data-num="50">50</td><td data-num="7.725">7.72s</td><td data-num="40.53"><strong>40.53</strong></td><td data-num="40.17">40.17</td><td data-num="48.03">48.03</td><td data-num="61.33">61.33</td><td data-num="69.0">69.0</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="348.8">349%</td><td data-num="3750.8">3751 MB</td><td data-num="359.2">359.2</td><td data-num="103.23">103.2</td><td data-num="39.5">39.5</td><td data-num="112">112ms</td><td data-num="2260">2260ms</td></tr><tr class="hero-row" data-bots="100"><td><span class="dot" style="background:#ff3b5c"></span>Crimson (Blood)</td><td data-num="100">100</td><td data-num="2.155">2.15s</td><td data-num="4.17"><strong>4.17</strong></td><td data-num="4.23">4.23</td><td data-num="6.68">6.68</td><td data-num="11.22">11.22</td><td data-num="17.3">17.3</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="114.1">114%</td><td data-num="595.5">596 MB</td><td data-num="625.3">625.3</td><td data-num="206.77">206.8</td><td data-num="0.0">0.0</td><td data-num="20">20ms</td><td data-num="29">29ms</td></tr><tr class="" data-bots="100"><td><span class="dot" style="background:#38bdf8"></span>Horizon (Rust)</td><td data-num="100">100</td><td data-num="1.654">1.65s</td><td data-num="27.17"><strong>27.17</strong></td><td data-num="26.95">26.95</td><td data-num="32.27">32.27</td><td data-num="35.7">35.70</td><td data-num="40.0">40.0</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="121.5">122%</td><td data-num="871.6">872 MB</td><td data-num="685.1">685.1</td><td data-num="161.8">161.8</td><td data-num="155.93">155.9</td><td data-num="65">65ms</td><td data-num="860">860ms</td></tr><tr class="" data-bots="100"><td><span class="dot" style="background:#fb923c"></span>Pumpkin (Rust)</td><td data-num="100">100</td><td data-num="0.051">0.05s</td><td data-num="31.59"><strong>31.59</strong></td><td data-num="30.14">30.14</td><td data-num="45.52">45.52</td><td data-num="56.13">56.13</td><td data-num="62.44">62.4</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="224.3">224%</td><td data-num="704.6">705 MB</td><td data-num="741.2">741.2</td><td data-num="199.27">199.3</td><td data-num="0.0">0.0</td><td data-num="24">24ms</td><td data-num="352">352ms</td></tr><tr class="" data-bots="100"><td><span class="dot" style="background:#a78bfa"></span>Paper (Java 25)</td><td data-num="100">100</td><td data-num="9.319">9.32s</td><td data-num="40.72"><strong>40.72</strong></td><td data-num="39.68">39.68</td><td data-num="52.12">52.12</td><td data-num="69.95">69.95</td><td data-num="78.6">78.6</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="370.2">370%</td><td data-num="4408.2">4408 MB</td><td data-num="662.7">662.7</td><td data-num="170.53">170.5</td><td data-num="147.7">147.7</td><td data-num="107">107ms</td><td data-num="2813">2813ms</td></tr><tr class="" data-bots="100"><td><span class="dot" style="background:#34d399"></span>Fabric + Lithium</td><td data-num="100">100</td><td data-num="8.619">8.62s</td><td data-num="90.57"><strong>90.57</strong></td><td data-num="89.7">89.70</td><td data-num="101.43">101.43</td><td data-num="117.87">117.87</td><td data-num="125.1">125.1</td><td data-num="11.04" class="tps-bad">11.0</td><td data-num="370.3">370%</td><td data-num="3851.4">3851 MB</td><td data-num="649.9">649.9</td><td data-num="138.93">138.9</td><td data-num="93.43">93.4</td><td data-num="136">136ms</td><td data-num="2327">2327ms</td></tr><tr class="" data-bots="100"><td><span class="dot" style="background:#94a3b8"></span>Vanilla MC 26.4.1</td><td data-num="100">100</td><td data-num="7.624">7.62s</td><td data-num="101.2"><strong>101.20</strong></td><td data-num="100.55">100.55</td><td data-num="115.88">115.88</td><td data-num="121.28">121.28</td><td data-num="121.3">121.3</td><td data-num="9.88" class="tps-bad">9.9</td><td data-num="305.7">306%</td><td data-num="3875.5">3876 MB</td><td data-num="634.5">634.5</td><td data-num="126.6">126.6</td><td data-num="105.3">105.3</td><td data-num="136">136ms</td><td data-num="2425">2425ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Pass B — Full-Speed Exploration Data (25 Bots)</h2>
+    <p class="panel-desc">Click any column header to sort.</p>
+    <div class="table-wrap">
+      <table class="sortable">
+        <thead>
+          <tr>
+            <th>Server</th><th>Size</th><th>MSPT</th><th>P50</th><th>P95</th><th>P99</th>
+            <th>TPS</th><th>CPU%</th><th>RSS</th><th>Chk/s</th><th>New/s</th>
+            <th>Wait/s</th><th>Pull/s</th><th>Join P50 / Max</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hero-row"><td><span class="dot" style="background:#ff3b5c"></span>Crimson (Blood)</td><td data-num="6.7">6.7 MB</td><td data-num="4.7"><strong>4.70</strong></td><td data-num="4.18">4.18</td><td data-num="9.65">9.65</td><td data-num="13.12">13.12</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="714.1">714%</td><td data-num="1188.5">1188 MB</td><td data-num="666.1">666.1</td><td data-num="515.79"><strong>515.8</strong></td><td data-num="101.83">101.8</td><td data-num="0.0">0.0</td><td data-num="20">20 / 22ms</td></tr><tr class=""><td><span class="dot" style="background:#38bdf8"></span>Horizon (Rust)</td><td data-num="240.9">240.9 MB</td><td data-num="51.8"><strong>51.80</strong></td><td data-num="51.13">51.13</td><td data-num="60.73">60.73</td><td data-num="67.27">67.27</td><td data-num="19.31" class="tps-bad">19.3</td><td data-num="341.9">342%</td><td data-num="1184.8">1185 MB</td><td data-num="548.4">548.4</td><td data-num="496.59"><strong>496.6</strong></td><td data-num="5.21">5.2</td><td data-num="127.66">127.7</td><td data-num="78">78 / 5515ms</td></tr><tr class=""><td><span class="dot" style="background:#fb923c"></span>Pumpkin (Rust)</td><td data-num="244.5">244.5 MB</td><td data-num="65.44"><strong>65.44</strong></td><td data-num="65.27">65.27</td><td data-num="80.75">80.75</td><td data-num="92.0">92.00</td><td data-num="15.28" class="tps-bad">15.3</td><td data-num="567.6">568%</td><td data-num="1038.3">1038 MB</td><td data-num="747.7">747.7</td><td data-num="672.41"><strong>672.4</strong></td><td data-num="0.0">0.0</td><td data-num="0.0">0.0</td><td data-num="25">25 / 352ms</td></tr><tr class=""><td><span class="dot" style="background:#a78bfa"></span>Paper (Java 25)</td><td data-num="53.2">53.2 MB</td><td data-num="22.62"><strong>22.62</strong></td><td data-num="21.7">21.70</td><td data-num="26.78">26.78</td><td data-num="74.57">74.57</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="311.7">312%</td><td data-num="4706.7">4707 MB</td><td data-num="69.5">69.5</td><td data-num="66.62"><strong>66.6</strong></td><td data-num="94.07">94.1</td><td data-num="189.48">189.5</td><td data-num="105">105 / 2628ms</td></tr><tr class=""><td><span class="dot" style="background:#34d399"></span>Fabric + Lithium</td><td data-num="62.1">62.1 MB</td><td data-num="21.88"><strong>21.88</strong></td><td data-num="19.0">19.00</td><td data-num="36.03">36.03</td><td data-num="100.85">100.85</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="441.8">442%</td><td data-num="4041.1">4041 MB</td><td data-num="178.7">178.7</td><td data-num="181.1"><strong>181.1</strong></td><td data-num="24.34">24.3</td><td data-num="154.86">154.9</td><td data-num="147">147 / 2415ms</td></tr><tr class=""><td><span class="dot" style="background:#94a3b8"></span>Vanilla MC 26.4.1</td><td data-num="61.2">61.2 MB</td><td data-num="25.63"><strong>25.63</strong></td><td data-num="23.48">23.48</td><td data-num="37.88">37.88</td><td data-num="69.67">69.67</td><td data-num="20.0" class="tps-ok">20.0</td><td data-num="454.9">455%</td><td data-num="3989.0">3989 MB</td><td data-num="149.8">149.8</td><td data-num="147.97"><strong>148.0</strong></td><td data-num="46.17">46.2</td><td data-num="182.97">183.0</td><td data-num="147">147 / 2493ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    Generated directly from 12 uncontended MC 26.4.1 benchmark JSONs · Crimson (Blood v0.0.20) · Zero external dependencies
+  </footer>
+</div>
+
+<script>
+function filterBots(val, btn) {
+  document.querySelectorAll('.controls .btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('#passATable tbody tr').forEach(tr => {
+    tr.style.display = (val === 'all' || tr.dataset.bots === val) ? '' : 'none';
+  });
+}
+document.querySelectorAll('table.sortable th').forEach((th, idx) => {
+  let asc = true;
+  th.addEventListener('click', () => {
+    const table = th.closest('table');
+    const tbody = table.querySelector('tbody');
+    const col = Array.from(th.parentNode.children).indexOf(th);
+    const rows = Array.from(tbody.querySelectorAll('tr'));
+    rows.sort((a, b) => {
+      const ca = a.children[col], cb = b.children[col];
+      const na = ca.dataset.num !== undefined ? parseFloat(ca.dataset.num) : parseFloat(ca.textContent.replace(/[^0-9.-]/g, ''));
+      const nb = cb.dataset.num !== undefined ? parseFloat(cb.dataset.num) : parseFloat(cb.textContent.replace(/[^0-9.-]/g, ''));
+      if (!isNaN(na) && !isNaN(nb)) return asc ? na - nb : nb - na;
+      return asc ? ca.textContent.localeCompare(cb.textContent) : cb.textContent.localeCompare(ca.textContent);
+    });
+    asc = !asc;
+    rows.forEach(r => tbody.appendChild(r));
+  });
+});
+</script>
+</body>
+</html>

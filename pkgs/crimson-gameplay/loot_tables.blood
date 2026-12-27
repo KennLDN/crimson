@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Self-describing runtime block loot table loader (data/tables/loot_tables.bin, outside git).
+namespace crimson_gameplay.loot
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+pub const BLOCK_COUNT: u64 = 1311u64
+pub const TABLE_COUNT: u64 = 1227u64
+
+@inline
+@overflow(wrap)
+priv fn rd_u16_v(d: Vec<u8>, o: u64) -> u16 {
+    d[o].to_u16() | (d[o + 1u64].to_u16() << 8u16)
+}
+
+@inline
+@overflow(wrap)
+priv fn rd_u32_v(d: Vec<u8>, o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn rd_f32_v(d: Vec<u8>, o: u64) -> f32 {
+    std.f32.from_bits(rd_u32_v(d, o))
+}
+
+// ============================================================================
+// Exact Java / MC Lcg48Rng (48-bit LCG)
+// ============================================================================
+
+@derive(Copy)
+pub struct LegacyRng {
+    pub seed: u64,
+}
+
+pub fn LegacyRng.new(seed: i64) -> LegacyRng {
+    let s = (seed.to_u64() ^ 0x5DEECE66Du64) & 0xFFFF_FFFF_FFFFu64
+    LegacyRng { seed: s }
+}
+
+@inline
+@overflow(wrap)
+pub fn LegacyRng.next(mut r: LegacyRng, bits: u64) -> u32 {
+    r.seed = (r.seed * 0x5DEECE66Du64 + 11u64) & 0xFFFF_FFFF_FFFFu64
+    (r.seed >> (48u64 - bits)).to_u32()
+}
+
+@inline
+@overflow(wrap)
+pub fn LegacyRng.next_float(mut r: LegacyRng) -> f32 {
+    LegacyRng.next(mut r, 24u64).to_f32() * 5.9604645e-8f32
+}
+
+@overflow(wrap)
+pub fn LegacyRng.next_int(mut r: LegacyRng, bound: i32) -> i32 {
+    let b = bound.to_u64()
+    if (b & (b - 1u64)) == 0u64 {
+        return ((b * LegacyRng.next(mut r, 31u64).to_u64()) >> 31u64).to_i32()
+    }
+    while true {
+        let bits = LegacyRng.next(mut r, 31u64).to_i32()
+        let val = bits % bound
+        if bits - val + (bound - 1i32) >= 0i32 {
+            return val
+        }
+    }
+    0i32
+}
+
+// ============================================================================
+// Decoded AOT Loot Table Structures
+// ============================================================================
+
+@derive(Copy)
+priv struct LootTbl { pub ps: u16, pub pc: u8, pub ms: u16, pub mc: u8 }
+@derive(Copy)
+priv struct LootPool { pub rolls: u8, pub cond: u16, pub es: u16, pub ec: u8, pub ms: u16, pub mc: u8 }
+@derive(Copy)
+priv struct LootEnt { pub op: u8, pub cond: u16, pub a: u16, pub b: u16, pub c: u8 }
+@derive(Copy)
+priv struct LootMod { pub op: u8, pub cond: u16, pub a: u16, pub b: u16 }
+@derive(Copy)
+priv struct LootCond { pub op: u8, pub a: u16, pub b: u16, pub c: u8 }
+@derive(Copy)
+priv struct PropChk { pub pname: u8, pub val: u8 }
+
+@derive(Copy)
+pub struct LootDrop {
+    pub item_id: u16,
+    pub count: u16,
+    pub copied_components_mask: u16,
+    pub copied_state_props: u8,
+}
+
+@derive(Copy)
+pub struct LootCtx {
+    pub state_id: u16,
+    pub tool_item_id: u16,
+    pub silk_touch: u8,
+    pub fortune: u8,
+    pub explosion_radius: f32,
+    pub has_entity: bool,
+    pub other_state_id: u16,
+}
+
+pub struct LootTables {
+    pub block_tables: Vec<u16>,
+    priv tables: Vec<LootTbl>,
+    priv pools: Vec<LootPool>,
+    priv entries: Vec<LootEnt>,
+    priv mods: Vec<LootMod>,
+    priv conds: Vec<LootCond>,
+    priv cond_children: Vec<u16>,
+    priv prop_checks: Vec<PropChk>,
+    priv floats: Vec<f32>,
+    priv bonus_floats: Vec<f32>,
+    priv item_shears: u16,
+    priv cluster_pickaxes: Vec<u16>,
+}
+
+@overflow(wrap)
+pub fn LootTables.new() -> LootTables needs { std.sys.Fs } {
+    let raw = read_table_bin("loot_tables.bin")
+    let n_bt = rd_u32_v(raw, 4u64).to_u64()
+    let n_tbl = rd_u32_v(raw, 8u64).to_u64()
+    let n_pl = rd_u32_v(raw, 12u64).to_u64()
+    let n_ent = rd_u32_v(raw, 16u64).to_u64()
+    let n_mod = rd_u32_v(raw, 20u64).to_u64()
+    let n_cnd = rd_u32_v(raw, 24u64).to_u64()
+    let n_cc = rd_u32_v(raw, 28u64).to_u64()
+    let n_pc = rd_u32_v(raw, 32u64).to_u64()
+    let n_fl = rd_u32_v(raw, 36u64).to_u64()
+    let n_bf = rd_u32_v(raw, 40u64).to_u64()
+    let item_shears = rd_u16_v(raw, 44u64)
+    let n_cp = rd_u16_v(raw, 46u64).to_u64()
+    let off: u64 = 48u64
+
+    let cluster_pickaxes: Vec<u16> = Vec.with_capacity(n_cp)
+    for _ in 0..n_cp { cluster_pickaxes.push(rd_u16_v(raw, off)); off = off + 2u64 }
+
+    let bt: Vec<u16> = Vec.with_capacity(n_bt)
+    for _ in 0..n_bt { bt.push(rd_u16_v(raw, off)); off = off + 2u64 }
+
+    let tbls: Vec<LootTbl> = Vec.with_capacity(n_tbl)
+    for _ in 0..n_tbl {
+        tbls.push(LootTbl { ps: rd_u16_v(raw, off), pc: raw[off + 2u64], ms: rd_u16_v(raw, off + 3u64), mc: raw[off + 5u64] })
+        off = off + 6u64
+    }
+
+    let pls: Vec<LootPool> = Vec.with_capacity(n_pl)
+    for _ in 0..n_pl {
+        pls.push(LootPool {
+            rolls: raw[off], cond: rd_u16_v(raw, off + 1u64), es: rd_u16_v(raw, off + 3u64),
+            ec: raw[off + 5u64], ms: rd_u16_v(raw, off + 6u64), mc: raw[off + 8u64],
+        })
+        off = off + 9u64
+    }
+
+    let ents: Vec<LootEnt> = Vec.with_capacity(n_ent)
+    for _ in 0..n_ent {
+        ents.push(LootEnt {
+            op: raw[off], cond: rd_u16_v(raw, off + 1u64), a: rd_u16_v(raw, off + 3u64),
+            b: rd_u16_v(raw, off + 5u64), c: raw[off + 7u64],
+        })
+        off = off + 8u64
+    }
+
+    let mds: Vec<LootMod> = Vec.with_capacity(n_mod)
+    for _ in 0..n_mod {
+        mds.push(LootMod { op: raw[off], cond: rd_u16_v(raw, off + 1u64), a: rd_u16_v(raw, off + 3u64), b: rd_u16_v(raw, off + 5u64) })
+        off = off + 7u64
+    }
+
+    let cnds: Vec<LootCond> = Vec.with_capacity(n_cnd)
+    for _ in 0..n_cnd {
+        cnds.push(LootCond { op: raw[off], a: rd_u16_v(raw, off + 1u64), b: rd_u16_v(raw, off + 3u64), c: raw[off + 5u64] })
+        off = off + 6u64
+    }
+
+    let cc: Vec<u16> = Vec.with_capacity(n_cc)
+    for _ in 0..n_cc { cc.push(rd_u16_v(raw, off)); off = off + 2u64 }
+
+    let pcs: Vec<PropChk> = Vec.with_capacity(n_pc)
+    for _ in 0..n_pc {
+        pcs.push(PropChk { pname: raw[off], val: raw[off + 1u64] })
+        off = off + 2u64
+    }
+
+    let floats: Vec<f32> = Vec.with_capacity(n_fl)
+    for _ in 0..n_fl { floats.push(rd_f32_v(raw, off)); off = off + 4u64 }
+
+    let bonus_floats: Vec<f32> = Vec.with_capacity(n_bf)
+    for _ in 0..n_bf { bonus_floats.push(rd_f32_v(raw, off)); off = off + 4u64 }
+
+    LootTables {
+        block_tables: bt, tables: tbls, pools: pls, entries: ents,
+        mods: mds, conds: cnds, cond_children: cc, prop_checks: pcs,
+        floats: floats, bonus_floats: bonus_floats,
+        item_shears: item_shears, cluster_pickaxes: cluster_pickaxes,
+    }
+}
+
+priv fn is_cluster_pickaxe(lt: LootTables, item_id: u16) -> bool {
+    for i in 0..lt.cluster_pickaxes.len() {
+        if lt.cluster_pickaxes[i] == item_id { return true }
+    }
+    false
+}
+
+priv fn eval_block_match(lt: LootTables, meta: crimson_gameplay.block_meta.BlockMetaTables, state_id: u16, bid: u16, ps: u16, pc: u8) -> bool {
+    if meta.states[state_id.to_u64()].block_id != bid { return false }
+    for i in 0..pc.to_u64() {
+        let chk = lt.prop_checks[ps.to_u64() + i]
+        let v = meta.get_prop(state_id, chk.pname)
+        if v != chk.val.to_i32() { return false }
+    }
+    true
+}
+
+priv fn eval_cond(lt: LootTables, meta: crimson_gameplay.block_meta.BlockMetaTables, cid: u16, ctx: LootCtx, mut rng: LegacyRng) -> bool {
+    let c = lt.conds[cid.to_u64()]
+    if c.op == 0u8 { return true }
+    if c.op == 1u8 {
+        if ctx.explosion_radius > 0.0f32 {
+            return LegacyRng.next_float(mut rng) <= (1.0f32 / ctx.explosion_radius)
+        }
+        return true
+    }
+    if c.op == 2u8 { return ctx.silk_touch > 0u8 }
+    if c.op == 3u8 { return ctx.tool_item_id == lt.item_shears }
+    if c.op == 4u8 { return is_cluster_pickaxe(lt, ctx.tool_item_id) }
+    if c.op == 5u8 { return ctx.has_entity }
+    if c.op == 6u8 {
+        return LegacyRng.next_float(mut rng) < lt.floats[c.a.to_u64()]
+    }
+    if c.op == 7u8 {
+        let lvl = ctx.fortune.to_u64()
+        let len = c.b.to_u64()
+        let idx = if lvl < len { lvl } else { len - 1u64 }
+        return LegacyRng.next_float(mut rng) < lt.bonus_floats[c.a.to_u64() + idx]
+    }
+    if c.op == 8u8 {
+        return eval_block_match(lt, meta, ctx.state_id, c.a, c.b, c.c)
+    }
+    if c.op == 9u8 {
+        let sub = lt.conds[c.b.to_u64()]
+        return eval_block_match(lt, meta, ctx.other_state_id, sub.a, sub.b, sub.c)
+    }
+    if c.op == 10u8 {
+        return !eval_cond(lt, meta, c.a, ctx, mut rng)
+    }
+    if c.op == 11u8 {
+        for i in 0..c.b.to_u64() {
+            if !eval_cond(lt, meta, lt.cond_children[c.a.to_u64() + i], ctx, mut rng) {
+                return false
+            }
+        }
+        return true
+    }
+    if c.op == 12u8 {
+        for i in 0..c.b.to_u64() {
+            if eval_cond(lt, meta, lt.cond_children[c.a.to_u64() + i], ctx, mut rng) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn apply_mods(
+    lt: LootTables,
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    ms: u16,
+    mc: u8,
+    ctx: LootCtx,
+    mut rng: LegacyRng,
+    mut count: i32,
+    mut comp_mask: u16,
+    mut state_props: u8,
+) {
+    for i in 0..mc.to_u64() {
+        let m = lt.mods[ms.to_u64() + i]
+        if m.cond != 0u16 && !eval_cond(lt, meta, m.cond, ctx, mut rng) {
+            continue
+        }
+        if m.op == 1u8 {
+            let v = m.a.to_i32() - 64i32
+            if m.b != 0u16 { count = count + v } else { count = v }
+        } else if m.op == 2u8 {
+            let mn = m.a.to_i32() - 64i32
+            let mx = (m.b >> 1u16).to_i32() - 64i32
+            let add_f = (m.b & 1u16) != 0u16
+            let v = if mn >= mx { mn } else { LegacyRng.next_int(mut rng, mx - mn + 1i32) + mn }
+            if add_f { count = count + v } else { count = v }
+        } else if m.op == 3u8 {
+            let n = (m.a >> 1u16).to_u64()
+            let add_f = (m.a & 1u16) != 0u16
+            let p = lt.floats[m.b.to_u64()]
+            let v = 0i32
+            for _ in 0..n {
+                if LegacyRng.next_float(mut rng) < p { v += 1i32 }
+            }
+            if add_f { count = count + v } else { count = v }
+        } else if m.op == 4u8 {
+            if ctx.explosion_radius > 0.0f32 && count > 0i32 {
+                let prob = 1.0f32 / ctx.explosion_radius
+                let keep = 0i32
+                for _ in 0..count.to_u64() {
+                    if LegacyRng.next_float(mut rng) <= prob { keep += 1i32 }
+                }
+                count = keep
+            }
+        } else if m.op == 5u8 {
+            let lvl = ctx.fortune.to_i32()
+            if lvl > 0i32 {
+                let bonus = LegacyRng.next_int(mut rng, lvl + 2i32) - 1i32
+                if bonus < 0i32 { bonus = 0i32 }
+                count = count * (bonus + 1i32)
+            }
+        } else if m.op == 6u8 {
+            let rounds = ctx.fortune.to_u64() + m.a.to_u64()
+            let p = lt.floats[m.b.to_u64()]
+            for _ in 0..rounds {
+                if LegacyRng.next_float(mut rng) < p { count += 1i32 }
+            }
+        } else if m.op == 7u8 {
+            let bound = m.a.to_i32() * ctx.fortune.to_i32() + 1i32
+            count = count + LegacyRng.next_int(mut rng, bound)
+        } else if m.op == 8u8 {
+            let mn = m.a.to_i32() - 1000i32
+            let mx = m.b.to_i32() - 1000i32
+            if mn > -1000i32 && count < mn { count = mn }
+            if mx < 1000i32 && count > mx { count = mx }
+        } else if m.op == 9u8 {
+            comp_mask = comp_mask | m.a
+        } else if m.op == 10u8 {
+            state_props = state_props + m.a.to_u8()
+        }
+    }
+}
+
+priv fn expand_entry(
+    lt: LootTables,
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    eidx: u64,
+    ctx: LootCtx,
+    mut rng: LegacyRng,
+    pool_ms: u16,
+    pool_mc: u8,
+    tbl_ms: u16,
+    tbl_mc: u8,
+    mut out: Vec<LootDrop>,
+) -> bool {
+    let e = lt.entries[eidx]
+    if e.cond != 0u16 && !eval_cond(lt, meta, e.cond, ctx, mut rng) {
+        return false
+    }
+    if e.op == 1u8 {
+        let count = 1i32
+        let cm = 0u16
+        let sp = 0u8
+        apply_mods(lt, meta, e.b, e.c, ctx, mut rng, mut count, mut cm, mut sp)
+        apply_mods(lt, meta, pool_ms, pool_mc, ctx, mut rng, mut count, mut cm, mut sp)
+        apply_mods(lt, meta, tbl_ms, tbl_mc, ctx, mut rng, mut count, mut cm, mut sp)
+        if count > 0i32 && e.a != 0u16 {
+            out.push(LootDrop {
+                item_id: e.a,
+                count: count.to_u16(),
+                copied_components_mask: cm,
+                copied_state_props: sp,
+            })
+        }
+        return true
+    }
+    if e.op == 2u8 {
+        for i in 0..e.b.to_u64() {
+            if expand_entry(lt, meta, e.a.to_u64() + i, ctx, mut rng, pool_ms, pool_mc, tbl_ms, tbl_mc, mut out) {
+                return true
+            }
+        }
+        return false
+    }
+    if e.op == 3u8 {
+        let any_ok = false
+        for i in 0..e.b.to_u64() {
+            if expand_entry(lt, meta, e.a.to_u64() + i, ctx, mut rng, pool_ms, pool_mc, tbl_ms, tbl_mc, mut out) {
+                any_ok = true
+            }
+        }
+        return any_ok
+    }
+    if e.op == 4u8 {
+        for i in 0..e.b.to_u64() {
+            if !expand_entry(lt, meta, e.a.to_u64() + i, ctx, mut rng, pool_ms, pool_mc, tbl_ms, tbl_mc, mut out) {
+                return false
+            }
+        }
+        return true
+    }
+    if e.op == 5u8 {
+        return true
+    }
+    true
+}
+
+pub fn LootTables.roll_block(
+    lt: LootTables,
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    ctx: LootCtx,
+    mut rng: LegacyRng,
+    mut out: Vec<LootDrop>,
+) {
+    let bid = meta.states[ctx.state_id.to_u64()].block_id
+    let tid = lt.block_tables[bid.to_u64()]
+    if tid == 0u16 { return }
+    let tbl = lt.tables[tid.to_u64()]
+    for pi in 0..tbl.pc.to_u64() {
+        let p = lt.pools[tbl.ps.to_u64() + pi]
+        if p.cond != 0u16 && !eval_cond(lt, meta, p.cond, ctx, mut rng) {
+            continue
+        }
+        for _ in 0..p.rolls.to_u64() {
+            for ei in 0..p.ec.to_u64() {
+                let _ = expand_entry(lt, meta, p.es.to_u64() + ei, ctx, mut rng, p.ms, p.mc, tbl.ms, tbl.mc, mut out)
+            }
+        }
+    }
+}
+
+test "block loot tables load" {
+    provide { std.sys.Host } {
+        let lt = LootTables.new()
+        assert lt.tables.len() == TABLE_COUNT
+    }
+}

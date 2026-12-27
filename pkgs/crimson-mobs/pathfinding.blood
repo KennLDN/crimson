@@ -1,0 +1,1205 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// 100% Vanilla-exact MC 26.4.1 A* Pathfinding & Navigation Engine
+// Implements PathFinder, BinaryHeap, WalkNodeEvaluator, SwimNodeEvaluator,
+// FlyNodeEvaluator, and AmphibiousNodeEvaluator.
+namespace crimson_mobs.pathfinding
+
+pub const NAV_GROUND: u8 = 0
+pub const NAV_SWIM: u8 = 1
+pub const NAV_FLY: u8 = 2
+pub const NAV_AMPHIBIOUS: u8 = 3
+
+pub const MOB_FL_CAN_FLOAT: u8 = 1
+pub const MOB_FL_CAN_OPEN_DOORS: u8 = 2
+pub const MOB_FL_CAN_PASS_DOORS: u8 = 4
+pub const MOB_FL_ALLOW_BREACH: u8 = 8
+pub const MOB_FL_ON_GROUND: u8 = 16
+pub const MOB_FL_IN_WATER: u8 = 32
+pub const MOB_FL_WALK_FENCES: u8 = 64
+
+@derive(Copy)
+pub struct PathPos {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+pub struct PathResult {
+    pub found: bool,
+    pub reached: bool,
+    pub nodes: Vec<PathPos>,
+}
+
+pub struct PathGrid {
+    pub sx: i32,
+    pub sy: i32,
+    pub sz: i32,
+    pub states: Vec<u16>,
+    pub oob_floor_state: u16,
+    pub oob_air_state: u16,
+}
+
+pub struct MobPathParams {
+    pub nav_kind: u8,
+    pub bb_width: f32,
+    pub bb_height: f32,
+    pub max_up_step: f32,
+    pub max_fall_dist: i32,
+    pub flags: u8,
+    pub max_path_length: f32,
+    pub max_visited_nodes: i32,
+    pub reach_range: i32,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub start_z: f32,
+    pub malus: Vec<f32>,
+}
+
+@derive(Copy)
+priv struct AStarNode {
+    x: i32,
+    y: i32,
+    z: i32,
+    heap_idx: i32,
+    g: f32,
+    h: f32,
+    f: f32,
+    came_from: i32,
+    closed: bool,
+    walked_distance: f32,
+    cost_malus: f32,
+    pt: u8,
+}
+
+priv struct PathCtx {
+    // Open-addressed hash table for nodes: (x, y, z) -> node index + 1 (0 = empty)
+    nodes: Vec<AStarNode>,
+    node_ht_keys: Vec<i64>,
+    node_ht_vals: Vec<i32>,
+    ht_mask: u64,
+    // Binary heap of node indices
+    heap: Vec<i32>,
+    // PathType cache: (x, y, z) -> pt + 1 (0 = uncached)
+    pt_ht_keys: Vec<i64>,
+    pt_ht_vals: Vec<u8>,
+    pt_mask: u64,
+    // Derived mob dimensions
+    entity_width: i32,
+    entity_height: i32,
+    entity_depth: i32,
+    mob_bx: i32,
+    mob_by: i32,
+    mob_bz: i32,
+    // Effective malus (Amphibious overrides WATER/WALKABLE/WATER_BORDER during search)
+    malus: Vec<f32>,
+}
+
+priv fn pack_pos(x: i32, y: i32, z: i32) -> i64 {
+    let lx = (x.to_i64() & 0x3FFFFFF) << 38
+    let lz = (z.to_i64() & 0x3FFFFFF) << 12
+    let ly = y.to_i64() & 0xFFF
+    lx | lz | ly
+}
+
+@overflow(wrap)
+priv fn hash_pos(k: i64) -> u64 {
+    let h = k.to_u64()
+    let h2 = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+    let h3 = (h2 ^ (h2 >> 27)) * 0x94d049bb133111eb
+    h3 ^ (h3 >> 31)
+}
+
+priv fn floor_f32(v: f32) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f32() { i - 1 } else { i }
+}
+
+priv fn floor_f64(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f64() { i - 1 } else { i }
+}
+
+priv fn ceil_f64(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v > i.to_f64() { i + 1 } else { i }
+}
+
+priv fn abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn grid_state(g: PathGrid, x: i32, y: i32, z: i32) -> u16 {
+    if x >= 0 && x < g.sx && y >= 0 && y < g.sy && z >= 0 && z < g.sz {
+        let idx = ((y * g.sz + z) * g.sx + x).to_u64()
+        return g.states[idx]
+    }
+    if y <= 0 { g.oob_floor_state } else { g.oob_air_state }
+}
+
+priv fn state_pt(t: crimson_mobs.path_tables.PathTables, sid: u16) -> u8 {
+    let idx = sid.to_u64()
+    if idx < t.state_pt.len() { t.state_pt[idx] } else { crimson_mobs.path_tables.PT_BLOCKED }
+}
+
+priv fn state_max_y(t: crimson_mobs.path_tables.PathTables, sid: u16) -> f64 {
+    let idx = sid.to_u64()
+    if idx < t.state_max_y_q.len() {
+        t.state_max_y_q[idx].to_f64() / 64.0
+    } else {
+        1.0
+    }
+}
+
+priv fn state_flags(t: crimson_mobs.path_tables.PathTables, sid: u16) -> u8 {
+    let idx = sid.to_u64()
+    if idx < t.state_flags.len() { t.state_flags[idx] } else { 0 }
+}
+
+priv fn new_ctx(mp: MobPathParams) -> PathCtx {
+    let ht_cap: u64 = 8192
+    let node_ht_keys = Vec.with_capacity(ht_cap)
+    let node_ht_vals = Vec.with_capacity(ht_cap)
+    let pt_ht_keys = Vec.with_capacity(ht_cap)
+    let pt_ht_vals = Vec.with_capacity(ht_cap)
+    let i: u64 = 0
+    while i < ht_cap {
+        node_ht_keys.push(0i64)
+        node_ht_vals.push(0i32)
+        pt_ht_keys.push(0i64)
+        pt_ht_vals.push(0u8)
+        i += 1
+    }
+    let malus = Vec.with_capacity(27u64)
+    let m: u64 = 0
+    while m < 27 {
+        malus.push(mp.malus[m])
+        m += 1
+    }
+    if mp.nav_kind == NAV_AMPHIBIOUS {
+        malus[crimson_mobs.path_tables.PT_WATER.to_u64()] = 0.0
+        malus[crimson_mobs.path_tables.PT_WALKABLE.to_u64()] = 6.0
+        malus[crimson_mobs.path_tables.PT_WATER_BORDER.to_u64()] = 4.0
+    }
+    PathCtx {
+        nodes: Vec.with_capacity(512u64),
+        node_ht_keys,
+        node_ht_vals,
+        ht_mask: ht_cap - 1,
+        heap: Vec.with_capacity(256u64),
+        pt_ht_keys,
+        pt_ht_vals,
+        pt_mask: ht_cap - 1,
+        entity_width: floor_f32(mp.bb_width + 1.0),
+        entity_height: floor_f32(mp.bb_height + 1.0),
+        entity_depth: floor_f32(mp.bb_width + 1.0),
+        mob_bx: floor_f32(mp.start_x),
+        mob_by: floor_f32(mp.start_y),
+        mob_bz: floor_f32(mp.start_z),
+        malus,
+    }
+}
+
+priv fn get_node(mut ctx: PathCtx, x: i32, y: i32, z: i32) -> i32 {
+    let key = pack_pos(x, y, z)
+    let slot = hash_pos(key) & ctx.ht_mask
+    while true {
+        let v = ctx.node_ht_vals[slot]
+        if v == 0 {
+            let idx = ctx.nodes.len().to_i32()
+            ctx.nodes.push(AStarNode {
+                x, y, z,
+                heap_idx: -1,
+                g: 0.0, h: 0.0, f: 0.0,
+                came_from: -1,
+                closed: false,
+                walked_distance: 0.0,
+                cost_malus: 0.0,
+                pt: crimson_mobs.path_tables.PT_BLOCKED,
+            })
+            ctx.node_ht_keys[slot] = key
+            ctx.node_ht_vals[slot] = idx + 1
+            return idx
+        }
+        if ctx.node_ht_keys[slot] == key {
+            return v - 1
+        }
+        slot = (slot + 1) & ctx.ht_mask
+    }
+    0
+}
+
+// === BinaryHeap (100% exact Vanilla tie-breaking) ===
+priv fn heap_up(mut ctx: PathCtx, idx_in: i32) {
+    let idx = idx_in
+    let node_id = ctx.heap[idx.to_u64()]
+    let cost = ctx.nodes[node_id.to_u64()].f
+    while idx > 0 {
+        let parent_idx = (idx - 1) >> 1
+        let parent_id = ctx.heap[parent_idx.to_u64()]
+        if !(cost < ctx.nodes[parent_id.to_u64()].f) {
+            break
+        }
+        ctx.heap[idx.to_u64()] = parent_id
+        ctx.nodes[parent_id.to_u64()].heap_idx = idx
+        idx = parent_idx
+    }
+    ctx.heap[idx.to_u64()] = node_id
+    ctx.nodes[node_id.to_u64()].heap_idx = idx
+}
+
+priv fn heap_down(mut ctx: PathCtx, idx_in: i32) {
+    let idx = idx_in
+    let node_id = ctx.heap[idx.to_u64()]
+    let cost = ctx.nodes[node_id.to_u64()].f
+    let size = ctx.heap.len().to_i32()
+    while true {
+        let left_idx = 1 + (idx << 1)
+        let right_idx = left_idx + 1
+        if left_idx >= size { break }
+        let left_id = ctx.heap[left_idx.to_u64()]
+        let left_cost = ctx.nodes[left_id.to_u64()].f
+        let right_id: i32 = -1
+        let right_cost: f32 = 1.0e38
+        let has_right = right_idx < size
+        if has_right {
+            right_id = ctx.heap[right_idx.to_u64()]
+            right_cost = ctx.nodes[right_id.to_u64()].f
+        }
+        if !has_right || left_cost < right_cost {
+            if !(left_cost < cost) { break }
+            ctx.heap[idx.to_u64()] = left_id
+            ctx.nodes[left_id.to_u64()].heap_idx = idx
+            idx = left_idx
+        } else {
+            if !(right_cost < cost) { break }
+            ctx.heap[idx.to_u64()] = right_id
+            ctx.nodes[right_id.to_u64()].heap_idx = idx
+            idx = right_idx
+        }
+    }
+    ctx.heap[idx.to_u64()] = node_id
+    ctx.nodes[node_id.to_u64()].heap_idx = idx
+}
+
+priv fn heap_insert(mut ctx: PathCtx, node_id: i32) {
+    let pos = ctx.heap.len().to_i32()
+    ctx.heap.push(node_id)
+    ctx.nodes[node_id.to_u64()].heap_idx = pos
+    heap_up(mut ctx, pos)
+}
+
+priv fn heap_pop(mut ctx: PathCtx) -> i32 {
+    let popped = ctx.heap[0]
+    let last_idx = ctx.heap.len() - 1
+    let last_id = ctx.heap[last_idx]
+    let _ = try { ctx.heap.pop()? } catch { std.NotFound => 0i32, }
+    if ctx.heap.len() > 0 {
+        ctx.heap[0] = last_id
+        ctx.nodes[last_id.to_u64()].heap_idx = 0
+        heap_down(mut ctx, 0)
+    }
+    ctx.nodes[popped.to_u64()].heap_idx = -1
+    popped
+}
+
+priv fn heap_change_cost(mut ctx: PathCtx, node_id: i32, new_cost: f32) {
+    let old_cost = ctx.nodes[node_id.to_u64()].f
+    ctx.nodes[node_id.to_u64()].f = new_cost
+    let hidx = ctx.nodes[node_id.to_u64()].heap_idx
+    if new_cost < old_cost {
+        heap_up(mut ctx, hidx)
+    } else {
+        heap_down(mut ctx, hidx)
+    }
+}
+
+// === PathType evaluation ===
+priv fn check_neighbour_blocks(t: crimson_mobs.path_tables.PathTables, g: PathGrid, x: i32, y: i32, z: i32, base_pt: u8) -> u8 {
+    let dx: i32 = -1
+    while dx <= 1 {
+        let dy: i32 = -1
+        while dy <= 1 {
+            let dz: i32 = -1
+            while dz <= 1 {
+                if dx != 0 || dz != 0 {
+                    let pt = state_pt(t, grid_state(g, x + dx, y + dy, z + dz))
+                    if pt == crimson_mobs.path_tables.PT_DAMAGING {
+                        return crimson_mobs.path_tables.PT_DAMAGING_IN_NEIGHBOR
+                    }
+                    if pt == crimson_mobs.path_tables.PT_FIRE || pt == crimson_mobs.path_tables.PT_LAVA {
+                        return crimson_mobs.path_tables.PT_FIRE_IN_NEIGHBOR
+                    }
+                    if pt == crimson_mobs.path_tables.PT_WATER {
+                        return crimson_mobs.path_tables.PT_WATER_BORDER
+                    }
+                    if pt == crimson_mobs.path_tables.PT_DAMAGE_CAUTIOUS {
+                        return crimson_mobs.path_tables.PT_DAMAGE_CAUTIOUS
+                    }
+                }
+                dz += 1
+            }
+            dy += 1
+        }
+        dx += 1
+    }
+    base_pt
+}
+
+priv fn walk_path_type_static(t: crimson_mobs.path_tables.PathTables, g: PathGrid, x: i32, y: i32, z: i32) -> u8 {
+    let pt = state_pt(t, grid_state(g, x, y, z))
+    if pt == crimson_mobs.path_tables.PT_OPEN && y >= -63 {
+        let below = state_pt(t, grid_state(g, x, y - 1, z))
+        if below == crimson_mobs.path_tables.PT_OPEN || below == crimson_mobs.path_tables.PT_WATER
+            || below == crimson_mobs.path_tables.PT_LAVA || below == crimson_mobs.path_tables.PT_WALKABLE {
+            return crimson_mobs.path_tables.PT_OPEN
+        }
+        if below == crimson_mobs.path_tables.PT_FIRE { return crimson_mobs.path_tables.PT_FIRE }
+        if below == crimson_mobs.path_tables.PT_DAMAGING { return crimson_mobs.path_tables.PT_DAMAGING }
+        if below == crimson_mobs.path_tables.PT_STICKY { return crimson_mobs.path_tables.PT_STICKY }
+        if below == crimson_mobs.path_tables.PT_POWDER_SNOW { return crimson_mobs.path_tables.PT_ON_TOP_OF_POWDER_SNOW }
+        if below == crimson_mobs.path_tables.PT_DAMAGE_CAUTIOUS { return crimson_mobs.path_tables.PT_DAMAGE_CAUTIOUS }
+        if below == crimson_mobs.path_tables.PT_DROP_DOWN { return crimson_mobs.path_tables.PT_ON_TOP_OF_DROP_DOWN }
+        return check_neighbour_blocks(t, g, x, y, z, crimson_mobs.path_tables.PT_WALKABLE)
+    }
+    pt
+}
+
+priv fn fly_path_type(t: crimson_mobs.path_tables.PathTables, g: PathGrid, ctx: PathCtx, x: i32, y: i32, z: i32) -> u8 {
+    let pt = state_pt(t, grid_state(g, x, y, z))
+    if pt == crimson_mobs.path_tables.PT_OPEN && y >= -63 {
+        let below = state_pt(t, grid_state(g, x, y - 1, z))
+        if below == crimson_mobs.path_tables.PT_FIRE || below == crimson_mobs.path_tables.PT_LAVA {
+            pt = crimson_mobs.path_tables.PT_FIRE
+        } else if below == crimson_mobs.path_tables.PT_DAMAGING {
+            pt = crimson_mobs.path_tables.PT_DAMAGING
+        } else if below == crimson_mobs.path_tables.PT_AVOID_IN_AIR {
+            pt = crimson_mobs.path_tables.PT_AVOID_IN_AIR
+        } else if below == crimson_mobs.path_tables.PT_FENCE {
+            if !(x == ctx.mob_bx && (y - 1) == ctx.mob_by && z == ctx.mob_bz) {
+                pt = crimson_mobs.path_tables.PT_FENCE
+            }
+        } else {
+            if below != crimson_mobs.path_tables.PT_WALKABLE && below != crimson_mobs.path_tables.PT_OPEN && below != crimson_mobs.path_tables.PT_WATER {
+                pt = crimson_mobs.path_tables.PT_WALKABLE
+            } else {
+                pt = crimson_mobs.path_tables.PT_OPEN
+            }
+        }
+    }
+    if pt == crimson_mobs.path_tables.PT_WALKABLE || pt == crimson_mobs.path_tables.PT_OPEN {
+        pt = check_neighbour_blocks(t, g, x, y, z, pt)
+    }
+    pt
+}
+
+priv fn amphibious_path_type(t: crimson_mobs.path_tables.PathTables, g: PathGrid, x: i32, y: i32, z: i32) -> u8 {
+    let pt = state_pt(t, grid_state(g, x, y, z))
+    if pt == crimson_mobs.path_tables.PT_WATER {
+        // 6 directions: D, U, N, S, W, E
+        let dxs: [i32; 6] = [0, 0, 0, 0, -1, 1]
+        let dys: [i32; 6] = [-1, 1, 0, 0, 0, 0]
+        let dzs: [i32; 6] = [0, 0, -1, 1, 0, 0]
+        let d: u64 = 0
+        while d < 6 {
+            let npt = state_pt(t, grid_state(g, x + dxs[d], y + dys[d], z + dzs[d]))
+            if npt == crimson_mobs.path_tables.PT_BLOCKED {
+                return crimson_mobs.path_tables.PT_WATER_BORDER
+            }
+            d += 1
+        }
+        return crimson_mobs.path_tables.PT_WATER
+    }
+    walk_path_type_static(t, g, x, y, z)
+}
+
+priv fn eval_cell_pt(t: crimson_mobs.path_tables.PathTables, g: PathGrid, ctx: PathCtx, nav_kind: u8, x: i32, y: i32, z: i32) -> u8 {
+    if nav_kind == NAV_FLY {
+        return fly_path_type(t, g, ctx, x, y, z)
+    }
+    if nav_kind == NAV_AMPHIBIOUS {
+        return amphibious_path_type(t, g, x, y, z)
+    }
+    walk_path_type_static(t, g, x, y, z)
+}
+
+priv fn get_path_type_of_mob_walk(t: crimson_mobs.path_tables.PathTables, g: PathGrid, ctx: PathCtx, mp: MobPathParams, x: i32, y: i32, z: i32) -> u8 {
+    let can_pass_doors = (mp.flags & MOB_FL_CAN_PASS_DOORS) != 0
+    let can_open_doors = (mp.flags & MOB_FL_CAN_OPEN_DOORS) != 0
+    let mask: u32 = 0
+    let count: i32 = 0
+    let single_pt: u8 = 0
+    let dx: i32 = 0
+    while dx < ctx.entity_width {
+        let dy: i32 = 0
+        while dy < ctx.entity_height {
+            let dz: i32 = 0
+            while dz < ctx.entity_depth {
+                let bt = eval_cell_pt(t, g, ctx, mp.nav_kind, x + dx, y + dy, z + dz)
+                if bt == crimson_mobs.path_tables.PT_DOOR_WOOD_CLOSED && can_open_doors && can_pass_doors {
+                    bt = crimson_mobs.path_tables.PT_WALKABLE_DOOR
+                }
+                if bt == crimson_mobs.path_tables.PT_DOOR_OPEN && !can_pass_doors {
+                    bt = crimson_mobs.path_tables.PT_BLOCKED
+                }
+                if bt == crimson_mobs.path_tables.PT_RAIL {
+                    let pt_mob = eval_cell_pt(t, g, ctx, mp.nav_kind, ctx.mob_bx, ctx.mob_by, ctx.mob_bz)
+                    let pt_mob_below = eval_cell_pt(t, g, ctx, mp.nav_kind, ctx.mob_bx, ctx.mob_by - 1, ctx.mob_bz)
+                    if pt_mob != crimson_mobs.path_tables.PT_RAIL && pt_mob_below != crimson_mobs.path_tables.PT_RAIL {
+                        bt = crimson_mobs.path_tables.PT_UNPASSABLE_RAIL
+                    }
+                }
+                let bit = 1u32 << bt.to_u32()
+                if (mask & bit) == 0 {
+                    mask = mask | bit
+                    count += 1
+                    single_pt = bt
+                }
+                dz += 1
+            }
+            dy += 1
+        }
+        dx += 1
+    }
+    if count == 1 { return single_pt }
+    if (mask & (1u32 << crimson_mobs.path_tables.PT_FENCE.to_u32())) != 0 {
+        return crimson_mobs.path_tables.PT_FENCE
+    }
+    if (mask & (1u32 << crimson_mobs.path_tables.PT_UNPASSABLE_RAIL.to_u32())) != 0 {
+        return crimson_mobs.path_tables.PT_UNPASSABLE_RAIL
+    }
+    let highest_pt: u8 = crimson_mobs.path_tables.PT_BLOCKED
+    let highest_malus: f32 = ctx.malus[highest_pt.to_u64()]
+    let pt_i: u32 = 0
+    while pt_i < 27 {
+        if (mask & (1u32 << pt_i)) != 0 {
+            let m = ctx.malus[pt_i.to_u64()]
+            if m < 0.0 {
+                return pt_i.to_u8()
+            }
+            if m >= highest_malus {
+                highest_malus = m
+                highest_pt = pt_i.to_u8()
+            }
+        }
+        pt_i += 1
+    }
+    let cur_pt = eval_cell_pt(t, g, ctx, mp.nav_kind, x, y, z)
+    if ctx.entity_width > 1 {
+        let cur_cheaper = ctx.malus[cur_pt.to_u64()] < highest_malus
+        let big_m = ctx.malus[crimson_mobs.path_tables.PT_BIG_MOBS_CLOSE_TO_DANGER.to_u64()]
+        if cur_cheaper && big_m < highest_malus {
+            return crimson_mobs.path_tables.PT_BIG_MOBS_CLOSE_TO_DANGER
+        }
+        return highest_pt
+    }
+    if cur_pt == crimson_mobs.path_tables.PT_OPEN && highest_pt != crimson_mobs.path_tables.PT_OPEN && highest_malus == 0.0 {
+        return crimson_mobs.path_tables.PT_OPEN
+    }
+    highest_pt
+}
+
+priv fn get_path_type_of_mob_swim(t: crimson_mobs.path_tables.PathTables, g: PathGrid, ctx: PathCtx, x: i32, y: i32, z: i32) -> u8 {
+    let dx: i32 = 0
+    while dx < ctx.entity_width {
+        let dy: i32 = 0
+        while dy < ctx.entity_height {
+            let dz: i32 = 0
+            while dz < ctx.entity_depth {
+                let sid = grid_state(g, x + dx, y + dy, z + dz)
+                let fl = state_flags(t, sid)
+                if (fl & crimson_mobs.path_tables.FL_FLUID_EMPTY) != 0 && (fl & crimson_mobs.path_tables.FL_IS_AIR) != 0 {
+                    return crimson_mobs.path_tables.PT_BREACH
+                }
+                if (fl & crimson_mobs.path_tables.FL_IS_WATER) == 0 {
+                    return crimson_mobs.path_tables.PT_BLOCKED
+                }
+                dz += 1
+            }
+            dy += 1
+        }
+        dx += 1
+    }
+    let fl0 = state_flags(t, grid_state(g, x, y, z))
+    if (fl0 & crimson_mobs.path_tables.FL_WATER_PATHFINDABLE) != 0 {
+        crimson_mobs.path_tables.PT_WATER
+    } else {
+        crimson_mobs.path_tables.PT_BLOCKED
+    }
+}
+
+priv fn get_cached_pt(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams, x: i32, y: i32, z: i32) -> u8 {
+    let key = pack_pos(x, y, z)
+    let slot = hash_pos(key) & ctx.pt_mask
+    while true {
+        let v = ctx.pt_ht_vals[slot]
+        if v == 0 {
+            let pt = if mp.nav_kind == NAV_SWIM {
+                get_path_type_of_mob_swim(t, g, ctx, x, y, z)
+            } else {
+                get_path_type_of_mob_walk(t, g, ctx, mp, x, y, z)
+            }
+            ctx.pt_ht_keys[slot] = key
+            ctx.pt_ht_vals[slot] = pt + 1
+            return pt
+        }
+        if ctx.pt_ht_keys[slot] == key {
+            return v - 1
+        }
+        slot = (slot + 1) & ctx.pt_mask
+    }
+    crimson_mobs.path_tables.PT_BLOCKED
+}
+
+priv fn get_floor_level_static(t: crimson_mobs.path_tables.PathTables, g: PathGrid, x: i32, y: i32, z: i32) -> f64 {
+    let sid = grid_state(g, x, y - 1, z)
+    let fl = state_flags(t, sid)
+    let my = if (fl & crimson_mobs.path_tables.FL_HAS_COLLISION) != 0 { state_max_y(t, sid) } else { 0.0 }
+    (y - 1).to_f64() + my
+}
+
+priv fn get_floor_level(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mp: MobPathParams, x: i32, y: i32, z: i32) -> f64 {
+    let can_fl = (mp.flags & MOB_FL_CAN_FLOAT) != 0 || mp.nav_kind == NAV_AMPHIBIOUS
+    if can_fl {
+        let fl = state_flags(t, grid_state(g, x, y, z))
+        if (fl & crimson_mobs.path_tables.FL_IS_FLOATABLE) != 0 {
+            return y.to_f64() + 0.5
+        }
+    }
+    get_floor_level_static(t, g, x, y, z)
+}
+
+priv fn has_collisions(t: crimson_mobs.path_tables.PathTables, g: PathGrid, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool {
+    let eps: f64 = 1.0e-7
+    let x0 = floor_f64(min_x - eps)
+    let x1 = floor_f64(max_x + eps)
+    let y0 = floor_f64(min_y - eps)
+    let y1 = floor_f64(max_y + eps)
+    let z0 = floor_f64(min_z - eps)
+    let z1 = floor_f64(max_z + eps)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let sid = grid_state(g, bx, by, bz)
+                let fl = state_flags(t, sid)
+                if (fl & crimson_mobs.path_tables.FL_HAS_COLLISION) != 0 {
+                    let b_max_y = by.to_f64() + state_max_y(t, sid)
+                    let b_min_x = bx.to_f64()
+                    let b_max_x = (bx + 1).to_f64()
+                    let b_min_y = by.to_f64()
+                    let b_min_z = bz.to_f64()
+                    let b_max_z = (bz + 1).to_f64()
+                    if max_x > b_min_x + eps && min_x < b_max_x - eps
+                        && max_y > b_min_y + eps && min_y < b_max_y - eps
+                        && max_z > b_min_z + eps && min_z < b_max_z - eps {
+                        return true
+                    }
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    false
+}
+
+priv fn does_have_partial_collision(pt: u8) -> bool {
+    pt == crimson_mobs.path_tables.PT_FENCE
+        || pt == crimson_mobs.path_tables.PT_DOOR_WOOD_CLOSED
+        || pt == crimson_mobs.path_tables.PT_DOOR_IRON_CLOSED
+}
+
+priv fn can_reach_without_collision(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mp: MobPathParams, to_x: i32, to_y: i32, to_z: i32) -> bool {
+    let hw = mp.bb_width.to_f64() / 2.0
+    let min_x = mp.start_x.to_f64() - hw
+    let min_y = mp.start_y.to_f64()
+    let min_z = mp.start_z.to_f64() - hw
+    let max_x = mp.start_x.to_f64() + hw
+    let max_y = mp.start_y.to_f64() + mp.bb_height.to_f64()
+    let max_z = mp.start_z.to_f64() + hw
+    let dx = to_x.to_f64() - mp.start_x.to_f64() + hw
+    let dy = to_y.to_f64() - mp.start_y.to_f64() + mp.bb_height.to_f64() / 2.0
+    let dz = to_z.to_f64() - mp.start_z.to_f64() + hw
+    let len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let bb_size = (mp.bb_width.to_f64() * 2.0 + mp.bb_height.to_f64()) / 3.0
+    let steps = ceil_f64(len / bb_size)
+    if steps <= 0 { return true }
+    let inv = 1.0 / steps.to_f64()
+    let sx = dx * inv
+    let sy = dy * inv
+    let sz = dz * inv
+    let i: i32 = 1
+    while i <= steps {
+        min_x += sx; max_x += sx
+        min_y += sy; max_y += sy
+        min_z += sz; max_z += sz
+        if has_collisions(t, g, min_x, min_y, min_z, max_x, max_y, max_z) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn node_update_max(mut ctx: PathCtx, x: i32, y: i32, z: i32, pt: u8, cost: f32) -> i32 {
+    let id = get_node(mut ctx, x, y, z)
+    ctx.nodes[id.to_u64()].pt = pt
+    ctx.nodes[id.to_u64()].cost_malus = max_f32(ctx.nodes[id.to_u64()].cost_malus, cost)
+    id
+}
+
+priv fn node_blocked(mut ctx: PathCtx, x: i32, y: i32, z: i32) -> i32 {
+    let id = get_node(mut ctx, x, y, z)
+    ctx.nodes[id.to_u64()].pt = crimson_mobs.path_tables.PT_BLOCKED
+    ctx.nodes[id.to_u64()].cost_malus = -1.0
+    id
+}
+
+priv fn node_closed(t: crimson_mobs.path_tables.PathTables, mut ctx: PathCtx, x: i32, y: i32, z: i32, pt: u8) -> i32 {
+    let id = get_node(mut ctx, x, y, z)
+    ctx.nodes[id.to_u64()].closed = true
+    ctx.nodes[id.to_u64()].pt = pt
+    ctx.nodes[id.to_u64()].cost_malus = t.default_malus[pt.to_u64()]
+    id
+}
+
+priv fn walk_try_find_non_water_below(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams, x: i32, y_in: i32, z: i32, best_in: i32) -> i32 {
+    let y = y_in - 1
+    let best = best_in
+    while y > -64 {
+        let pt = get_cached_pt(t, g, mut ctx, mp, x, y, z)
+        if pt != crimson_mobs.path_tables.PT_WATER {
+            return best
+        }
+        let m = ctx.malus[pt.to_u64()]
+        best = node_update_max(mut ctx, x, y, z, pt, m)
+        y -= 1
+    }
+    best
+}
+
+priv fn walk_try_find_ground_below(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams, x: i32, y: i32, z: i32) -> i32 {
+    let cy = y - 1
+    while cy >= -64 {
+        if y - cy > mp.max_fall_dist {
+            return node_blocked(mut ctx, x, cy, z)
+        }
+        let pt = get_cached_pt(t, g, mut ctx, mp, x, cy, z)
+        let cost = ctx.malus[pt.to_u64()]
+        if pt != crimson_mobs.path_tables.PT_OPEN {
+            if cost >= 0.0 {
+                return node_update_max(mut ctx, x, cy, z, pt, cost)
+            }
+            return node_blocked(mut ctx, x, cy, z)
+        }
+        cy -= 1
+    }
+    node_blocked(mut ctx, x, y, z)
+}
+
+priv fn walk_find_accepted(
+    t: crimson_mobs.path_tables.PathTables,
+    g: PathGrid,
+    mut ctx: PathCtx,
+    mp: MobPathParams,
+    x: i32,
+    y: i32,
+    z: i32,
+    jump_size: i32,
+    node_height: f64,
+    dir_dx: i32,
+    dir_dz: i32,
+    pt_cur: u8,
+) -> i32 {
+    let best: i32 = -1
+    let max_y_target = get_floor_level(t, g, mp, x, y, z)
+    let jump_h = max_f64(1.125, mp.max_up_step.to_f64())
+    if max_y_target - node_height > jump_h {
+        return -1
+    }
+    let pt = get_cached_pt(t, g, mut ctx, mp, x, y, z)
+    let path_cost = ctx.malus[pt.to_u64()]
+    if path_cost >= 0.0 {
+        best = node_update_max(mut ctx, x, y, z, pt, path_cost)
+    }
+    if does_have_partial_collision(pt_cur) && best >= 0 && ctx.nodes[best.to_u64()].cost_malus >= 0.0 {
+        if !can_reach_without_collision(t, g, mp, x, y, z) {
+            best = -1
+        }
+    }
+    let is_amph = mp.nav_kind == NAV_AMPHIBIOUS
+    if pt == crimson_mobs.path_tables.PT_WALKABLE || (is_amph && pt == crimson_mobs.path_tables.PT_WATER) {
+        return best
+    }
+    let best_bad = best < 0 || ctx.nodes[best.to_u64()].cost_malus < 0.0
+    let walk_fences = (mp.flags & MOB_FL_WALK_FENCES) != 0
+    if best_bad && jump_size > 0
+        && (pt != crimson_mobs.path_tables.PT_FENCE || walk_fences)
+        && pt != crimson_mobs.path_tables.PT_UNPASSABLE_RAIL
+        && pt != crimson_mobs.path_tables.PT_DROP_DOWN
+        && pt != crimson_mobs.path_tables.PT_POWDER_SNOW {
+        // tryJumpOn
+        let node_above = walk_find_accepted(t, g, mut ctx, mp, x, y + 1, z, jump_size - 1, node_height, dir_dx, dir_dz, pt_cur)
+        if node_above < 0 {
+            best = -1
+        } else if mp.bb_width >= 1.0 {
+            best = node_above
+        } else {
+            let apt = ctx.nodes[node_above.to_u64()].pt
+            if apt != crimson_mobs.path_tables.PT_OPEN && apt != crimson_mobs.path_tables.PT_WALKABLE {
+                best = node_above
+            } else {
+                let cx = (x - dir_dx).to_f64() + 0.5
+                let cz = (z - dir_dz).to_f64() + 0.5
+                let hw = mp.bb_width.to_f64() / 2.0
+                let fl_y0 = get_floor_level(t, g, mp, floor_f64(cx), y + 1, floor_f64(cz)) + 0.001
+                let ax = ctx.nodes[node_above.to_u64()].x
+                let ay = ctx.nodes[node_above.to_u64()].y
+                let az = ctx.nodes[node_above.to_u64()].z
+                let fl_y1 = mp.bb_height.to_f64() + get_floor_level(t, g, mp, ax, ay, az) - 0.002
+                if has_collisions(t, g, cx - hw, fl_y0, cz - hw, cx + hw, fl_y1, cz + hw) {
+                    best = -1
+                } else {
+                    best = node_above
+                }
+            }
+        }
+    } else if !is_amph && pt == crimson_mobs.path_tables.PT_WATER && (mp.flags & MOB_FL_CAN_FLOAT) == 0 {
+        best = walk_try_find_non_water_below(t, g, mut ctx, mp, x, y, z, best)
+    } else if pt == crimson_mobs.path_tables.PT_OPEN {
+        best = walk_try_find_ground_below(t, g, mut ctx, mp, x, y, z)
+    } else if does_have_partial_collision(pt) && best < 0 {
+        best = node_closed(t, mut ctx, x, y, z, pt)
+    }
+    best
+}
+
+priv fn walk_is_neighbor_valid(ctx: PathCtx, n_id: i32, cur_id: i32) -> bool {
+    if n_id < 0 { return false }
+    let nd = ctx.nodes[n_id.to_u64()]
+    if nd.closed { return false }
+    nd.cost_malus >= 0.0 || ctx.nodes[cur_id.to_u64()].cost_malus < 0.0
+}
+
+priv fn walk_is_diag_pair_valid(ctx: PathCtx, mp: MobPathParams, cur_id: i32, ew_id: i32, ns_id: i32) -> bool {
+    if ns_id < 0 || ew_id < 0 { return false }
+    let pos = ctx.nodes[cur_id.to_u64()]
+    let ew = ctx.nodes[ew_id.to_u64()]
+    let ns = ctx.nodes[ns_id.to_u64()]
+    if ns.y > pos.y || ew.y > pos.y { return false }
+    if ew.pt == crimson_mobs.path_tables.PT_WALKABLE_DOOR || ns.pt == crimson_mobs.path_tables.PT_WALKABLE_DOOR {
+        return false
+    }
+    if mp.bb_width > 1.0 && (ew.cost_malus > 0.0 || ns.cost_malus > 0.0) {
+        return false
+    }
+    let posts = ns.pt == crimson_mobs.path_tables.PT_FENCE && ew.pt == crimson_mobs.path_tables.PT_FENCE && mp.bb_width < 0.5
+    let ns_ok = ns.y < pos.y || ns.cost_malus >= 0.0 || posts
+    let ew_ok = ew.y < pos.y || ew.cost_malus >= 0.0 || posts
+    ns_ok && ew_ok
+}
+
+priv fn walk_is_diag_valid(ctx: PathCtx, d_id: i32) -> bool {
+    if d_id < 0 { return false }
+    let d = ctx.nodes[d_id.to_u64()]
+    if d.closed || d.pt == crimson_mobs.path_tables.PT_WALKABLE_DOOR { return false }
+    d.cost_malus >= 0.0
+}
+
+priv fn get_neighbors_walk(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams, cur_id: i32, mut out: Vec<i32>) {
+    let pos = ctx.nodes[cur_id.to_u64()]
+    let pt_above = get_cached_pt(t, g, mut ctx, mp, pos.x, pos.y + 1, pos.z)
+    let pt_cur = get_cached_pt(t, g, mut ctx, mp, pos.x, pos.y, pos.z)
+    let jump_size: i32 = 0
+    if ctx.malus[pt_above.to_u64()] >= 0.0 && pt_cur != crimson_mobs.path_tables.PT_STICKY {
+        jump_size = floor_f32(max_f32(1.0, mp.max_up_step))
+    }
+    let pos_height = get_floor_level(t, g, mp, pos.x, pos.y, pos.z)
+
+    // Direction.Plane.HORIZONTAL = [NORTH(0,-1), EAST(1,0), SOUTH(0,1), WEST(-1,0)]
+    // 2D data values: SOUTH=0, WEST=1, NORTH=2, EAST=3 (clockwise: N->E->S->W)
+    let hdx: [i32; 4] = [0, 1, 0, -1]
+    let hdz: [i32; 4] = [-1, 0, 1, 0]
+    let card: [i32; 4] = [-1, -1, -1, -1]
+    let i: u64 = 0
+    while i < 4 {
+        let nd = walk_find_accepted(t, g, mut ctx, mp, pos.x + hdx[i], pos.y, pos.z + hdz[i], jump_size, pos_height, hdx[i], hdz[i], pt_cur)
+        card[i] = nd
+        if walk_is_neighbor_valid(ctx, nd, cur_id) {
+            out.push(nd)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 4 {
+        let k = (j + 1) & 3
+        if walk_is_diag_pair_valid(ctx, mp, cur_id, card[j], card[k]) {
+            let dnd = walk_find_accepted(t, g, mut ctx, mp, pos.x + hdx[j] + hdx[k], pos.y, pos.z + hdz[j] + hdz[k], jump_size, pos_height, hdx[j], hdz[j], pt_cur)
+            if walk_is_diag_valid(ctx, dnd) {
+                out.push(dnd)
+            }
+        }
+        j += 1
+    }
+    if mp.nav_kind == NAV_AMPHIBIOUS {
+        let j_up = if jump_size > 1 { jump_size - 1 } else { 0 }
+        let up_nd = walk_find_accepted(t, g, mut ctx, mp, pos.x, pos.y + 1, pos.z, j_up, pos_height, 0, 0, pt_cur)
+        let dn_nd = walk_find_accepted(t, g, mut ctx, mp, pos.x, pos.y - 1, pos.z, jump_size, pos_height, 0, 0, pt_cur)
+        if walk_is_neighbor_valid(ctx, up_nd, cur_id) && ctx.nodes[up_nd.to_u64()].pt == crimson_mobs.path_tables.PT_WATER {
+            out.push(up_nd)
+        }
+        if walk_is_neighbor_valid(ctx, dn_nd, cur_id) && ctx.nodes[dn_nd.to_u64()].pt == crimson_mobs.path_tables.PT_WATER && pt_cur != crimson_mobs.path_tables.PT_DROP_DOWN {
+            out.push(dn_nd)
+        }
+    }
+}
+
+priv fn swim_find_accepted(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams, x: i32, y: i32, z: i32) -> i32 {
+    let pt = get_cached_pt(t, g, mut ctx, mp, x, y, z)
+    let allow_b = (mp.flags & MOB_FL_ALLOW_BREACH) != 0
+    if (allow_b && pt == crimson_mobs.path_tables.PT_BREACH) || pt == crimson_mobs.path_tables.PT_WATER {
+        let cost = ctx.malus[pt.to_u64()]
+        if cost >= 0.0 {
+            let id = get_node(mut ctx, x, y, z)
+            ctx.nodes[id.to_u64()].pt = pt
+            ctx.nodes[id.to_u64()].cost_malus = max_f32(ctx.nodes[id.to_u64()].cost_malus, cost)
+            let fl = state_flags(t, grid_state(g, x, y, z))
+            if (fl & crimson_mobs.path_tables.FL_FLUID_EMPTY) != 0 {
+                ctx.nodes[id.to_u64()].cost_malus += 8.0
+            }
+            return id
+        }
+    }
+    -1
+}
+
+priv fn has_malus_node(ctx: PathCtx, id: i32) -> bool {
+    id >= 0 && ctx.nodes[id.to_u64()].cost_malus >= 0.0
+}
+
+priv fn is_open_node(ctx: PathCtx, id: i32) -> bool {
+    id >= 0 && !ctx.nodes[id.to_u64()].closed
+}
+
+priv fn get_neighbors_swim(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams, cur_id: i32, mut out: Vec<i32>) {
+    let pos = ctx.nodes[cur_id.to_u64()]
+    // Direction.values(): 0=DOWN, 1=UP, 2=NORTH, 3=SOUTH, 4=WEST, 5=EAST
+    let dxs: [i32; 6] = [0, 0, 0, 0, -1, 1]
+    let dys: [i32; 6] = [-1, 1, 0, 0, 0, 0]
+    let dzs: [i32; 6] = [0, 0, -1, 1, 0, 0]
+    let dir_nd: [i32; 6] = [-1, -1, -1, -1, -1, -1]
+    let d: u64 = 0
+    while d < 6 {
+        let nd = swim_find_accepted(t, g, mut ctx, mp, pos.x + dxs[d], pos.y + dys[d], pos.z + dzs[d])
+        dir_nd[d] = nd
+        if is_open_node(ctx, nd) { out.push(nd) }
+        d += 1
+    }
+    // Plane.HORIZONTAL = [N(2), E(5), S(3), W(4)], clockwise pairs: (N,E), (E,S), (S,W), (W,N)
+    let h_idx: [u64; 4] = [2, 5, 3, 4]
+    let i: u64 = 0
+    while i < 4 {
+        let a = h_idx[i]
+        let b = h_idx[(i + 1) & 3]
+        if has_malus_node(ctx, dir_nd[a]) && has_malus_node(ctx, dir_nd[b]) {
+            let nd = swim_find_accepted(t, g, mut ctx, mp, pos.x + dxs[a] + dxs[b], pos.y, pos.z + dzs[a] + dzs[b])
+            if is_open_node(ctx, nd) { out.push(nd) }
+        }
+        i += 1
+    }
+}
+
+priv fn fly_find_accepted(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams, x: i32, y: i32, z: i32) -> i32 {
+    let pt = get_cached_pt(t, g, mut ctx, mp, x, y, z)
+    let cost = ctx.malus[pt.to_u64()]
+    if cost >= 0.0 {
+        let id = get_node(mut ctx, x, y, z)
+        ctx.nodes[id.to_u64()].pt = pt
+        ctx.nodes[id.to_u64()].cost_malus = max_f32(ctx.nodes[id.to_u64()].cost_malus, cost)
+        if pt == crimson_mobs.path_tables.PT_WALKABLE {
+            ctx.nodes[id.to_u64()].cost_malus += 1.0
+        }
+        return id
+    }
+    -1
+}
+
+priv fn get_neighbors_fly(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams, cur_id: i32, mut out: Vec<i32>) {
+    let pos = ctx.nodes[cur_id.to_u64()]
+    let x = pos.x; let y = pos.y; let z = pos.z
+    let south = fly_find_accepted(t, g, mut ctx, mp, x, y, z + 1); if is_open_node(ctx, south) { out.push(south) }
+    let west = fly_find_accepted(t, g, mut ctx, mp, x - 1, y, z); if is_open_node(ctx, west) { out.push(west) }
+    let east = fly_find_accepted(t, g, mut ctx, mp, x + 1, y, z); if is_open_node(ctx, east) { out.push(east) }
+    let north = fly_find_accepted(t, g, mut ctx, mp, x, y, z - 1); if is_open_node(ctx, north) { out.push(north) }
+    let up = fly_find_accepted(t, g, mut ctx, mp, x, y + 1, z); if is_open_node(ctx, up) { out.push(up) }
+    let down = fly_find_accepted(t, g, mut ctx, mp, x, y - 1, z); if is_open_node(ctx, down) { out.push(down) }
+
+    let su = fly_find_accepted(t, g, mut ctx, mp, x, y + 1, z + 1)
+    if is_open_node(ctx, su) && has_malus_node(ctx, south) && has_malus_node(ctx, up) { out.push(su) }
+    let wu = fly_find_accepted(t, g, mut ctx, mp, x - 1, y + 1, z)
+    if is_open_node(ctx, wu) && has_malus_node(ctx, west) && has_malus_node(ctx, up) { out.push(wu) }
+    let eu = fly_find_accepted(t, g, mut ctx, mp, x + 1, y + 1, z)
+    if is_open_node(ctx, eu) && has_malus_node(ctx, east) && has_malus_node(ctx, up) { out.push(eu) }
+    let nu = fly_find_accepted(t, g, mut ctx, mp, x, y + 1, z - 1)
+    if is_open_node(ctx, nu) && has_malus_node(ctx, north) && has_malus_node(ctx, up) { out.push(nu) }
+
+    let sd = fly_find_accepted(t, g, mut ctx, mp, x, y - 1, z + 1)
+    if is_open_node(ctx, sd) && has_malus_node(ctx, south) && has_malus_node(ctx, down) { out.push(sd) }
+    let wd = fly_find_accepted(t, g, mut ctx, mp, x - 1, y - 1, z)
+    if is_open_node(ctx, wd) && has_malus_node(ctx, west) && has_malus_node(ctx, down) { out.push(wd) }
+    let ed = fly_find_accepted(t, g, mut ctx, mp, x + 1, y - 1, z)
+    if is_open_node(ctx, ed) && has_malus_node(ctx, east) && has_malus_node(ctx, down) { out.push(ed) }
+    let nd = fly_find_accepted(t, g, mut ctx, mp, x, y - 1, z - 1)
+    if is_open_node(ctx, nd) && has_malus_node(ctx, north) && has_malus_node(ctx, down) { out.push(nd) }
+
+    let ne = fly_find_accepted(t, g, mut ctx, mp, x + 1, y, z - 1)
+    if is_open_node(ctx, ne) && has_malus_node(ctx, north) && has_malus_node(ctx, east) { out.push(ne) }
+    let se = fly_find_accepted(t, g, mut ctx, mp, x + 1, y, z + 1)
+    if is_open_node(ctx, se) && has_malus_node(ctx, south) && has_malus_node(ctx, east) { out.push(se) }
+    let nw = fly_find_accepted(t, g, mut ctx, mp, x - 1, y, z - 1)
+    if is_open_node(ctx, nw) && has_malus_node(ctx, north) && has_malus_node(ctx, west) { out.push(nw) }
+    let sw = fly_find_accepted(t, g, mut ctx, mp, x - 1, y, z + 1)
+    if is_open_node(ctx, sw) && has_malus_node(ctx, south) && has_malus_node(ctx, west) { out.push(sw) }
+
+    let neu = fly_find_accepted(t, g, mut ctx, mp, x + 1, y + 1, z - 1)
+    if is_open_node(ctx, neu) && has_malus_node(ctx, ne) && has_malus_node(ctx, north) && has_malus_node(ctx, east) && has_malus_node(ctx, up) && has_malus_node(ctx, nu) && has_malus_node(ctx, eu) { out.push(neu) }
+    let seu = fly_find_accepted(t, g, mut ctx, mp, x + 1, y + 1, z + 1)
+    if is_open_node(ctx, seu) && has_malus_node(ctx, se) && has_malus_node(ctx, south) && has_malus_node(ctx, east) && has_malus_node(ctx, up) && has_malus_node(ctx, su) && has_malus_node(ctx, eu) { out.push(seu) }
+    let nwu = fly_find_accepted(t, g, mut ctx, mp, x - 1, y + 1, z - 1)
+    if is_open_node(ctx, nwu) && has_malus_node(ctx, nw) && has_malus_node(ctx, north) && has_malus_node(ctx, west) && has_malus_node(ctx, up) && has_malus_node(ctx, nu) && has_malus_node(ctx, wu) { out.push(nwu) }
+    let swu = fly_find_accepted(t, g, mut ctx, mp, x - 1, y + 1, z + 1)
+    if is_open_node(ctx, swu) && has_malus_node(ctx, sw) && has_malus_node(ctx, south) && has_malus_node(ctx, west) && has_malus_node(ctx, up) && has_malus_node(ctx, su) && has_malus_node(ctx, wu) { out.push(swu) }
+
+    let ned = fly_find_accepted(t, g, mut ctx, mp, x + 1, y - 1, z - 1)
+    if is_open_node(ctx, ned) && has_malus_node(ctx, ne) && has_malus_node(ctx, north) && has_malus_node(ctx, east) && has_malus_node(ctx, down) && has_malus_node(ctx, nd) && has_malus_node(ctx, ed) { out.push(ned) }
+    let sed = fly_find_accepted(t, g, mut ctx, mp, x + 1, y - 1, z + 1)
+    if is_open_node(ctx, sed) && has_malus_node(ctx, se) && has_malus_node(ctx, south) && has_malus_node(ctx, east) && has_malus_node(ctx, down) && has_malus_node(ctx, sd) && has_malus_node(ctx, ed) { out.push(sed) }
+    let nwd = fly_find_accepted(t, g, mut ctx, mp, x - 1, y - 1, z - 1)
+    if is_open_node(ctx, nwd) && has_malus_node(ctx, nw) && has_malus_node(ctx, north) && has_malus_node(ctx, west) && has_malus_node(ctx, down) && has_malus_node(ctx, nd) && has_malus_node(ctx, wd) { out.push(nwd) }
+    let swd = fly_find_accepted(t, g, mut ctx, mp, x - 1, y - 1, z + 1)
+    if is_open_node(ctx, swd) && has_malus_node(ctx, sw) && has_malus_node(ctx, south) && has_malus_node(ctx, west) && has_malus_node(ctx, down) && has_malus_node(ctx, sd) && has_malus_node(ctx, wd) { out.push(swd) }
+}
+
+priv fn get_start_node_walk(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mut ctx: PathCtx, mp: MobPathParams) -> i32 {
+    let hw = mp.bb_width.to_f64() / 2.0
+    if mp.nav_kind == NAV_AMPHIBIOUS && (mp.flags & MOB_FL_IN_WATER) != 0 {
+        let sx = floor_f64(mp.start_x.to_f64() - hw)
+        let sy = floor_f64(mp.start_y.to_f64() + 0.5)
+        let sz = floor_f64(mp.start_z.to_f64() - hw)
+        let id = get_node(mut ctx, sx, sy, sz)
+        let pt = get_cached_pt(t, g, mut ctx, mp, sx, sy, sz)
+        ctx.nodes[id.to_u64()].pt = pt
+        ctx.nodes[id.to_u64()].cost_malus = ctx.malus[pt.to_u64()]
+        return id
+    }
+    let bx = floor_f32(mp.start_x)
+    let bz = floor_f32(mp.start_z)
+    let start_y = floor_f32(mp.start_y)
+    let can_float = (mp.flags & MOB_FL_CAN_FLOAT) != 0
+    if mp.nav_kind == NAV_FLY {
+        if can_float && (mp.flags & MOB_FL_IN_WATER) != 0 {
+            while (state_flags(t, grid_state(g, bx, start_y, bz)) & crimson_mobs.path_tables.FL_IS_WATER) != 0 {
+                start_y += 1
+            }
+        } else {
+            start_y = floor_f32(mp.start_y + 0.5)
+        }
+        let id = get_node(mut ctx, bx, start_y, bz)
+        let pt = get_cached_pt(t, g, mut ctx, mp, bx, start_y, bz)
+        ctx.nodes[id.to_u64()].pt = pt
+        ctx.nodes[id.to_u64()].cost_malus = ctx.malus[pt.to_u64()]
+        return id
+    }
+    if can_float && (mp.flags & MOB_FL_IN_WATER) != 0 {
+        while (state_flags(t, grid_state(g, bx, start_y, bz)) & crimson_mobs.path_tables.FL_IS_FLOATABLE) != 0 {
+            start_y += 1
+        }
+        start_y -= 1
+    } else if (mp.flags & MOB_FL_ON_GROUND) != 0 {
+        start_y = floor_f32(mp.start_y + 0.5)
+    } else {
+        let ry = floor_f32(mp.start_y + 1.0)
+        while ry > -64 {
+            start_y = ry
+            ry -= 1
+            let bsid = grid_state(g, bx, ry, bz)
+            let bfl = state_flags(t, bsid)
+            if (bfl & crimson_mobs.path_tables.FL_IS_AIR) == 0 && state_pt(t, bsid) != crimson_mobs.path_tables.PT_OPEN {
+                break
+            }
+        }
+    }
+    let c_pt = get_cached_pt(t, g, mut ctx, mp, bx, start_y, bz)
+    let fx = bx
+    let fz = bz
+    if !(c_pt != crimson_mobs.path_tables.PT_OPEN && ctx.malus[c_pt.to_u64()] >= 0.0) {
+        let cxs: [i32; 4] = [floor_f64(mp.start_x.to_f64() - hw), floor_f64(mp.start_x.to_f64() - hw), floor_f64(mp.start_x.to_f64() + hw), floor_f64(mp.start_x.to_f64() + hw)]
+        let czs: [i32; 4] = [floor_f64(mp.start_z.to_f64() - hw), floor_f64(mp.start_z.to_f64() + hw), floor_f64(mp.start_z.to_f64() - hw), floor_f64(mp.start_z.to_f64() + hw)]
+        let ci: u64 = 0
+        while ci < 4 {
+            let cpt = get_cached_pt(t, g, mut ctx, mp, cxs[ci], start_y, czs[ci])
+            if cpt != crimson_mobs.path_tables.PT_OPEN && ctx.malus[cpt.to_u64()] >= 0.0 {
+                fx = cxs[ci]; fz = czs[ci]; c_pt = cpt
+                break
+            }
+            ci += 1
+        }
+    }
+    let id = get_node(mut ctx, fx, start_y, fz)
+    ctx.nodes[id.to_u64()].pt = c_pt
+    ctx.nodes[id.to_u64()].cost_malus = ctx.malus[c_pt.to_u64()]
+    id
+}
+
+priv fn dist_nodes(a: AStarNode, b: AStarNode) -> f32 {
+    let dx = (b.x - a.x).to_f32()
+    let dy = (b.y - a.y).to_f32()
+    let dz = (b.z - a.z).to_f32()
+    std.f64.sqrt((dx * dx + dy * dy + dz * dz).to_f64()).to_f32()
+}
+
+priv fn dist_node_pos(a: AStarNode, tx: i32, ty: i32, tz: i32) -> f32 {
+    let dx = (tx - a.x).to_f32()
+    let dy = (ty - a.y).to_f32()
+    let dz = (tz - a.z).to_f32()
+    std.f64.sqrt((dx * dx + dy * dy + dz * dz).to_f64()).to_f32()
+}
+
+priv fn manhattan_node_pos(a: AStarNode, tx: i32, ty: i32, tz: i32) -> i32 {
+    abs_i32(tx - a.x) + abs_i32(ty - a.y) + abs_i32(tz - a.z)
+}
+
+pub fn find_path(t: crimson_mobs.path_tables.PathTables, g: PathGrid, mp: MobPathParams, target_x: i32, target_y_in: i32, target_z: i32) -> PathResult {
+    let target_y = target_y_in
+    // GroundPathNavigation.findSurfacePosition
+    if mp.nav_kind == NAV_GROUND {
+        if (state_flags(t, grid_state(g, target_x, target_y, target_z)) & crimson_mobs.path_tables.FL_IS_AIR) != 0 {
+            let cy = target_y - 1
+            while cy >= -64 && (state_flags(t, grid_state(g, target_x, cy, target_z)) & crimson_mobs.path_tables.FL_IS_AIR) != 0 {
+                cy -= 1
+            }
+            if cy >= -64 {
+                target_y = cy + 1
+            }
+        }
+    }
+
+    let ctx = new_ctx(mp)
+    let from_id = if mp.nav_kind == NAV_SWIM {
+        let hw = mp.bb_width.to_f64() / 2.0
+        get_node(mut ctx, floor_f64(mp.start_x.to_f64() - hw), floor_f64(mp.start_y.to_f64() + 0.5), floor_f64(mp.start_z.to_f64() - hw))
+    } else {
+        get_start_node_walk(t, g, mut ctx, mp)
+    }
+
+    // Target node coordinates (Amphibious adds +0.5 -> floor(ty + 0.5) == ty)
+    let best_h: f32 = 3.4028235e38
+    let best_node: i32 = from_id
+    let reached = false
+
+    let h0 = dist_node_pos(ctx.nodes[from_id.to_u64()], target_x, target_y, target_z)
+    if h0 < best_h { best_h = h0; best_node = from_id }
+    ctx.nodes[from_id.to_u64()].g = 0.0
+    ctx.nodes[from_id.to_u64()].h = h0
+    ctx.nodes[from_id.to_u64()].f = h0
+    heap_insert(mut ctx, from_id)
+
+    let count: i32 = 0
+    let neighbors = Vec.with_capacity(32u64)
+    while ctx.heap.len() > 0 {
+        count += 1
+        if count >= mp.max_visited_nodes { break }
+        let cur_id = heap_pop(mut ctx)
+        ctx.nodes[cur_id.to_u64()].closed = true
+
+        if manhattan_node_pos(ctx.nodes[cur_id.to_u64()], target_x, target_y, target_z) <= mp.reach_range {
+            reached = true
+            break
+        }
+
+        if !(dist_nodes(ctx.nodes[cur_id.to_u64()], ctx.nodes[from_id.to_u64()]) >= mp.max_path_length) {
+            neighbors.clear()
+            if mp.nav_kind == NAV_SWIM {
+                get_neighbors_swim(t, g, mut ctx, mp, cur_id, mut neighbors)
+            } else if mp.nav_kind == NAV_FLY {
+                get_neighbors_fly(t, g, mut ctx, mp, cur_id, mut neighbors)
+            } else {
+                get_neighbors_walk(t, g, mut ctx, mp, cur_id, mut neighbors)
+            }
+
+            let cur_node = ctx.nodes[cur_id.to_u64()]
+            let ni: u64 = 0
+            while ni < neighbors.len() {
+                let nb_id = neighbors[ni]
+                let nb_node = ctx.nodes[nb_id.to_u64()]
+                let d = dist_nodes(cur_node, nb_node)
+                let wd = cur_node.walked_distance + d
+                ctx.nodes[nb_id.to_u64()].walked_distance = wd
+                let tentative_g = cur_node.g + d + nb_node.cost_malus
+                let in_open = nb_node.heap_idx >= 0
+                if wd < mp.max_path_length && (!in_open || tentative_g < nb_node.g) {
+                    ctx.nodes[nb_id.to_u64()].came_from = cur_id
+                    ctx.nodes[nb_id.to_u64()].g = tentative_g
+                    let hn = dist_node_pos(ctx.nodes[nb_id.to_u64()], target_x, target_y, target_z)
+                    if hn < best_h { best_h = hn; best_node = nb_id }
+                    let h_scaled = hn * 1.5
+                    ctx.nodes[nb_id.to_u64()].h = h_scaled
+                    if in_open {
+                        heap_change_cost(mut ctx, nb_id, tentative_g + h_scaled)
+                    } else {
+                        ctx.nodes[nb_id.to_u64()].f = tentative_g + h_scaled
+                        heap_insert(mut ctx, nb_id)
+                    }
+                }
+                ni += 1
+            }
+        }
+    }
+
+    // Reconstruct path from best_node back to from_id
+    let rev = Vec.with_capacity(32u64)
+    let cur = best_node
+    while cur >= 0 {
+        let nd = ctx.nodes[cur.to_u64()]
+        rev.push(PathPos { x: nd.x, y: nd.y, z: nd.z })
+        cur = nd.came_from
+    }
+    let out_nodes = Vec.with_capacity(rev.len())
+    let ri = rev.len()
+    while ri > 0 {
+        ri -= 1
+        out_nodes.push(rev[ri])
+    }
+    PathResult { found: true, reached, nodes: out_nodes }
+}
+
+priv fn rd_u16_b(b: Vec<u8>, p: u64) -> u16 {
+    b[p].to_u16() | (b[p + 1].to_u16() << 8)
+}
+
+priv fn rd_u32_b(b: Vec<u8>, p: u64) -> u32 {
+    b[p].to_u32() | (b[p + 1].to_u32() << 8) | (b[p + 2].to_u32() << 16) | (b[p + 3].to_u32() << 24)
+}
+
+priv fn rd_f32_b(b: Vec<u8>, p: u64) -> f32 {
+    std.f32.from_bits(rd_u32_b(b, p))
+}
+
+test "pathfinding tables load" {
+    provide { std.sys.Host } {
+        let pt = crimson_mobs.path_tables.load_path_tables()
+        assert pt.state_pt.len() > 1000u64
+    }
+}

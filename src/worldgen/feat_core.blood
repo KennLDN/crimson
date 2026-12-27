@@ -1,0 +1,1410 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.feat_core
+
+// Core MC 26.4.1 Feature Engine infrastructure:
+// - WorldgenXoroshiro (exact WorldgenRandom + crimson.random.XoroshiroRandomSource + MarsagliaPolarGaussian)
+// - SimplexNoise2D (exact f64 Biome.BIOME_INFO_NOISE)
+// - MthSin (exact 65536-entry trig lookup table)
+// - Region3x3 (3x3 chunk grid + 6 live heightmaps + exact BiomeManager Voronoi)
+// - All 7 IntProviders, 6 HeightProviders, 15 BlockPredicates, 9 RuleTests, 6 BlockStateProviders, 18 PlacementModifiers
+
+
+// ---- WorldgenXoroshiro (exact Vanilla WorldgenRandom over crimson.random.XoroshiroRandomSource) ----
+@derive(Copy)
+pub struct WorldgenRng {
+    pub xoro: crimson.random.XoroshiroRandomSource,
+    pub has_gauss: bool,
+    pub next_gauss: f64,
+}
+
+pub fn WorldgenRng.new(seed: u64) -> WorldgenRng {
+    WorldgenRng {
+        xoro: crimson.random.XoroshiroRandomSource.new(seed),
+        has_gauss: false,
+        next_gauss: 0.0,
+    }
+}
+
+pub fn WorldgenRng.set_seed(mut r: WorldgenRng, seed: u64) {
+    r.xoro = crimson.random.XoroshiroRandomSource.new(seed)
+    // Exact Vanilla WorldgenRandom.setSeed: delegates to randomSource.setSeed(seed)
+    // WITHOUT resetting Lcg48Rng.gaussianSource!
+}
+
+priv fn WorldgenRng.next_bits(mut r: WorldgenRng, bits: u64) -> i32 {
+    (r.xoro.next_long() >> (64u64 - bits)).to_i32()
+}
+
+@overflow(wrap)
+pub fn WorldgenRng.next_long(mut r: WorldgenRng) -> u64 {
+    let hi = r.next_bits(32u64).to_i64()
+    let lo = r.next_bits(32u64).to_i64()
+    ((hi << 32) + lo).to_u64()
+}
+
+pub fn WorldgenRng.next_int(mut r: WorldgenRng) -> i32 {
+    r.next_bits(32u64)
+}
+
+@overflow(wrap)
+pub fn WorldgenRng.bounded(mut r: WorldgenRng, bound: i32) -> i32 {
+    if (bound & (bound - 1)) == 0 {
+        return ((bound.to_i64() * r.next_bits(31u64).to_i64()) >> 31).to_i32()
+    }
+    let res: i32 = 0
+    while true {
+        let sample = r.next_bits(31u64)
+        let modulo = sample % bound
+        if sample - modulo + (bound - 1) >= 0 {
+            res = modulo
+            break
+        }
+    }
+    res
+}
+
+pub fn WorldgenRng.next_float(mut r: WorldgenRng) -> f32 {
+    r.next_bits(24u64).to_f32() * 5.9604645e-8f32
+}
+
+pub fn WorldgenRng.next_double(mut r: WorldgenRng) -> f64 {
+    let hi = r.next_bits(26u64).to_i64()
+    let lo = r.next_bits(27u64).to_i64()
+    ((hi << 27) + lo).to_f64() * 1.1102230246251565e-16
+}
+
+pub fn WorldgenRng.next_boolean(mut r: WorldgenRng) -> bool {
+    r.next_bits(1u64) != 0
+}
+
+@overflow(wrap)
+pub fn WorldgenRng.set_decoration_seed(mut r: WorldgenRng, world_seed: i64, ox: i32, oz: i32) -> i64 {
+    r.set_seed(world_seed.to_u64())
+    let a = r.next_long().to_i64() | 1i64
+    let b = r.next_long().to_i64() | 1i64
+    let dseed = (ox.to_i64() * a + oz.to_i64() * b) ^ world_seed
+    r.set_seed(dseed.to_u64())
+    dseed
+}
+
+@overflow(wrap)
+pub fn WorldgenRng.set_feature_seed(mut r: WorldgenRng, dseed: i64, global_idx: i32, step_idx: i32) {
+    let s = dseed + global_idx.to_i64() + 10000i64 * step_idx.to_i64()
+    r.set_seed(s.to_u64())
+}
+
+pub fn WorldgenRng.next_gaussian(mut r: WorldgenRng) -> f64 {
+    if r.has_gauss {
+        r.has_gauss = false
+        return r.next_gauss
+    }
+    let x = 0.0
+    let y = 0.0
+    let r2 = 0.0
+    while true {
+        x = 2.0 * r.next_double() - 1.0
+        y = 2.0 * r.next_double() - 1.0
+        r2 = x * x + y * y
+        if r2 < 1.0 && r2 != 0.0 { break }
+    }
+    let mult = std.f64.sqrt(-2.0 * std.f64.ln(r2) / r2)
+    r.next_gauss = y * mult
+    r.has_gauss = true
+    x * mult
+}
+
+pub fn WorldgenRng.mth_next_int(mut r: WorldgenRng, mn: i32, mx: i32) -> i32 {
+    if mn >= mx { return mn }
+    r.bounded(mx - mn + 1) + mn
+}
+
+pub fn WorldgenRng.mth_between_inc(mut r: WorldgenRng, mn: i32, mx: i32) -> i32 {
+    r.bounded(mx - mn + 1) + mn
+}
+
+// ---- Exact 65536-entry trig lookup table ----
+pub struct MthSin {
+    pub tbl: Vec<f32>,
+}
+
+pub fn MthSin.new() -> MthSin {
+    let tbl: Vec<f32> = Vec.new()
+    let i: i32 = 0
+    while i < 65536 {
+        tbl.push(std.f64.sin(i.to_f64() / 10430.378350470453).to_f32())
+        i += 1
+    }
+    tbl[0u64] = 0.0f32
+    tbl[16384u64] = 1.0f32
+    tbl[32768u64] = 0.0f32
+    tbl[49152u64] = -1.0f32
+    MthSin { tbl: tbl }
+}
+
+pub fn MthSin.sin(m: MthSin, x: f64) -> f32 {
+    if x >= 0.0 {
+        let idx = ((x * 10430.378350470453 + 0.5).to_i64() & 65535i64).to_u64()
+        m.tbl[idx]
+    } else {
+        let idx = ((-x * 10430.378350470453 + 0.5).to_i64() & 65535i64).to_u64()
+        -m.tbl[idx]
+    }
+}
+
+pub fn MthSin.cos(m: MthSin, x: f64) -> f32 {
+    m.sin(x + 1.5707963267948966)
+}
+
+// ---- Exact f64 SimplexNoise (Biome.BIOME_INFO_NOISE, seed 2345L) ----
+pub struct SimplexNoise2D {
+    pub p: Vec<i32>,
+    pub xo: f64,
+    pub yo: f64,
+    pub zo: f64,
+}
+
+pub fn SimplexNoise2D.new(seed: u64) -> SimplexNoise2D {
+    let rng = crimson.random.Lcg48Rng.new(seed)
+    let xo = rng.next_double() * 256.0
+    let yo = rng.next_double() * 256.0
+    let zo = rng.next_double() * 256.0
+    let p: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < 256 { p.push(i); i += 1 }
+    let j: i32 = 0
+    while j < 256 {
+        let k = rng.bounded((256 - j).to_u64()).to_i32()
+        let tmp = p[j.to_u64()]
+        p[j.to_u64()] = p[(j + k).to_u64()]
+        p[(j + k).to_u64()] = tmp
+        j += 1
+    }
+    SimplexNoise2D { p: p, xo: xo, yo: yo, zo: zo }
+}
+
+priv fn grad2_dot(g: i32, x: f64, y: f64) -> f64 {
+    let gi = g % 12
+    if gi == 0 { return x + y }
+    if gi == 1 { return -x + y }
+    if gi == 2 { return x - y }
+    if gi == 3 { return -x - y }
+    if gi == 4 { return x }
+    if gi == 5 { return -x }
+    if gi == 6 { return x }
+    if gi == 7 { return -x }
+    if gi == 8 { return y }
+    if gi == 9 { return -y }
+    if gi == 10 { return y }
+    -y
+}
+
+pub fn SimplexNoise2D.get2d(s: SimplexNoise2D, xin: f64, yin: f64) -> f64 {
+    let f2 = 0.5 * (std.f64.sqrt(3.0) - 1.0)
+    let g2 = (3.0 - std.f64.sqrt(3.0)) / 6.0
+    let skew = (xin + yin) * f2
+    let i = std.f64.floor(xin + skew).to_i32()
+    let j = std.f64.floor(yin + skew).to_i32()
+    let t = (i + j).to_f64() * g2
+    let x0 = xin - (i.to_f64() - t)
+    let y0 = yin - (j.to_f64() - t)
+    let i1 = if x0 > y0 { 1 } else { 0 }
+    let j1 = if x0 > y0 { 0 } else { 1 }
+    let x1 = x0 - i1.to_f64() + g2
+    let y1 = y0 - j1.to_f64() + g2
+    let x2 = x0 - 1.0 + 2.0 * g2
+    let y2 = y0 - 1.0 + 2.0 * g2
+    let ii = i & 255
+    let jj = j & 255
+    let gi0 = s.p[((ii + s.p[jj.to_u64()]) & 255).to_u64()] % 12
+    let gi1 = s.p[((ii + i1 + s.p[((jj + j1) & 255).to_u64()]) & 255).to_u64()] % 12
+    let gi2 = s.p[((ii + 1 + s.p[((jj + 1) & 255).to_u64()]) & 255).to_u64()] % 12
+    let n0 = 0.0
+    let t0 = 0.5 - x0 * x0 - y0 * y0
+    if t0 >= 0.0 { let t0s = t0 * t0; n0 = t0s * t0s * grad2_dot(gi0, x0, y0) }
+    let n1 = 0.0
+    let t1 = 0.5 - x1 * x1 - y1 * y1
+    if t1 >= 0.0 { let t1s = t1 * t1; n1 = t1s * t1s * grad2_dot(gi1, x1, y1) }
+    let n2 = 0.0
+    let t2 = 0.5 - x2 * x2 - y2 * y2
+    if t2 >= 0.0 { let t2s = t2 * t2; n2 = t2s * t2s * grad2_dot(gi2, x2, y2) }
+    70.0 * (n0 + n1 + n2)
+}
+
+// ---- Exact MC 26.4.1 BiomeManager Voronoi Zoom over 3x3 chunk grid ----
+@overflow(wrap)
+priv fn next_fiddle(seed: i64, salt: i64) -> i64 {
+    let s = seed * (seed * 6364136223846793005i64 + 1442695040888963407i64)
+    s + salt
+}
+
+@overflow(wrap)
+priv fn get_fiddle(r: i64) -> f64 {
+    let d = ((((r >> 24) % 1024i64) + 1024i64) % 1024i64).to_f64() / 1024.0
+    (d - 0.5) * 0.9
+}
+
+priv fn get_fiddled_distance(zoom_seed: i64, qx: i32, qy: i32, qz: i32, dx: f64, dy: f64, dz: f64) -> f64 {
+    let s = next_fiddle(zoom_seed, qx.to_i64())
+    s = next_fiddle(s, qy.to_i64())
+    s = next_fiddle(s, qz.to_i64())
+    s = next_fiddle(s, qx.to_i64())
+    s = next_fiddle(s, qy.to_i64())
+    s = next_fiddle(s, qz.to_i64())
+    let fx = get_fiddle(s)
+    s = next_fiddle(s, zoom_seed)
+    let fy = get_fiddle(s)
+    s = next_fiddle(s, zoom_seed)
+    let fz = get_fiddle(s)
+    let ax = dx + fx
+    let ay = dy + fy
+    let az = dz + fz
+    ax * ax + ay * ay + az * az
+}
+
+// ---- Region3x3: Exact 3x3 WorldGenRegion ----
+pub struct Region3x3 {
+    pub ccx: i32,
+    pub ccz: i32,
+    pub min_y: i32,
+    pub height: i32,
+    pub sea_level: i32,
+    pub world_seed: i64,
+    pub zoom_seed: i64,
+    // blocks layout matches FeatureOracle dumpGrid:
+    // idx = (((dx * 3 + dz) * 16 + lx) * 16 + lz) * height + (y - min_y)
+    pub blocks: Vec<u16>,
+    // biomes layout matches FeatureOracle dumpBiomes:
+    // idx = (((dx * 3 + dz) * 4 + qx) * 4 + qz) * (height / 4) + (qy - min_y / 4)
+    pub biomes: Vec<u16>,
+    // 6 heightmaps: hm[hm_type * 2304 + (dx * 3 + dz) * 256 + lx * 16 + lz] = first available Y (topY + 1, or min_y)
+    pub hmaps: Vec<i32>,
+    // Lazy priming mask per (chunk 0..8, hm_type 0..5): WORLD_SURFACE(1) & OCEAN_FLOOR(3) are primed on first access!
+    pub hm_primed: Vec<u8>,
+    // Exact WorldGenRegion.getRandom() (used by MossyCarpetBlock.placeAt in SimpleBlockFeature)
+    pub region_rng: crimson.random.XoroshiroRandomSource,
+    // Dirty section mask (9 chunks * 24 sections = 216 bytes) set on every set_block / set_block_raw
+    pub dirty_sec: Vec<u8>,
+}
+
+pub fn Region3x3.from_buffers(
+    ccx: i32, ccz: i32, min_y: i32, height: i32, sea_level: i32, world_seed: i64,
+    move blocks: Vec<u16>, move biomes: Vec<u16>, ft: crimson.feat_tables.FeatTables
+) -> Region3x3 {
+    let hmaps: Vec<i32> = Vec.new()
+    let total_hm: i32 = 6 * 9 * 256
+    for _ in 0..total_hm { hmaps.push(min_y) }
+    let hm_primed: Vec<u8> = Vec.new()
+    for _ in 0..54 { hm_primed.push(0u8) }
+    let root_xoro = crimson.random.XoroshiroRandomSource.new(world_seed.to_u64())
+    let fac1 = root_xoro.fork_positional()
+    let named_r = fac1.named("minecraft:worldgen_region_random")
+    let fac2 = named_r.fork_positional()
+    let reg_rng = fac2.at(ccx << 4, 0, ccz << 4)
+    let dirty_sec: Vec<u8> = Vec.with_capacity(216u64)
+    for _ in 0..216 { dirty_sec.push(0u8) }
+    let reg = Region3x3 {
+        ccx: ccx, ccz: ccz, min_y: min_y, height: height, sea_level: sea_level,
+        world_seed: world_seed, zoom_seed: crimson.wg_biomes.obfuscate_seed(world_seed.to_u64()).to_i64(),
+        blocks: blocks, biomes: biomes, hmaps: hmaps, hm_primed: hm_primed, region_rng: reg_rng,
+        dirty_sec: dirty_sec,
+    }
+    reg.prime_heightmaps(ft)
+    reg
+}
+
+pub fn Region3x3.from_buffers_with_hmaps(
+    ccx: i32, ccz: i32, min_y: i32, height: i32, sea_level: i32, world_seed: i64,
+    move blocks: Vec<u16>, move biomes: Vec<u16>,
+    move pre_hmaps: Vec<i32>, move pre_primed: Vec<u8>,
+    ft: crimson.feat_tables.FeatTables
+) -> Region3x3 {
+    let root_xoro = crimson.random.XoroshiroRandomSource.new(world_seed.to_u64())
+    let fac1 = root_xoro.fork_positional()
+    let named_r = fac1.named("minecraft:worldgen_region_random")
+    let fac2 = named_r.fork_positional()
+    let reg_rng = fac2.at(ccx << 4, 0, ccz << 4)
+    let dirty_sec: Vec<u8> = Vec.with_capacity(216u64)
+    for _ in 0..216 { dirty_sec.push(0u8) }
+    let reg = Region3x3 {
+        ccx: ccx, ccz: ccz, min_y: min_y, height: height, sea_level: sea_level,
+        world_seed: world_seed, zoom_seed: crimson.wg_biomes.obfuscate_seed(world_seed.to_u64()).to_i64(),
+        blocks: blocks, biomes: biomes, hmaps: pre_hmaps, hm_primed: pre_primed, region_rng: reg_rng,
+        dirty_sec: dirty_sec,
+    }
+    let ci: i32 = 0
+    while ci < 9 {
+        let phm: i32 = 0
+        while phm < 6 {
+            if reg.hm_primed[(ci * 6 + phm).to_u64()] == 0u8 { reg.prime_chunk_hm(ft, ci, phm) }
+            phm += 1
+        }
+        ci += 1
+    }
+    reg
+}
+
+priv fn Region3x3.prime_chunk_hm(mut reg: Region3x3, ft: crimson.feat_tables.FeatTables, ci: i32, hm_t: i32) {
+    let min_y = reg.min_y
+    let h = reg.height
+    let lx: i32 = 0
+    while lx < 16 {
+        let lz: i32 = 0
+        while lz < 16 {
+            let col_base = ((ci * 16 + lx) * 16 + lz) * h
+            let hcol = ci * 256 + lx * 16 + lz
+            let found = min_y
+            let yi = h - 1
+            while yi >= 0 {
+                let st = reg.blocks[(col_base + yi).to_u64()]
+                if st != crimson.feat_tables.STATE_AIR && ft.hmap_blocks(st, hm_t) {
+                    found = min_y + yi + 1
+                    break
+                }
+                yi -= 1
+            }
+            reg.hmaps[(hm_t * 2304 + hcol).to_u64()] = found
+            lz += 1
+        }
+        lx += 1
+    }
+    reg.hm_primed[(ci * 6 + hm_t).to_u64()] = 1u8
+}
+
+pub fn Region3x3.prime_heightmaps(mut reg: Region3x3, ft: crimson.feat_tables.FeatTables) {
+    // Match ChunkStatus.TERRAIN / gen3x3: prime WORLD_SURFACE_WG(0), OCEAN_FLOOR_WG(2),
+    // MOTION_BLOCKING(4), MOTION_BLOCKING_NO_LEAVES(5). Leave WORLD_SURFACE(1) & OCEAN_FLOOR(3) lazy!
+    let ci: i32 = 0
+    while ci < 9 {
+        reg.prime_chunk_hm(ft, ci, 0)
+        reg.prime_chunk_hm(ft, ci, 2)
+        reg.prime_chunk_hm(ft, ci, 4)
+        reg.prime_chunk_hm(ft, ci, 5)
+        ci += 1
+    }
+}
+
+pub fn Region3x3.ensure_hm_primed(mut reg: Region3x3, ft: crimson.feat_tables.FeatTables, hm_type: i32, x: i32, z: i32) {
+    let dx = (x >> 4) - reg.ccx + 1
+    let dz = (z >> 4) - reg.ccz + 1
+    if dx < 0 || dx >= 3 || dz < 0 || dz >= 3 { return }
+    let ci = dx * 3 + dz
+    if reg.hm_primed[(ci * 6 + hm_type).to_u64()] == 0u8 {
+        reg.prime_chunk_hm(ft, ci, hm_type)
+    }
+}
+
+pub fn Region3x3.is_outside_build_height(reg: Region3x3, y: i32) -> bool {
+    y < reg.min_y || y >= reg.min_y + reg.height
+}
+
+pub fn Region3x3.ensure_can_write(reg: Region3x3, x: i32, z: i32) -> bool {
+    let dx = (x >> 4) - reg.ccx + 1
+    let dz = (z >> 4) - reg.ccz + 1
+    dx >= 0 && dx < 3 && dz >= 0 && dz < 3
+}
+
+pub fn Region3x3.get_block(reg: Region3x3, x: i32, y: i32, z: i32) -> u16 {
+    if y < reg.min_y || y >= reg.min_y + reg.height { return crimson.feat_tables.STATE_VOID_AIR }
+    let dx = (x >> 4) - reg.ccx + 1
+    let dz = (z >> 4) - reg.ccz + 1
+    if dx < 0 || dx >= 3 || dz < 0 || dz >= 3 { return crimson.feat_tables.STATE_AIR }
+    let idx = ((((dx * 3 + dz) * 16 + (x & 15)) * 16 + (z & 15)) * reg.height + (y - reg.min_y)).to_u64()
+    reg.blocks[idx]
+}
+
+// Raw section write (used by OreFeature BulkSectionAccess: does NOT update heightmaps!)
+pub fn Region3x3.set_block_raw(mut reg: Region3x3, x: i32, y: i32, z: i32, st: u16) -> bool {
+    if y < reg.min_y || y >= reg.min_y + reg.height { return false }
+    let dx = (x >> 4) - reg.ccx + 1
+    let dz = (z >> 4) - reg.ccz + 1
+    if dx < 0 || dx >= 3 || dz < 0 || dz >= 3 { return false }
+    let ci = dx * 3 + dz
+    let yi = y - reg.min_y
+    let idx = (((ci * 16 + (x & 15)) * 16 + (z & 15)) * reg.height + yi).to_u64()
+    if reg.blocks[idx] != st {
+        reg.blocks[idx] = st
+        reg.dirty_sec[(ci * 24 + (yi >> 4)).to_u64()] = 1u8
+    }
+    true
+}
+
+// Full ProtoChunk.setBlockState (updates all 6 heightmaps!)
+pub fn Region3x3.set_block(mut reg: Region3x3, ft: crimson.feat_tables.FeatTables, x: i32, y: i32, z: i32, st: u16) -> bool {
+    if y < reg.min_y || y >= reg.min_y + reg.height { return false }
+    let dx = (x >> 4) - reg.ccx + 1
+    let dz = (z >> 4) - reg.ccz + 1
+    if dx < 0 || dx >= 3 || dz < 0 || dz >= 3 { return false }
+    let ci = dx * 3 + dz
+    let lx = x & 15
+    let lz = z & 15
+    let col_base = ((ci * 16 + lx) * 16 + lz) * reg.height
+    let yi = y - reg.min_y
+    let bidx = (col_base + yi).to_u64()
+    if reg.blocks[bidx] != st {
+        reg.blocks[bidx] = st
+        reg.dirty_sec[(ci * 24 + (yi >> 4)).to_u64()] = 1u8
+    }
+
+    // Exact MC 26.4.1 ChunkStatus.TERRAIN.heightmapsAfter() == FINAL_HEIGHTMAPS = {1: WORLD_SURFACE,
+    // 3: OCEAN_FLOOR, 4: MOTION_BLOCKING, 5: MOTION_BLOCKING_NO_LEAVES}. WORLD_SURFACE_WG (0) and
+    // OCEAN_FLOOR_WG (2) are frozen at TERRAIN completion and NEVER updated during FEATURES!
+    let hcol = ci * 256 + lx * 16 + lz
+    let hm_t: i32 = 0
+    while hm_t < 6 {
+        if hm_t == 0 || hm_t == 2 {
+            hm_t += 1
+            continue
+        }
+        let hidx = (hm_t * 2304 + hcol).to_u64()
+        let cur = reg.hmaps[hidx]
+        if y >= cur - 2 {
+            if ft.hmap_blocks(st, hm_t) {
+                if y >= cur {
+                    reg.hmaps[hidx] = y + 1
+                }
+            } else if cur - 1 == y {
+                let ny = yi - 1
+                let found = reg.min_y
+                while ny >= 0 {
+                    if ft.hmap_blocks(reg.blocks[(col_base + ny).to_u64()], hm_t) {
+                        found = reg.min_y + ny + 1
+                        break
+                    }
+                    ny -= 1
+                }
+                reg.hmaps[hidx] = found
+            }
+        }
+        hm_t += 1
+    }
+    true
+}
+
+pub fn Region3x3.get_height(reg: Region3x3, hm_type: i32, x: i32, z: i32) -> i32 {
+    let dx = (x >> 4) - reg.ccx + 1
+    let dz = (z >> 4) - reg.ccz + 1
+    if dx < 0 || dx >= 3 || dz < 0 || dz >= 3 { return reg.min_y }
+    let hcol = (dx * 3 + dz) * 256 + (x & 15) * 16 + (z & 15)
+    reg.hmaps[(hm_type * 2304 + hcol).to_u64()]
+}
+
+pub fn Region3x3.any_height_matches(
+    reg: Region3x3, hm_type: i32, min_x: i32, min_z: i32, max_x: i32, max_z: i32, req_min_y: i32, req_max_y: i32
+) -> bool {
+    let cz0 = min_z >> 4
+    let cz1 = max_z >> 4
+    let cx0 = min_x >> 4
+    let cx1 = max_x >> 4
+    let cz = cz0
+    while cz <= cz1 {
+        let z_from = if min_z > (cz << 4) { min_z } else { cz << 4 }
+        let z_to = if max_z < ((cz << 4) + 15) { max_z } else { (cz << 4) + 15 }
+        let cx = cx0
+        while cx <= cx1 {
+            let x_from = if min_x > (cx << 4) { min_x } else { cx << 4 }
+            let x_to = if max_x < ((cx << 4) + 15) { max_x } else { (cx << 4) + 15 }
+            let x = x_from
+            while x <= x_to {
+                let z = z_from
+                while z <= z_to {
+                    let h = reg.get_height(hm_type, x, z)
+                    if h >= req_min_y && h <= req_max_y { return true }
+                    z += 1
+                }
+                x += 1
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+    false
+}
+
+pub fn Region3x3.get_noise_biome(reg: Region3x3, qx: i32, qy: i32, qz: i32) -> u16 {
+    let cx = qx >> 2
+    let cz = qz >> 2
+    let dx = cx - reg.ccx + 1
+    let dz = cz - reg.ccz + 1
+    if dx < 0 { dx = 0 } else if dx > 2 { dx = 2 }
+    if dz < 0 { dz = 0 } else if dz > 2 { dz = 2 }
+    let qh = reg.height >> 2
+    let qyi = qy - (reg.min_y >> 2)
+    if qyi < 0 { qyi = 0 } else if qyi >= qh { qyi = qh - 1 }
+    let idx = ((((dx * 3 + dz) * 4 + (qx & 3)) * 4 + (qz & 3)) * qh + qyi).to_u64()
+    reg.biomes[idx]
+}
+
+pub fn Region3x3.get_biome(reg: Region3x3, bx: i32, by: i32, bz: i32) -> u16 {
+    let sx = bx - 2
+    let sy = by - 2
+    let sz = bz - 2
+    let qx0 = sx >> 2
+    let qy0 = sy >> 2
+    let qz0 = sz >> 2
+    let fx = (sx & 3).to_f64() / 4.0
+    let fy = (sy & 3).to_f64() / 4.0
+    let fz = (sz & 3).to_f64() / 4.0
+    let best_i = 0
+    let best_d = 1e30
+    let i: i32 = 0
+    while i < 8 {
+        let bx0 = (i & 4) == 0
+        let by0 = (i & 2) == 0
+        let bz0 = (i & 1) == 0
+        let cx = if bx0 { qx0 } else { qx0 + 1 }
+        let cy = if by0 { qy0 } else { qy0 + 1 }
+        let cz = if bz0 { qz0 } else { qz0 + 1 }
+        let dx = if bx0 { fx } else { fx - 1.0 }
+        let dy = if by0 { fy } else { fy - 1.0 }
+        let dz = if bz0 { fz } else { fz - 1.0 }
+        let d = get_fiddled_distance(reg.zoom_seed, cx, cy, cz, dx, dy, dz)
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+        i += 1
+    }
+    let rx = if (best_i & 4) == 0 { qx0 } else { qx0 + 1 }
+    let ry = if (best_i & 2) == 0 { qy0 } else { qy0 + 1 }
+    let rz = if (best_i & 1) == 0 { qz0 } else { qz0 + 1 }
+    reg.get_noise_biome(rx, ry, rz)
+}
+
+// Collect unique biomes present in the 3x3 chunk grid (exact ProtoChunk.collectBiomesInPalette)
+pub fn Region3x3.collect_possible_biomes(reg: Region3x3) -> Vec<u16> {
+    let seen: Vec<u8> = Vec.new()
+    for _ in 0..128 { seen.push(0u8) }
+    let out: Vec<u16> = Vec.new()
+    let n = reg.biomes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = reg.biomes[i]
+        let bu = b.to_u64()
+        if bu < 128u64 && seen[bu] == 0u8 {
+            seen[bu] = 1u8
+            out.push(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---- Context bundling immutable tables + noises ----
+pub struct FeatCtx {
+    pub ft: crimson.feat_tables.FeatTables,
+    pub bt: crimson.wg_biomes.BiomeTables,
+    pub mth: MthSin,
+    pub biome_info_noise: SimplexNoise2D,
+}
+
+pub fn FeatCtx.new(move ft: crimson.feat_tables.FeatTables, move bt: crimson.wg_biomes.BiomeTables) -> FeatCtx {
+    FeatCtx {
+        ft: ft,
+        bt: bt,
+        mth: MthSin.new(),
+        biome_info_noise: SimplexNoise2D.new(2345u64),
+    }
+}
+
+// ---- Bit reinterprets ----
+pub fn bits_to_f32(bits: i32) -> f32 {
+    f32.from_bits(bits.to_u32())
+}
+
+pub fn words_to_f64(lo: i32, hi: i32) -> f64 {
+    let u = lo.to_u32().to_u64() | (hi.to_u32().to_u64() << 32)
+    f64.from_bits(u)
+}
+
+// ---- VerticalAnchor resolver ----
+pub fn resolve_anchor(reg: Region3x3, kind: i32, val: i32) -> i32 {
+    if kind == 0 { return val }
+    if kind == 1 { return reg.min_y + val }
+    if kind == 3 { return reg.sea_level + val }
+    // below_top: maxY - val = (min_y + height - 1) - val
+    (reg.min_y + reg.height - 1) - val
+}
+
+// ---- IntProvider Evaluator (all 7 types) ----
+pub fn sample_int(ft: crimson.feat_tables.FeatTables, id: i32, mut rng: WorldgenRng) -> i32 {
+    let base = (id * 4).to_u64()
+    let kind = ft.int_provs[base]
+    let a = ft.int_provs[base + 1u64]
+    let b = ft.int_provs[base + 2u64]
+    let c = ft.int_provs[base + 3u64]
+    if kind == 0 { return a }
+    if kind == 1 { return rng.mth_between_inc(a, b) }
+    if kind == 2 {
+        let r1 = rng.bounded(b - a + 1)
+        return a + rng.bounded(r1 + 1)
+    }
+    if kind == 3 {
+        if c == 0 && b == -a {
+            return rng.bounded(b + 1) - rng.bounded(b + 1)
+        }
+        let range = b - a
+        if c == range { return rng.mth_between_inc(a, b) }
+        let ps = (range - c) / 2
+        let pe = range - ps
+        return a + rng.mth_between_inc(0, pe) + rng.mth_between_inc(0, ps)
+    }
+    if kind == 4 {
+        let v = sample_int(ft, a, mut rng)
+        if v < b { return b }
+        if v > c { return c }
+        return v
+    }
+    if kind == 5 {
+        let p = a.to_u64()
+        let mean = bits_to_f32(ft.pool[p])
+        let dev = bits_to_f32(ft.pool[p + 1u64])
+        let mn = ft.pool[p + 2u64].to_f32()
+        let mx = ft.pool[p + 3u64].to_f32()
+        let g = mean + rng.next_gaussian().to_f32() * dev
+        let clamped = if g < mn { mn } else if g > mx { mx } else { g }
+        return clamped.to_i32()
+    }
+    // kind == 6: WeightedList
+    let sel = rng.bounded(c)
+    let i = 0
+    while i < b {
+        let w = ft.pool[(a + i * 2).to_u64()]
+        sel -= w
+        if sel < 0 {
+            let child = ft.pool[(a + i * 2 + 1).to_u64()]
+            return sample_int(ft, child, mut rng)
+        }
+        i += 1
+    }
+    0
+}
+
+// ---- HeightProvider Evaluator (all 6 types) ----
+pub fn sample_height(ft: crimson.feat_tables.FeatTables, reg: Region3x3, id: i32, mut rng: WorldgenRng) -> i32 {
+    let base = (id * 6).to_u64()
+    let kind = ft.height_provs[base]
+    let mk = ft.height_provs[base + 1u64]
+    let mv = ft.height_provs[base + 2u64]
+    let xk = ft.height_provs[base + 3u64]
+    let xv = ft.height_provs[base + 4u64]
+    let ex = ft.height_provs[base + 5u64]
+    if kind == 0 { return resolve_anchor(reg, mk, mv) }
+    if kind == 5 {
+        // WeightedList: mv=pool_off, xv=count, ex=total_weight
+        let sel = rng.bounded(ex)
+        let i = 0
+        while i < xv {
+            let w = ft.pool[(mv + i * 2).to_u64()]
+            sel -= w
+            if sel < 0 {
+                let child = ft.pool[(mv + i * 2 + 1).to_u64()]
+                return sample_height(ft, reg, child, mut rng)
+            }
+            i += 1
+        }
+        return reg.min_y
+    }
+    let mn = resolve_anchor(reg, mk, mv)
+    let mx = resolve_anchor(reg, xk, xv)
+    if kind == 1 {
+        if mn > mx { return mn }
+        return rng.mth_between_inc(mn, mx)
+    }
+    if kind == 2 {
+        if mn > mx { return mn }
+        let range = mx - mn
+        if ex >= range { return rng.mth_between_inc(mn, mx) }
+        let ps = (range - ex) / 2
+        let pe = range - ps
+        return mn + rng.mth_between_inc(0, pe) + rng.mth_between_inc(0, ps)
+    }
+    if kind == 3 {
+        if mx - mn - ex + 1 <= 0 { return mn }
+        let limit = rng.bounded(mx - mn - ex + 1)
+        return rng.bounded(limit + ex) + mn
+    }
+    // kind == 4: VeryBiasedToBottom
+    if mx - mn - ex + 1 <= 0 { return mn }
+    let upper = rng.mth_next_int(mn + ex, mx)
+    let biased = rng.mth_next_int(mn, upper - 1)
+    rng.mth_next_int(mn, biased - 1 + ex)
+}
+
+// ---- RuleTest Evaluator (all 9 types) ----
+pub fn test_rule(ft: crimson.feat_tables.FeatTables, id: i32, st: u16, y: i32, mut rng: WorldgenRng) -> bool {
+    let base = (id * 4).to_u64()
+    let kind = ft.rule_tests[base]
+    let a = ft.rule_tests[base + 1u64]
+    let b = ft.rule_tests[base + 2u64]
+    if kind == 0 { return true }
+    if kind == 1 { return ft.state_block_id[st.to_u64()].to_i32() == a }
+    if kind == 2 { return st.to_i32() == a }
+    if kind == 3 { return ft.has_tag(st, a) }
+    if kind == 4 { return y >= a && y <= b }
+    if kind == 5 {
+        let i = 0
+        while i < b {
+            if !test_rule(ft, ft.pool[(a + i).to_u64()], st, y, mut rng) { return false }
+            i += 1
+        }
+        return true
+    }
+    if kind == 6 {
+        let i = 0
+        while i < b {
+            if test_rule(ft, ft.pool[(a + i).to_u64()], st, y, mut rng) { return true }
+            i += 1
+        }
+        return false
+    }
+    if kind == 7 {
+        return ft.state_block_id[st.to_u64()].to_i32() == a && rng.next_float() < bits_to_f32(b)
+    }
+    if kind == 8 {
+        return st.to_i32() == a && rng.next_float() < bits_to_f32(b)
+    }
+    false
+}
+
+// ---- BlockPredicate Evaluator (all 15 types) ----
+pub fn test_pred(ft: crimson.feat_tables.FeatTables, reg: Region3x3, id: i32, x: i32, y: i32, z: i32) -> bool {
+    let base = (id * 5).to_u64()
+    let kind = ft.preds[base]
+    let a = ft.preds[base + 1u64]
+    let b = ft.preds[base + 2u64]
+    let c = ft.preds[base + 3u64]
+    let d = ft.preds[base + 4u64]
+    if kind == 0 { return true }
+    if kind == 1 {
+        let st = reg.get_block(x + a, y + b, z + c)
+        return ft.has_tag(st, d)
+    }
+    if kind == 2 {
+        let st = reg.get_block(x + a, y + b, z + c)
+        let bid = ft.state_block_id[st.to_u64()].to_i32()
+        let cnt = ft.pool[d.to_u64()]
+        let i = 0
+        while i < cnt {
+            if ft.pool[(d + 1 + i).to_u64()] == bid { return true }
+            i += 1
+        }
+        return false
+    }
+    if kind == 3 {
+        let st = reg.get_block(x + a, y + b, z + c)
+        return ft.is_fluid_mask(st, d)
+    }
+    if kind == 4 {
+        let i = 0
+        while i < b {
+            if !test_pred(ft, reg, ft.pool[(a + i).to_u64()], x, y, z) { return false }
+            i += 1
+        }
+        return true
+    }
+    if kind == 5 {
+        let i = 0
+        while i < b {
+            if test_pred(ft, reg, ft.pool[(a + i).to_u64()], x, y, z) { return true }
+            i += 1
+        }
+        return false
+    }
+    if kind == 6 { return !test_pred(ft, reg, a, x, y, z) }
+    if kind == 7 { return ft.is_solid(reg.get_block(x + a, y + b, z + c)) }
+    if kind == 8 { return ft.is_replaceable(reg.get_block(x + a, y + b, z + c)) }
+    if kind == 9 { return ft.is_sturdy(reg.get_block(x + a, y + b, z + c), d) }
+    if kind == 10 { return !reg.is_outside_build_height(y + b) }
+    if kind == 11 { return y < reg.get_height(a, x, z) }
+    if kind == 12 {
+        let mn = resolve_anchor(reg, a, b)
+        let mx = resolve_anchor(reg, c, d)
+        return y >= mn && y <= mx
+    }
+    if kind == 13 {
+        // WouldSurvive
+        return can_survive(ft, reg, d.to_u16(), x + a, y + b, z + c)
+    }
+    if kind == 14 {
+        let p = a.to_u64()
+        let x0 = ft.pool[p]; let y0 = ft.pool[p + 1u64]; let z0 = ft.pool[p + 2u64]
+        let x1 = ft.pool[p + 3u64]; let y1 = ft.pool[p + 4u64]; let z1 = ft.pool[p + 5u64]
+        let cp = ft.pool[p + 6u64]
+        let ox = x0
+        while ox <= x1 {
+            let oz = z0
+            while oz <= z1 {
+                let oy = y0
+                while oy <= y1 {
+                    if !test_pred(ft, reg, cp, x + ox, y + oy, z + oz) { return false }
+                    oy += 1
+                }
+                oz += 1
+            }
+            ox += 1
+        }
+        return true
+    }
+    false
+}
+
+pub fn sample_float(ft: crimson.feat_tables.FeatTables, id: i32, mut rng: WorldgenRng) -> f32 {
+    let base = (id * 5).to_u64()
+    let kind = ft.float_provs[base]
+    let a = bits_to_f32(ft.float_provs[base + 1u64])
+    if kind == 0 { return a }
+    let b = bits_to_f32(ft.float_provs[base + 2u64])
+    if kind == 1 {
+        return rng.next_float() * (b - a) + a
+    }
+    let c = bits_to_f32(ft.float_provs[base + 3u64])
+    if kind == 2 {
+        // ClampedNormalFloat(mean=a, deviation=b, min=c, max=d)
+        let d = bits_to_f32(ft.float_provs[base + 4u64])
+        let v = a + rng.next_gaussian().to_f32() * b
+        if v < c { return c }
+        if v > d { return d }
+        return v
+    }
+    // kind == 3: TrapezoidFloat(min=a, max=b, plateau=c)
+    let range = b - a
+    let p_start = (range - c) / 2.0f32
+    let p_end = range - p_start
+    a + rng.next_float() * p_end + rng.next_float() * p_start
+}
+
+// ---- Exact MC 26.4.1 BlockState.canSurvive for Worldgen Features ----
+pub fn can_survive(ft: crimson.feat_tables.FeatTables, reg: Region3x3, st: u16, x: i32, y: i32, z: i32) -> bool {
+    let bid = ft.state_block_id[st.to_u64()].to_i32()
+    let below = reg.get_block(x, y - 1, z)
+    let below_bid = ft.state_block_id[below.to_u64()].to_i32()
+
+    if bid == crimson.feat_tables.BLOCK_SNOW.to_i32() {
+        return ft.can_survive_snow(below)
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_SEAGRASS] {
+        return ft.is_sturdy(below, 1) && below_bid != ft.pool[crimson.feat_tables.C_BLK_MAGMA_BLOCK]
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_TALL_SEAGRASS] {
+        let cur = reg.get_block(x, y, z)
+        return ft.is_sturdy(below, 1) && below_bid != ft.pool[crimson.feat_tables.C_BLK_MAGMA_BLOCK] && ft.is_water_source_fluid(cur)
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_SPORE_BLOSSOM] {
+        let above = reg.get_block(x, y + 1, z)
+        return ft.is_sturdy(above, 0) && !ft.is_water_fluid(reg.get_block(x, y, z))
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_FIRE] {
+        return ft.is_sturdy(below, 1)
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_SOUL_FIRE] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SOUL_FIRE_BASE])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_BROWN_MUSHROOM] || bid == ft.pool[crimson.feat_tables.C_BLK_RED_MUSHROOM] {
+        return ft.is_sturdy(below, 1)
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_SUGAR_CANE] {
+        if below_bid == bid { return true }
+        if ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_SUGAR_CANE]) {
+            let tag_adj = ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_SUGAR_CANE_ADJ]
+            let n1 = reg.get_block(x, y - 1, z - 1)
+            if ft.is_water_fluid(n1) || ft.has_tag(n1, tag_adj) { return true }
+            let n2 = reg.get_block(x, y - 1, z + 1)
+            if ft.is_water_fluid(n2) || ft.has_tag(n2, tag_adj) { return true }
+            let n3 = reg.get_block(x - 1, y - 1, z)
+            if ft.is_water_fluid(n3) || ft.has_tag(n3, tag_adj) { return true }
+            let n4 = reg.get_block(x + 1, y - 1, z)
+            if ft.is_water_fluid(n4) || ft.has_tag(n4, tag_adj) { return true }
+        }
+        return false
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_CACTUS] {
+        let h1 = reg.get_block(x, y, z - 1)
+        if ft.is_solid(h1) || (ft.state_flags[h1.to_u64()] & crimson.feat_tables.FLAG_FLUID_LAVA) != 0u32 { return false }
+        let h2 = reg.get_block(x, y, z + 1)
+        if ft.is_solid(h2) || (ft.state_flags[h2.to_u64()] & crimson.feat_tables.FLAG_FLUID_LAVA) != 0u32 { return false }
+        let h3 = reg.get_block(x - 1, y, z)
+        if ft.is_solid(h3) || (ft.state_flags[h3.to_u64()] & crimson.feat_tables.FLAG_FLUID_LAVA) != 0u32 { return false }
+        let h4 = reg.get_block(x + 1, y, z)
+        if ft.is_solid(h4) || (ft.state_flags[h4.to_u64()] & crimson.feat_tables.FLAG_FLUID_LAVA) != 0u32 { return false }
+        let above = reg.get_block(x, y + 1, z)
+        if (ft.state_extra[above.to_u64()] & crimson.feat_tables.EFLAG_LIQUID_BLOCK) != 0u32 { return false }
+        return below_bid == bid || ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_CACTUS])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_LILY_PAD] {
+        let cur = reg.get_block(x, y, z)
+        let cur_empty_fl = (ft.state_flags[cur.to_u64()] & crimson.feat_tables.FLAG_FLUID_NONEMPTY) == 0u32
+        return cur_empty_fl && (ft.is_water_fluid(below) || ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_LILY_PAD]))
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_DEAD_BUSH]
+        || bid == ft.pool[crimson.feat_tables.C_BLK_SHORT_DRY_GRASS]
+        || bid == ft.pool[crimson.feat_tables.C_BLK_TALL_DRY_GRASS]
+    {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_DRY_VEG])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_CRIMSON_ROOTS] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_CRIMSON_ROOTS])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_WARPED_ROOTS] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_WARPED_ROOTS])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_NETHER_SPROUTS] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_NETHER_SPROUTS])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_CRIMSON_FUNGUS] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_CRIMSON_FUNGUS])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_WARPED_FUNGUS] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_WARPED_FUNGUS])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_AZALEA] || bid == ft.pool[crimson.feat_tables.C_BLK_FLOWERING_AZALEA] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_AZALEA])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_SMALL_DRIPLEAF] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_SMALL_DRIPLEAF])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_BIG_DRIPLEAF] || bid == ft.pool[crimson.feat_tables.C_BLK_BIG_DRIPLEAF_STEM] {
+        return below_bid == ft.pool[crimson.feat_tables.C_BLK_BIG_DRIPLEAF]
+            || below_bid == ft.pool[crimson.feat_tables.C_BLK_BIG_DRIPLEAF_STEM]
+            || ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_BIG_DRIPLEAF])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_MANGROVE_PROPAGULE] {
+        return ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_MANGROVE_PROP])
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_HANGING_ROOTS] {
+        return ft.is_sturdy(reg.get_block(x, y + 1, z), 0)
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_TORCH] {
+        return ft.is_sturdy(below, 1)
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_SEA_PICKLE] {
+        return ft.is_sturdy(below, 1) || ft.is_solid(below)
+    }
+    if ft.has_tag(st, ft.pool[crimson.feat_tables.C_TAG_CORALS]) {
+        return ft.is_sturdy(below, 1)
+    }
+    if ft.has_tag(st, ft.pool[crimson.feat_tables.C_TAG_WALL_CORALS]) {
+        let fdir = ((ft.state_extra[st.to_u64()] >> 25) & 7u32).to_i32() - 1
+        if fdir < 0 { return false }
+        let opp = crimson.feat_trees.dir_opp(fdir)
+        let rx = x + crimson.feat_trees.dir_dx(opp)
+        let ry = y + crimson.feat_trees.dir_dy(opp)
+        let rz = z + crimson.feat_trees.dir_dz(opp)
+        return ft.is_sturdy(reg.get_block(rx, ry, rz), fdir)
+    }
+    if ft.is_mossy_carpet(st) {
+        let mc_code = ft.state_mc_code[st.to_u64()].to_i32()
+        if mc_code >= 81 {
+            // BASE = true
+            return !ft.is_air(below)
+        }
+        // BASE = false: below must be pale_moss_carpet with BASE = true
+        let b_code = ft.state_mc_code[below.to_u64()].to_i32()
+        return b_code != 255 && b_code >= 81
+    }
+    if ft.is_air(st) || ft.is_solid(st) || (ft.state_extra[st.to_u64()] & crimson.feat_tables.EFLAG_LIQUID_BLOCK) != 0u32 {
+        return true
+    }
+    if bid == ft.pool[crimson.feat_tables.C_BLK_VINE]
+        || bid == ft.pool[crimson.feat_tables.C_BLK_GLOW_LICHEN]
+        || bid == ft.pool[crimson.feat_tables.C_BLK_SCULK_VEIN]
+        || bid == ft.pool[crimson.feat_tables.C_BLK_RESIN_CLUMP]
+    {
+        return true
+    }
+    // General VegetationBlock / DoublePlantBlock / Sapling / Flower / TallGrass / LeafLitter / PinkPetals
+    ft.has_tag(below, ft.pool[crimson.feat_tables.C_TAG_SUPPORTS_VEG])
+}
+
+// ---- BlockStateProvider Evaluator (returns i32: state_id or -1 for null optional) ----
+pub fn sample_state_opt(ft: crimson.feat_tables.FeatTables, reg: Region3x3, id: i32, x: i32, y: i32, z: i32, mut rng: WorldgenRng) -> i32 {
+    let base = (id * 4).to_u64()
+    let kind = ft.state_provs[base]
+    let a = ft.state_provs[base + 1u64]
+    let b = ft.state_provs[base + 2u64]
+    let c = ft.state_provs[base + 3u64]
+    if kind == 0 { return a }
+    if kind == 1 {
+        let sel = rng.bounded(c)
+        let i = 0
+        while i < b {
+            let w = ft.pool[(a + i * 2).to_u64()]
+            sel -= w
+            if sel < 0 {
+                let child = ft.pool[(a + i * 2 + 1).to_u64()]
+                return sample_state_opt(ft, reg, child, x, y, z, mut rng)
+            }
+            i += 1
+        }
+        return -1
+    }
+    if kind == 2 {
+        // RotatedBlockProvider (MC 26.4.1):
+        // Direction dir = optional_dir.orElseGet(() -> Direction.getRandom(random));
+        // state.trySetValue(AXIS, dir.getAxis()).trySetValue(FACING, dir).trySetValue(HORIZONTAL_FACING, dir)
+        let dir = if b >= 0 { b } else { rng.bounded(6) }
+        let inner = sample_state_opt(ft, reg, a, x, y, z, mut rng)
+        if inner < 0 { return -1 }
+        let num_bases = ft.pool[c.to_u64()]
+        let bi: i32 = 0
+        while bi < num_bases {
+            let off = c + 1 + bi * 7
+            if ft.pool[off.to_u64()] == inner {
+                return ft.pool[(off + 1 + dir).to_u64()]
+            }
+            bi += 1
+        }
+        return inner
+    }
+    if kind == 3 {
+        // RuleBasedStateProvider: a=fallback_or_neg1, b=rules_off, c=num_rules
+        let i = 0
+        while i < c {
+            let pr = ft.pool[(b + i * 2).to_u64()]
+            if test_pred(ft, reg, pr, x, y, z) {
+                let th = ft.pool[(b + i * 2 + 1).to_u64()]
+                let res = sample_state_opt(ft, reg, th, x, y, z, mut rng)
+                if res >= 0 { return res }
+            }
+            i += 1
+        }
+        if a < 0 { return -1 }
+        return sample_state_opt(ft, reg, a, x, y, z, mut rng)
+    }
+    if kind == 4 {
+        // RandomizedIntStateProvider v2:
+        // pool[c] = [min_v, cnt_v, num_bases, (base_sid, s_for_min..s_for_max)...]
+        let src_st = sample_state_opt(ft, reg, a, x, y, z, mut rng)
+        if src_st < 0 { return -1 }
+        let v = sample_int(ft, b, mut rng)
+        let min_v = ft.pool[c.to_u64()]
+        let cnt_v = ft.pool[(c + 1).to_u64()]
+        let num_bases = ft.pool[(c + 2).to_u64()]
+        let idx = v - min_v
+        if idx >= 0 && idx < cnt_v {
+            let stride = 1 + cnt_v
+            let bi: i32 = 0
+            while bi < num_bases {
+                let off = c + 3 + bi * stride
+                if ft.pool[off.to_u64()] == src_st {
+                    return ft.pool[(off + 1 + idx).to_u64()]
+                }
+                bi += 1
+            }
+        }
+        return src_st
+    }
+    if kind == 5 {
+        if b <= 0 { return -1 }
+        let idx = rng.bounded(b)
+        return ft.pool[(a + idx).to_u64()]
+    }
+    if kind == 6 {
+        // NoiseProvider: a=noise_idx, b=f32_bits(scale), c=pool([n_states, s0..])
+        let scale = bits_to_f32(b).to_f64()
+        let nv = ft.noise_stacks[a.to_u64()].get(x.to_f64() * scale, y.to_f64() * scale, z.to_f64() * scale)
+        let pv = (1.0f32 + nv) / 2.0f32
+        if pv < 0.0f32 { pv = 0.0f32 } else if pv > 0.9999f32 { pv = 0.9999f32 }
+        let cnt = ft.pool[c.to_u64()]
+        let idx = (pv * cnt.to_f32()).to_i32()
+        return ft.pool[(c + 1 + idx).to_u64()]
+    }
+    if kind == 7 {
+        // DualNoiseProvider: a=noise_idx, b=slow_noise_idx, c=pool([f32(scale), f32(slow_scale), vmin, vmax, n_states, s0..])
+        let scale = bits_to_f32(ft.pool[c.to_u64()]).to_f64()
+        let slow_scale = bits_to_f32(ft.pool[(c + 1).to_u64()]).to_f64()
+        let vmin = ft.pool[(c + 2).to_u64()]
+        let vmax = ft.pool[(c + 3).to_u64()]
+        let cnt = ft.pool[(c + 4).to_u64()]
+        let vn = ft.noise_stacks[b.to_u64()].get(x.to_f64() * slow_scale, y.to_f64() * slow_scale, z.to_f64() * slow_scale).to_f64()
+        let t = (vn + 1.0) / 2.0
+        if t < 0.0 { t = 0.0 } else if t > 1.0 { t = 1.0 }
+        let local_var = (vmin.to_f64() + t * ((vmax + 1) - vmin).to_f64()).to_i32()
+        if local_var <= 0 { return -1 }
+        let poss: Vec<i32> = Vec.new()
+        let i: i32 = 0
+        while i < local_var {
+            let sx = (x + i * 54545).to_f64() * slow_scale
+            let sy = y.to_f64() * slow_scale
+            let sz = (z + i * 34234).to_f64() * slow_scale
+            let sv = ft.noise_stacks[b.to_u64()].get(sx, sy, sz)
+            let pv = (1.0f32 + sv) / 2.0f32
+            if pv < 0.0f32 { pv = 0.0f32 } else if pv > 0.9999f32 { pv = 0.9999f32 }
+            let idx = (pv * cnt.to_f32()).to_i32()
+            poss.push(ft.pool[(c + 5 + idx).to_u64()])
+            i += 1
+        }
+        let nv = ft.noise_stacks[a.to_u64()].get(x.to_f64() * scale, y.to_f64() * scale, z.to_f64() * scale)
+        let pv2 = (1.0f32 + nv) / 2.0f32
+        if pv2 < 0.0f32 { pv2 = 0.0f32 } else if pv2 > 0.9999f32 { pv2 = 0.9999f32 }
+        let idx2 = (pv2 * local_var.to_f32()).to_i32()
+        return poss[idx2.to_u64()]
+    }
+    if kind == 8 {
+        // NoiseThresholdProvider: a=noise_idx, b=f32(scale), c=pool([f32(thresh), f32(high_ch), def_st, n_low, low..., n_high, high...])
+        let scale = bits_to_f32(b).to_f64()
+        let thresh = bits_to_f32(ft.pool[c.to_u64()]).to_f64()
+        let high_ch = bits_to_f32(ft.pool[(c + 1).to_u64()])
+        let def_st = ft.pool[(c + 2).to_u64()]
+        let n_low = ft.pool[(c + 3).to_u64()]
+        let nv = ft.noise_stacks[a.to_u64()].get(x.to_f64() * scale, y.to_f64() * scale, z.to_f64() * scale).to_f64()
+        if nv < thresh {
+            return ft.pool[(c + 4 + rng.bounded(n_low)).to_u64()]
+        }
+        if rng.next_float() < high_ch {
+            let n_high = ft.pool[(c + 4 + n_low).to_u64()]
+            return ft.pool[(c + 5 + n_low + rng.bounded(n_high)).to_u64()]
+        }
+        return def_st
+    }
+    -1
+}
+
+// ---- Helper for CountOnEveryLayerPlacement ----
+priv fn is_layer_empty(ft: crimson.feat_tables.FeatTables, st: u16) -> bool {
+    if ft.is_air(st) { return true }
+    let bid = ft.state_block_id[st.to_u64()]
+    bid == crimson.feat_tables.BLOCK_WATER || bid == crimson.feat_tables.BLOCK_LAVA
+}
+
+priv fn find_on_ground_y(ft: crimson.feat_tables.FeatTables, reg: Region3x3, x: i32, y_start: i32, z: i32, layer_target: i32) -> i32 {
+    let cur_layer = 0
+    let cur_blk = reg.get_block(x, y_start, z)
+    let y = y_start
+    while y >= reg.min_y + 1 {
+        let below = reg.get_block(x, y - 1, z)
+        if !is_layer_empty(ft, below) && is_layer_empty(ft, cur_blk) && ft.state_block_id[below.to_u64()] != crimson.feat_tables.BLOCK_BEDROCK {
+            if cur_layer == layer_target { return y }
+            cur_layer += 1
+        }
+        cur_blk = below
+        y -= 1
+    }
+    2147483647
+}
+
+// ---- Apply a single PlacementModifier, appending output (x, y, z) triples ----
+pub fn apply_modifier(
+    ctx: FeatCtx, mut reg: Region3x3, top_placed: i32,
+    mod_id: i32, ox: i32, oy: i32, oz: i32,
+    mut rng: WorldgenRng,
+    mut out_x: Vec<i32>, mut out_y: Vec<i32>, mut out_z: Vec<i32>
+) {
+    let ft = ctx.ft
+    let base = (mod_id * 5).to_u64()
+    let kind = ft.mods[base]
+    let a = ft.mods[base + 1u64]
+    let b = ft.mods[base + 2u64]
+    let c = ft.mods[base + 3u64]
+    let d = ft.mods[base + 4u64]
+
+    if kind == 0 {
+        // BiomeFilter
+        let bid = reg.get_biome(ox, oy, oz)
+        if ft.biome_has_placed(bid, top_placed) {
+            out_x.push(ox); out_y.push(oy); out_z.push(oz)
+        }
+        return
+    }
+    if kind == 1 {
+        // InSquarePlacement
+        let nx = rng.bounded(16) + ox
+        let nz = rng.bounded(16) + oz
+        out_x.push(nx); out_y.push(oy); out_z.push(nz)
+        return
+    }
+    if kind == 2 {
+        // CountPlacement
+        let cnt = sample_int(ft, a, mut rng)
+        let i = 0
+        while i < cnt { out_x.push(ox); out_y.push(oy); out_z.push(oz); i += 1 }
+        return
+    }
+    if kind == 3 {
+        // RarityFilter
+        if rng.next_float() < (1.0f32 / a.to_f32()) {
+            out_x.push(ox); out_y.push(oy); out_z.push(oz)
+        }
+        return
+    }
+    if kind == 4 {
+        // HeightRangePlacement
+        let ny = sample_height(ft, reg, a, mut rng)
+        out_x.push(ox); out_y.push(ny); out_z.push(oz)
+        return
+    }
+    if kind == 5 {
+        // HeightmapPlacement
+        reg.ensure_hm_primed(ft, a, ox, oz)
+        let h = reg.get_height(a, ox, oz)
+        if h > reg.min_y {
+            out_x.push(ox); out_y.push(h); out_z.push(oz)
+        }
+        return
+    }
+    if kind == 6 {
+        // OffsetPlacement
+        let dx = sample_int(ft, a, mut rng)
+        let dy = sample_int(ft, b, mut rng)
+        let dz = sample_int(ft, c, mut rng)
+        out_x.push(ox + dx); out_y.push(oy + dy); out_z.push(oz + dz)
+        return
+    }
+    if kind == 7 {
+        // BlockPredicateFilter
+        if test_pred(ft, reg, a, ox, oy, oz) {
+            out_x.push(ox); out_y.push(oy); out_z.push(oz)
+        }
+        return
+    }
+    if kind == 8 {
+        // SurfaceWaterDepthFilter
+        reg.ensure_hm_primed(ft, crimson.feat_tables.HM_OCEAN_FLOOR, ox, oz)
+        reg.ensure_hm_primed(ft, crimson.feat_tables.HM_WORLD_SURFACE, ox, oz)
+        let y_oc = reg.get_height(crimson.feat_tables.HM_OCEAN_FLOOR, ox, oz)
+        let y_sf = reg.get_height(crimson.feat_tables.HM_WORLD_SURFACE, ox, oz)
+        if y_sf - y_oc <= a {
+            out_x.push(ox); out_y.push(oy); out_z.push(oz)
+        }
+        return
+    }
+    if kind == 9 {
+        // EnvironmentScanPlacement: a=dy, b=target_pred, c=allowed_pred, d=max_steps
+        let cy = oy
+        if test_pred(ft, reg, c, ox, cy, oz) {
+            let i = 0
+            while i < d {
+                if test_pred(ft, reg, b, ox, cy, oz) {
+                    out_x.push(ox); out_y.push(cy); out_z.push(oz)
+                    return
+                }
+                cy += a
+                if reg.is_outside_build_height(cy) { return }
+                if !test_pred(ft, reg, c, ox, cy, oz) { break }
+                i += 1
+            }
+            if test_pred(ft, reg, b, ox, cy, oz) {
+                out_x.push(ox); out_y.push(cy); out_z.push(oz)
+            }
+        }
+        return
+    }
+    if kind == 10 {
+        // CountOnEveryLayerPlacement
+        let layer = 0
+        let found_any = true
+        while found_any {
+            found_any = false
+            let cnt = sample_int(ft, a, mut rng)
+            let i = 0
+            while i < cnt {
+                let nx = rng.bounded(16) + ox
+                let nz = rng.bounded(16) + oz
+                let sy = reg.get_height(crimson.feat_tables.HM_MOTION_BLOCKING, nx, nz)
+                let ny = find_on_ground_y(ft, reg, nx, sy, nz, layer)
+                if ny != 2147483647 {
+                    out_x.push(nx); out_y.push(ny); out_z.push(nz)
+                    found_any = true
+                }
+                i += 1
+            }
+            layer += 1
+        }
+        return
+    }
+    if kind == 11 {
+        // NoiseBasedCountPlacement
+        let p = a.to_u64()
+        let ratio = ft.pool[p]
+        let factor = words_to_f64(ft.pool[p + 1u64], ft.pool[p + 2u64])
+        let offset = words_to_f64(ft.pool[p + 3u64], ft.pool[p + 4u64])
+        let fn_v = ctx.biome_info_noise.get2d(ox.to_f64() / factor, oz.to_f64() / factor)
+        let cnt = std.f64.ceil((fn_v + offset) * ratio.to_f64()).to_i32()
+        let i = 0
+        while i < cnt { out_x.push(ox); out_y.push(oy); out_z.push(oz); i += 1 }
+        return
+    }
+    if kind == 12 {
+        // NoiseThresholdCountPlacement
+        let p = a.to_u64()
+        let level = words_to_f64(ft.pool[p], ft.pool[p + 1u64])
+        let below = ft.pool[p + 2u64]
+        let above = ft.pool[p + 3u64]
+        let fn_v = ctx.biome_info_noise.get2d(ox.to_f64() / 200.0, oz.to_f64() / 200.0)
+        let cnt = if fn_v < level { below } else { above }
+        let i = 0
+        while i < cnt { out_x.push(ox); out_y.push(oy); out_z.push(oz); i += 1 }
+        return
+    }
+    if kind == 13 {
+        // SurfaceRelativeThresholdFilter
+        reg.ensure_hm_primed(ft, a, ox, oz)
+        let sy = reg.get_height(a, ox, oz).to_i64()
+        let mn = sy + b.to_i64()
+        let mx = sy + c.to_i64()
+        let y64 = oy.to_i64()
+        if y64 >= mn && y64 <= mx {
+            out_x.push(ox); out_y.push(oy); out_z.push(oz)
+        }
+        return
+    }
+    if kind == 14 {
+        // FixedPlacement
+        let cx = ox >> 4
+        let cz = oz >> 4
+        let i = 0
+        while i < b {
+            let px = ft.pool[(a + i * 3).to_u64()]
+            let py = ft.pool[(a + i * 3 + 1).to_u64()]
+            let pz = ft.pool[(a + i * 3 + 2).to_u64()]
+            if (px >> 4) == cx && (pz >> 4) == cz {
+                out_x.push(px); out_y.push(py); out_z.push(pz)
+            }
+            i += 1
+        }
+        return
+    }
+    if kind == 15 {
+        // RandomChancePlacement
+        if rng.next_float() < bits_to_f32(a) {
+            out_x.push(ox); out_y.push(oy); out_z.push(oz)
+        }
+        return
+    }
+    if kind == 16 {
+        // RandomlySelectedPlacement
+        let idx = rng.bounded(b)
+        let child = ft.pool[(a + idx).to_u64()]
+        apply_modifier(ctx, mut reg, top_placed, child, ox, oy, oz, mut rng, mut out_x, mut out_y, mut out_z)
+        return
+    }
+    if kind == 17 {
+        // CuboidPlacement
+        let h = sample_int(ft, b, mut rng)
+        let w = sample_int(ft, a, mut rng)
+        let l = sample_int(ft, a, mut rng)
+        let inc_e = c != 0
+        let inc_i = d != 0
+        let x = 0
+        while x < w {
+            let xf = x == 0 || x == w - 1
+            let y = 0
+            while y < h {
+                let yf = y == 0 || y == h - 1
+                let z = 0
+                while z < l {
+                    let zf = z == 0 || z == l - 1
+                    let ok_e = inc_e || ((!xf || !yf) && (!zf || !yf) && (!xf || !zf))
+                    let ok_i = inc_i || xf || yf || zf
+                    if ok_e && ok_i {
+                        out_x.push(ox + x); out_y.push(oy + y); out_z.push(oz + z)
+                    }
+                    z += 1
+                }
+                y += 1
+            }
+            x += 1
+        }
+        return
+    }
+}

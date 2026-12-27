@@ -1,0 +1,1487 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.chunk
+
+pub const MIN_Y: i32 = -64
+pub const MAX_Y: i32 = 319
+pub const SECTIONS: u64 = 24
+pub const SEA_LEVEL: i32 = 63
+
+pub const BIOME_PLAINS: i32 = 42
+pub const BIOME_FOREST: i32 = 18
+pub const BIOME_DESERT: i32 = 13
+pub const BIOME_OCEAN: i32 = 37
+pub const BIOME_SNOWY_PLAINS: i32 = 49
+pub const BIOME_TAIGA: i32 = 55
+pub const BIOME_WINDSWEPT_HILLS: i32 = 60
+pub const BIOME_NETHER_WASTES: i32 = 36
+pub const BIOME_THE_END: i32 = 59
+
+pub struct Section {
+    pub non_empty: i16,
+    pub fluids: i16,
+    pub uniform: i32,
+    pub blocks: Vec<u16>,
+    pub biome: i32,
+    pub biomes: Vec<u8>,
+    pub quart_biomes: Vec<u8>,
+}
+
+pub struct Chunk {
+    pub cx: i32,
+    pub cz: i32,
+    pub sections: Vec<Section>,
+    pub surface_hm: Vec<i32>,
+    pub has_light: bool,
+    pub light_sky_mask: u64,
+    pub light_block_mask: u64,
+    pub light_sky: Vec<[u8; 2048]>,
+    pub light_block: Vec<[u8; 2048]>,
+    pub wire_cache: std.bytes.Bytes,
+    pub wire_dirty: bool,
+    pub rt_mask: u32,
+    pub disk_dirty: bool,
+    pub decorated: bool,
+    pub wg_hm_ws: Vec<i32>,
+    pub wg_hm_of: Vec<i32>,
+    pub wg_hm_mb: Vec<i32>,
+    pub wg_hm_mbnl: Vec<i32>,
+    pub has_spawner: bool,
+}
+
+pub fn Chunk.min_y(c: Chunk) -> i32 {
+    if c.sections.len() == 16 { 0 } else { MIN_Y }
+}
+
+pub fn Chunk.max_y(c: Chunk) -> i32 {
+    Chunk.min_y(c) + (c.sections.len().to_i32() * 16) - 1
+}
+
+@overflow(wrap)
+pub fn chunk_key(cx: i32, cz: i32) -> i64 {
+    ((cx.to_i64().to_u64() & 0xFFFF_FFFFu64) | (cz.to_i64().to_u64() << 32u64)).to_i64()
+}
+
+@overflow(wrap)
+pub fn chunk_key_x(key: i64) -> i32 {
+    (key.to_u64() & 0xFFFF_FFFFu64).to_u32().to_i32()
+}
+
+@overflow(wrap)
+pub fn chunk_key_z(key: i64) -> i32 {
+    (key.to_u64() >> 32u64).to_u32().to_i32()
+}
+
+pub fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+pub fn floor_mod(a: i32, b: i32) -> i32 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+@overflow(wrap)
+priv fn hash2d(x: i32, z: i32, seed: u64) -> u64 {
+    let h = (x.to_i64().to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (z.to_i64().to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ seed
+    let h2 = (h ^ (h >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let h3 = (h2 ^ (h2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    h3 ^ (h3 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn noise2d(x: f64, z: f64, seed: u64) -> f64 {
+    let xi = if x < 0.0 { x.to_i32() - 1 } else { x.to_i32() }
+    let zi = if z < 0.0 { z.to_i32() - 1 } else { z.to_i32() }
+    let fx = x - xi.to_f64()
+    let fz = z - zi.to_f64()
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uz = fz * fz * (3.0 - 2.0 * fz)
+    let v00 = (hash2d(xi, zi, seed) & 0xFFFFu64).to_f64() / 65535.0
+    let v10 = (hash2d(xi + 1, zi, seed) & 0xFFFFu64).to_f64() / 65535.0
+    let v01 = (hash2d(xi, zi + 1, seed) & 0xFFFFu64).to_f64() / 65535.0
+    let v11 = (hash2d(xi + 1, zi + 1, seed) & 0xFFFFu64).to_f64() / 65535.0
+    let a = v00 + (v10 - v00) * ux
+    let b = v01 + (v11 - v01) * ux
+    a + (b - a) * uz
+}
+
+@overflow(wrap)
+pub fn terrain_height_and_biome(wx: i32, wz: i32, seed: u64) -> (i32, i32) {
+    let fx = wx.to_f64()
+    let fz = wz.to_f64()
+    let cont = noise2d(fx * 0.004, fz * 0.004, seed ^ 0x1111u64)
+    let temp = noise2d(fx * 0.003, fz * 0.003, seed ^ 0x2222u64)
+    let hum = noise2d(fx * 0.003, fz * 0.003, seed ^ 0x3333u64)
+    let detail = noise2d(fx * 0.02, fz * 0.02, seed ^ 0x4444u64) * 0.65
+        + noise2d(fx * 0.05, fz * 0.05, seed ^ 0x5555u64) * 0.35
+
+    let base_h = if cont < 0.28 {
+        48.0 + (cont / 0.28) * 14.0 + detail * 4.0
+    } else if cont < 0.72 {
+        62.0 + ((cont - 0.28) / 0.44) * 14.0 + detail * 10.0
+    } else {
+        76.0 + ((cont - 0.72) / 0.28) * 42.0 + detail * 16.0
+    }
+
+    let h = base_h.to_i32()
+    let clamped = if h < 42 { 42 } else if h > 130 { 130 } else { h }
+
+    let biome = if clamped < SEA_LEVEL - 1 {
+        BIOME_OCEAN
+    } else if clamped > 96 {
+        BIOME_WINDSWEPT_HILLS
+    } else if temp > 0.68 && hum < 0.45 {
+        BIOME_DESERT
+    } else if temp < 0.28 {
+        BIOME_SNOWY_PLAINS
+    } else if hum > 0.56 {
+        BIOME_FOREST
+    } else {
+        BIOME_PLAINS
+    }
+    (clamped, biome)
+}
+
+pub fn Section.uniform_of(state: u16, biome: i32, is_air: bool, is_fluid: bool) -> Section {
+    Section {
+        non_empty: if is_air { 0i16 } else { 4096i16 },
+        fluids: if is_fluid { 4096i16 } else { 0i16 },
+        uniform: state.to_i32(),
+        blocks: [],
+        biome: biome,
+        biomes: [],
+        quart_biomes: [],
+    }
+}
+
+pub fn Section.expand(mut sec: Section) {
+    if sec.uniform < 0 {
+        return
+    }
+    let fill = sec.uniform.to_u16()
+    let buf: Vec<u16> = Vec.with_capacity(4096)
+    for _ in 0..4096u64 {
+        buf.push(fill)
+    }
+    sec.blocks = buf
+    sec.uniform = -1
+}
+
+pub fn Section.get(sec: Section, lx: u64, ly: u64, lz: u64) -> u16 {
+    if sec.uniform >= 0 {
+        return sec.uniform.to_u16()
+    }
+    sec.blocks[(ly << 8u64) | (lz << 4u64) | lx]
+}
+
+pub fn Section.set(mut sec: Section, lx: u64, ly: u64, lz: u64, state: u16, tables: crimson.blocks.BlockTables) -> bool {
+    let old = Section.get(sec, lx, ly, lz)
+    if old == state {
+        return false
+    }
+    if sec.uniform >= 0 {
+        Section.expand(mut sec)
+    }
+    let idx = (ly << 8u64) | (lz << 4u64) | lx
+    sec.blocks[idx] = state
+    let old_air = tables.is_air(old)
+    let new_air = tables.is_air(state)
+    if old_air && !new_air { sec.non_empty += 1i16 }
+    else if !old_air && new_air { sec.non_empty -= 1i16 }
+
+    let old_fl = tables.is_fluid(old)
+    let new_fl = tables.is_fluid(state)
+    if !old_fl && new_fl { sec.fluids += 1i16 }
+    else if old_fl && !new_fl { sec.fluids -= 1i16 }
+    true
+}
+
+pub fn Chunk.recompute_heightmap(mut c: Chunk, tables: crimson.blocks.BlockTables) {
+    let min_y = Chunk.min_y(c)
+    let n_secs = c.sections.len()
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            let best: i32 = min_y
+            let s_idx = n_secs
+            while s_idx > 0 {
+                s_idx -= 1
+                let sec = c.sections[s_idx]
+                if sec.non_empty == 0i16 { continue }
+                let base_y = min_y + (s_idx.to_i32() * 16)
+                let ly = 16u64
+                while ly > 0 {
+                    ly -= 1
+                    let st = Section.get(sec, lx, ly, lz)
+                    if !tables.is_air(st) {
+                        best = base_y + ly.to_i32() + 1
+                        s_idx = 0
+                        break
+                    }
+                }
+            }
+            c.surface_hm[lz * 16 + lx] = best - min_y
+        }
+    }
+}
+
+pub fn Chunk.generate(
+    cx: i32,
+    cz: i32,
+    seed: u64,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> Chunk {
+    let heights: [i32; 256] = [64; 256]
+    let biomes: [i32; 256] = [BIOME_PLAINS; 256]
+    let max_h: i32 = SEA_LEVEL
+    let bx0 = cx * 16
+    let bz0 = cz * 16
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            let (h, b) = terrain_height_and_biome(bx0 + lx.to_i32(), bz0 + lz.to_i32(), seed)
+            heights[lz * 16 + lx] = h
+            biomes[lz * 16 + lx] = b
+            if h > max_h { max_h = h }
+        }
+    }
+    let chunk_biome = biomes[8 * 16 + 8]
+
+    let sections: Vec<Section> = Vec.with_capacity(SECTIONS)
+    for s in 0..SECTIONS {
+        let base_y = MIN_Y + (s.to_i32() * 16)
+        let top_y = base_y + 15
+        if s == 0 {
+            let sec = Section.uniform_of(crimson.blocks.DEEPSLATE, chunk_biome, false, false)
+            Section.expand(mut sec)
+            for ly in 0..16u64 {
+                let y = base_y + ly.to_i32()
+                let st = if y == -64 { crimson.blocks.BEDROCK } else { crimson.blocks.DEEPSLATE }
+                for lz in 0..16u64 {
+                    for lx in 0..16u64 {
+                        sec.blocks[(ly << 8u64) | (lz << 4u64) | lx] = st
+                    }
+                }
+            }
+            sections.push(move sec)
+        } else if top_y < 0 {
+            sections.push(Section.uniform_of(crimson.blocks.DEEPSLATE, chunk_biome, false, false))
+        } else if top_y < 38 {
+            sections.push(Section.uniform_of(crimson.blocks.STONE, chunk_biome, false, false))
+        } else if base_y > max_h + 7 {
+            sections.push(Section.uniform_of(crimson.blocks.AIR, chunk_biome, true, false))
+        } else {
+            let buf: Vec<u16> = Vec.with_capacity(4096)
+            for _ in 0..4096u64 { buf.push(crimson.blocks.AIR) }
+            let non_empty: i16 = 0i16
+            let fluids: i16 = 0i16
+            for ly in 0..16u64 {
+                let y = base_y + ly.to_i32()
+                for lz in 0..16u64 {
+                    for lx in 0..16u64 {
+                        let col = lz * 16 + lx
+                        let h = heights[col]
+                        let b = biomes[col]
+                        let st = if y < h - 3 {
+                            crimson.blocks.STONE
+                        } else if y < h {
+                            if b == BIOME_DESERT { crimson.blocks.SAND } else { crimson.blocks.DIRT }
+                        } else if y == h {
+                            if b == BIOME_DESERT || y <= SEA_LEVEL {
+                                crimson.blocks.SAND
+                            } else if b == BIOME_SNOWY_PLAINS {
+                                crimson.blocks.SNOW_BLOCK
+                            } else if b == BIOME_WINDSWEPT_HILLS && y > 96 {
+                                crimson.blocks.STONE
+                            } else {
+                                crimson.blocks.GRASS_BLOCK
+                            }
+                        } else if y <= SEA_LEVEL {
+                            crimson.blocks.WATER
+                        } else {
+                            crimson.blocks.AIR
+                        }
+                        if st != crimson.blocks.AIR {
+                            buf[(ly << 8u64) | (lz << 4u64) | lx] = st
+                            non_empty += 1i16
+                            if st == crimson.blocks.WATER { fluids += 1i16 }
+                        }
+                    }
+                }
+            }
+            sections.push(Section {
+                non_empty: non_empty,
+                fluids: fluids,
+                uniform: -1,
+                blocks: buf,
+                biome: chunk_biome,
+                biomes: [],
+                quart_biomes: [],
+            })
+        }
+    }
+
+    let hm: Vec<i32> = Vec.with_capacity(256)
+    for col in 0..256u64 {
+        let top = if heights[col] > SEA_LEVEL { heights[col] } else { SEA_LEVEL }
+        hm.push(top - MIN_Y + 1)
+    }
+
+    let ch = Chunk {
+        cx: cx,
+        cz: cz,
+        sections: sections,
+        surface_hm: hm,
+        has_light: false,
+        light_sky_mask: 0u64,
+        light_block_mask: 0u64,
+        light_sky: [],
+        light_block: [],
+        wire_cache: std.bytes.Bytes.new(),
+        wire_dirty: true,
+        rt_mask: 0xFFFFFFFFu32,
+        disk_dirty: false,
+        decorated: true,
+        wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [],
+        has_spawner: false,
+    }
+
+    // Simple oak trees in plains/forest (keeping safe margin 2..13 so no cross-chunk overflow)
+    for lz in 2..14u64 {
+        for lx in 2..14u64 {
+            let col = lz * 16 + lx
+            let b = biomes[col]
+            let h = heights[col]
+            if h > SEA_LEVEL + 1 && (b == BIOME_FOREST || b == BIOME_PLAINS) {
+                let chance: u64 = if b == BIOME_FOREST { 45u64 } else { 180u64 }
+                let rng = hash2d(bx0 + lx.to_i32(), bz0 + lz.to_i32(), seed ^ 0x7777u64)
+                if (rng % chance) == 0u64 {
+                    let trunk_h = 4 + (rng % 2u64).to_i32()
+                    for ty in 1..=(trunk_h.to_u64()) {
+                        Chunk.set_block_raw(mut ch, lx, h + ty.to_i32(), lz, crimson.blocks.OAK_LOG)
+                    }
+                    let top = h + trunk_h
+                    for dy in 0..3i32 {
+                        let rad: i32 = if dy == 2 { 1 } else { 2 }
+                        for oz in (-rad)..=rad {
+                            for ox in (-rad)..=rad {
+                                if dy == 2 && ox != 0 && oz != 0 { continue }
+                                let tx = (lx.to_i32() + ox).to_u64()
+                                let tz = (lz.to_i32() + oz).to_u64()
+                                let ty = top - 1 + dy
+                                if Chunk.get_block(ch, tx, ty, tz) == crimson.blocks.AIR {
+                                    Chunk.set_block_raw(mut ch, tx, ty, tz, crimson.blocks.OAK_LEAVES)
+                                }
+                            }
+                        }
+                    }
+                    ch.surface_hm[col] = top + 2 - MIN_Y
+                }
+            }
+        }
+    }
+
+    Chunk.rebuild_wire(mut ch, threshold, mut cs, mut cbuf)
+    ch
+}
+
+priv fn Chunk.set_block_raw(mut c: Chunk, lx: u64, wy: i32, lz: u64, state: u16) {
+    if wy < MIN_Y || wy > MAX_Y { return }
+    let sidx = ((wy - MIN_Y) / 16).to_u64()
+    let ly = ((wy - MIN_Y) % 16).to_u64()
+    let old = Section.get(c.sections[sidx], lx, ly, lz)
+    if old == state { return }
+    if c.sections[sidx].uniform >= 0 {
+        Section.expand(mut c.sections[sidx])
+    }
+    c.sections[sidx].blocks[(ly << 8u64) | (lz << 4u64) | lx] = state
+    if old == crimson.blocks.AIR && state != crimson.blocks.AIR { c.sections[sidx].non_empty += 1i16 }
+    else if old != crimson.blocks.AIR && state == crimson.blocks.AIR { c.sections[sidx].non_empty -= 1i16 }
+}
+
+pub fn Chunk.generate_nether(
+    cx: i32,
+    cz: i32,
+    seed: u64,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> Chunk {
+    let bx0 = cx * 16
+    let bz0 = cz * 16
+    let floors: [i32; 256] = [36; 256]
+    let ceils: [i32; 256] = [110; 256]
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            let fx = (bx0 + lx.to_i32()).to_f64()
+            let fz = (bz0 + lz.to_i32()).to_f64()
+            let fn1 = noise2d(fx * 0.025, fz * 0.025, seed ^ 0xA101u64)
+            let cn1 = noise2d(fx * 0.02, fz * 0.02, seed ^ 0xA202u64)
+            floors[lz * 16 + lx] = 24 + (fn1 * 28.0).to_i32()
+            ceils[lz * 16 + lx] = 96 + (cn1 * 24.0).to_i32()
+        }
+    }
+
+    let sections: Vec<Section> = Vec.with_capacity(16)
+    for s in 0..16u64 {
+        let base_y = s.to_i32() * 16
+        if base_y >= 128 {
+            sections.push(Section.uniform_of(crimson.blocks.AIR, BIOME_NETHER_WASTES, true, false))
+        } else {
+            let buf: Vec<u16> = Vec.with_capacity(4096)
+            for _ in 0..4096u64 { buf.push(crimson.blocks.AIR) }
+            let non_empty: i16 = 0i16
+            let fluids: i16 = 0i16
+            for ly in 0..16u64 {
+                let y = base_y + ly.to_i32()
+                for lz in 0..16u64 {
+                    for lx in 0..16u64 {
+                        let col = lz * 16 + lx
+                        let fl = floors[col]
+                        let cl = ceils[col]
+                        let st = if y == 0 || y == 127 {
+                            crimson.blocks.BEDROCK
+                        } else if y <= fl || y >= cl {
+                            crimson.blocks.NETHERRACK
+                        } else if y <= 31 {
+                            crimson.blocks.LAVA
+                        } else if y == cl - 1 && (hash2d(bx0 + lx.to_i32(), bz0 + lz.to_i32(), seed ^ 0xA303u64) % 97u64) == 0u64 {
+                            crimson.blocks.GLOWSTONE
+                        } else {
+                            crimson.blocks.AIR
+                        }
+                        if st != crimson.blocks.AIR {
+                            buf[(ly << 8u64) | (lz << 4u64) | lx] = st
+                            non_empty += 1i16
+                            if st == crimson.blocks.LAVA { fluids += 1i16 }
+                        }
+                    }
+                }
+            }
+            sections.push(Section {
+                non_empty: non_empty,
+                fluids: fluids,
+                uniform: -1,
+                blocks: buf,
+                biome: BIOME_NETHER_WASTES,
+                biomes: [],
+                quart_biomes: [],
+            })
+        }
+    }
+
+    let hm: Vec<i32> = Vec.with_capacity(256)
+    for _ in 0..256u64 { hm.push(128) }
+    let ch = Chunk {
+        cx: cx, cz: cz,
+        sections: sections,
+        surface_hm: hm,
+        has_light: false,
+        light_sky_mask: 0u64,
+        light_block_mask: 0u64,
+        light_sky: [],
+        light_block: [],
+        wire_cache: std.bytes.Bytes.new(),
+        wire_dirty: true,
+        rt_mask: 0xFFFFFFFFu32,
+        disk_dirty: false,
+        decorated: true,
+        wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [],
+        has_spawner: false,
+    }
+    Chunk.rebuild_wire(mut ch, threshold, mut cs, mut cbuf)
+    ch
+}
+
+pub fn Chunk.generate_end(
+    cx: i32,
+    cz: i32,
+    seed: u64,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> Chunk {
+    let bx0 = cx * 16
+    let bz0 = cz * 16
+    let sections: Vec<Section> = Vec.with_capacity(16)
+    let hm: Vec<i32> = Vec.with_capacity(256)
+    for _ in 0..256u64 { hm.push(0) }
+
+    for s in 0..16u64 {
+        let base_y = s.to_i32() * 16
+        if base_y >= 112 || base_y < 32 {
+            sections.push(Section.uniform_of(crimson.blocks.AIR, BIOME_THE_END, true, false))
+        } else {
+            let buf: Vec<u16> = Vec.with_capacity(4096)
+            for _ in 0..4096u64 { buf.push(crimson.blocks.AIR) }
+            let non_empty: i16 = 0i16
+            for ly in 0..16u64 {
+                let y = base_y + ly.to_i32()
+                for lz in 0..16u64 {
+                    for lx in 0..16u64 {
+                        let wx = bx0 + lx.to_i32()
+                        let wz = bz0 + lz.to_i32()
+                        let d2 = (wx * wx + wz * wz).to_f64()
+                        let dist = std.f64.sqrt(d2)
+                        let st = if dist < 64.0 {
+                            let edge = 1.0 - (dist / 64.0)
+                            let top = 56 + (edge * 8.0).to_i32()
+                            let bot = 54 - (edge * 18.0).to_i32()
+                            if y >= bot && y <= top {
+                                crimson.blocks.END_STONE
+                            } else {
+                                // 4 obsidian pillars at (+/-32, 0) and (0, +/-32)
+                                let p1 = (wx - 32) * (wx - 32) + wz * wz <= 5
+                                let p2 = (wx + 32) * (wx + 32) + wz * wz <= 5
+                                let p3 = wx * wx + (wz - 32) * (wz - 32) <= 5
+                                let p4 = wx * wx + (wz + 32) * (wz + 32) <= 5
+                                if (p1 || p2 || p3 || p4) && y >= 56 && y <= 92 {
+                                    crimson.blocks.OBSIDIAN
+                                } else {
+                                    crimson.blocks.AIR
+                                }
+                            }
+                        } else {
+                            let _ = seed
+                            crimson.blocks.AIR
+                        }
+                        if st != crimson.blocks.AIR {
+                            buf[(ly << 8u64) | (lz << 4u64) | lx] = st
+                            non_empty += 1i16
+                            let col = lz * 16 + lx
+                            if y + 1 > hm[col] { hm[col] = y + 1 }
+                        }
+                    }
+                }
+            }
+            if non_empty == 0i16 {
+                sections.push(Section.uniform_of(crimson.blocks.AIR, BIOME_THE_END, true, false))
+            } else {
+                sections.push(Section {
+                    non_empty: non_empty,
+                    fluids: 0i16,
+                    uniform: -1,
+                    blocks: buf,
+                    biome: BIOME_THE_END,
+                    biomes: [],
+                    quart_biomes: [],
+                })
+            }
+        }
+    }
+
+    let ch = Chunk {
+        cx: cx, cz: cz,
+        sections: sections,
+        surface_hm: hm,
+        has_light: false,
+        light_sky_mask: 0u64,
+        light_block_mask: 0u64,
+        light_sky: [],
+        light_block: [],
+        wire_cache: std.bytes.Bytes.new(),
+        wire_dirty: true,
+        rt_mask: 0xFFFFFFFFu32,
+        disk_dirty: false,
+        decorated: true,
+        wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [],
+        has_spawner: false,
+    }
+    Chunk.rebuild_wire(mut ch, threshold, mut cs, mut cbuf)
+    ch
+}
+
+/// Converts a generated 3D Overworld GenChunk + full 26-section BFS Light into a retained Crimson Chunk
+/// and builds its pre-compressed wire packet cache. Safe to run on parallel worker threads!
+@overflow(wrap)
+pub fn Chunk.from_gen_and_light(
+    gc: crimson.worldgen.GenChunk,
+    light: crimson.lighting.Light,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> Chunk {
+    let sections: Vec<Section> = Vec.with_capacity(SECTIONS)
+    for s in 0..SECTIONS {
+        let gsec = gc.sections[s]
+        let b0 = if gsec.biomes_full.len() == 4096u64 { gsec.biomes_full[0].to_i32() } else { gsec.biomes[0] }
+        let all_same_biome = true
+        if gsec.biomes_full.len() == 4096u64 {
+            for bi in 1..4096u64 {
+                if gsec.biomes_full[bi].to_i32() != b0 {
+                    all_same_biome = false
+                    break
+                }
+            }
+        } else {
+            for bi in 1..64u64 {
+                if gsec.biomes[bi] != b0 {
+                    all_same_biome = false
+                    break
+                }
+            }
+        }
+        let bvec: Vec<u8> = if all_same_biome {
+            []
+        } else if gsec.biomes_full.len() == 4096u64 {
+            let bv: Vec<u8> = Vec.with_capacity(4096)
+            for bi in 0..4096u64 { bv.push(gsec.biomes_full[bi].to_u8()) }
+            bv
+        } else {
+            let bv: Vec<u8> = Vec.with_capacity(64)
+            for bi in 0..64u64 { bv.push(gsec.biomes[bi].to_u8()) }
+            bv
+        }
+        let qbvec: Vec<u8> = if all_same_biome {
+            []
+        } else {
+            let qv: Vec<u8> = Vec.with_capacity(64)
+            for qbi in 0..64u64 { qv.push(gsec.biomes[qbi].to_u8()) }
+            qv
+        }
+        if gsec.uniform >= 0 {
+            sections.push(Section {
+                non_empty: gsec.non_empty,
+                fluids: gsec.fluids,
+                uniform: gsec.uniform,
+                blocks: [],
+                biome: b0,
+                biomes: bvec,
+                quart_biomes: qbvec,
+            })
+        } else {
+            let blk: Vec<u16> = Vec.with_capacity(4096)
+            for bi in 0..4096u64 { blk.push(gsec.blocks[bi]) }
+            sections.push(Section {
+                non_empty: gsec.non_empty,
+                fluids: gsec.fluids,
+                uniform: -1,
+                blocks: blk,
+                biome: b0,
+                biomes: bvec,
+                quart_biomes: qbvec,
+            })
+        }
+    }
+
+    let hm: Vec<i32> = Vec.with_capacity(256)
+    for i in 0..256u64 { hm.push(gc.surface_hm[i]) }
+
+    let sky_arrs: Vec<[u8; 2048]> = []
+    let blk_arrs: Vec<[u8; 2048]> = []
+    for ls in 0..26u64 {
+        if ((light.sky_mask >> ls) & 1u64) != 0u64 {
+            sky_arrs.push(light.sections[ls].sky)
+        }
+        if ((light.block_mask >> ls) & 1u64) != 0u64 {
+            blk_arrs.push(light.sections[ls].block)
+        }
+    }
+
+    let ch = Chunk {
+        cx: gc.cx,
+        cz: gc.cz,
+        sections: sections,
+        surface_hm: hm,
+        has_light: true,
+        light_sky_mask: light.sky_mask,
+        light_block_mask: light.block_mask,
+        light_sky: sky_arrs,
+        light_block: blk_arrs,
+        wire_cache: std.bytes.Bytes.new(),
+        wire_dirty: true,
+        rt_mask: 0xFFFFFFFFu32,
+        disk_dirty: false,
+        decorated: true,
+        wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [],
+        has_spawner: false,
+    }
+    Chunk.rebuild_wire(mut ch, threshold, mut cs, mut cbuf)
+    ch
+}
+
+
+pub fn Chunk.from_gen_undecorated(gc: crimson.worldgen.GenChunk) -> Chunk {
+    let sections: Vec<Section> = Vec.with_capacity(SECTIONS)
+    for s in 0..SECTIONS {
+        let gsec = gc.sections[s]
+        let b0 = if gsec.biomes_full.len() == 4096u64 { gsec.biomes_full[0].to_i32() } else { gsec.biomes[0] }
+        let all_same_biome = true
+        if gsec.biomes_full.len() == 4096u64 {
+            for bi in 1..4096u64 {
+                if gsec.biomes_full[bi].to_i32() != b0 {
+                    all_same_biome = false
+                    break
+                }
+            }
+        } else {
+            for bi in 1..64u64 {
+                if gsec.biomes[bi] != b0 {
+                    all_same_biome = false
+                    break
+                }
+            }
+        }
+        let bvec: Vec<u8> = if all_same_biome {
+            []
+        } else if gsec.biomes_full.len() == 4096u64 {
+            let bv: Vec<u8> = Vec.with_capacity(4096)
+            for bi in 0..4096u64 { bv.push(gsec.biomes_full[bi].to_u8()) }
+            bv
+        } else {
+            let bv: Vec<u8> = Vec.with_capacity(64)
+            for bi in 0..64u64 { bv.push(gsec.biomes[bi].to_u8()) }
+            bv
+        }
+        let qbvec: Vec<u8> = if all_same_biome {
+            []
+        } else {
+            let qv: Vec<u8> = Vec.with_capacity(64)
+            for qbi in 0..64u64 { qv.push(gsec.biomes[qbi].to_u8()) }
+            qv
+        }
+        if gsec.uniform >= 0 {
+            sections.push(Section {
+                non_empty: gsec.non_empty,
+                fluids: gsec.fluids,
+                uniform: gsec.uniform,
+                blocks: [],
+                biome: b0,
+                biomes: bvec,
+                quart_biomes: qbvec,
+            })
+        } else {
+            let blk: Vec<u16> = Vec.with_capacity(4096)
+            for bi in 0..4096u64 { blk.push(gsec.blocks[bi]) }
+            sections.push(Section {
+                non_empty: gsec.non_empty,
+                fluids: gsec.fluids,
+                uniform: -1,
+                blocks: blk,
+                biome: b0,
+                biomes: bvec,
+                quart_biomes: qbvec,
+            })
+        }
+    }
+    let hm: Vec<i32> = Vec.with_capacity(256)
+    for i in 0..256u64 { hm.push(gc.surface_hm[i]) }
+    Chunk {
+        cx: gc.cx,
+        cz: gc.cz,
+        sections: sections,
+        surface_hm: hm,
+        has_light: false,
+        light_sky_mask: 0u64,
+        light_block_mask: 0u64,
+        light_sky: [],
+        light_block: [],
+        wire_cache: std.bytes.Bytes.new(),
+        wire_dirty: true,
+        rt_mask: 0xFFFFFFFFu32,
+        disk_dirty: false,
+        decorated: false,
+        wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [],
+        has_spawner: false,
+    }
+}
+
+pub fn Chunk.from_raw_sections(cx: i32, cz: i32, move sections: Vec<Section>, decorated: bool) -> Chunk {
+    let hm: Vec<i32> = Vec.with_capacity(256)
+    for _ in 0..256u64 { hm.push(0) }
+    let ch = Chunk {
+        cx: cx,
+        cz: cz,
+        sections: sections,
+        surface_hm: hm,
+        has_light: false,
+        light_sky_mask: 0u64,
+        light_block_mask: 0u64,
+        light_sky: [],
+        light_block: [],
+        wire_cache: std.bytes.Bytes.new(),
+        wire_dirty: true,
+        rt_mask: 0xFFFFFFFFu32,
+        disk_dirty: false,
+        decorated: decorated,
+        wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [],
+        has_spawner: false,
+    }
+    Chunk.recompute_summary(mut ch)
+    ch
+}
+
+pub fn Chunk.recompute_summary(mut c: Chunk) {
+    let n_secs = c.sections.len()
+    for i in 0..256u64 { c.surface_hm[i] = 0 }
+    for si in 0..n_secs {
+        let sec = c.sections[si]
+        if sec.non_empty == 0i16 { continue }
+        let base_y = si.to_i32() * 16
+        if sec.uniform >= 0 {
+            if sec.uniform != 0 {
+                let h = base_y + 16
+                for col in 0..256u64 { c.surface_hm[col] = h }
+            }
+        } else if sec.blocks.len() == 4096u64 {
+            for ly in 0..16u64 {
+                let h = base_y + ly.to_i32() + 1
+                let row = ly * 256u64
+                for col in 0..256u64 {
+                    if sec.blocks[row + col] != 0u16 {
+                        c.surface_hm[col] = h
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn Chunk.generate_dim(
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    seed: u64,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> Chunk {
+    if dim == crimson.sim.DIM_THE_NETHER {
+        return Chunk.generate_nether(cx, cz, seed, threshold, mut cs, mut cbuf)
+    }
+    if dim == crimson.sim.DIM_THE_END {
+        return Chunk.generate_end(cx, cz, seed, threshold, mut cs, mut cbuf)
+    }
+    Chunk.generate(cx, cz, seed, threshold, mut cs, mut cbuf)
+}
+
+pub fn Chunk.get_block(c: Chunk, lx: u64, wy: i32, lz: u64) -> u16 {
+    let min_y = Chunk.min_y(c)
+    let max_y = Chunk.max_y(c)
+    if wy < min_y || wy > max_y { return crimson.blocks.AIR }
+    let sidx = ((wy - min_y) / 16).to_u64()
+    let ly = ((wy - min_y) % 16).to_u64()
+    Section.get(c.sections[sidx], lx, ly, lz)
+}
+
+pub fn Chunk.set_block(mut c: Chunk, lx: u64, wy: i32, lz: u64, state: u16, tables: crimson.blocks.BlockTables) -> bool {
+    let min_y = Chunk.min_y(c)
+    let max_y = Chunk.max_y(c)
+    if wy < min_y || wy > max_y { return false }
+    let sidx = ((wy - min_y) / 16).to_u64()
+    let ly = ((wy - min_y) % 16).to_u64()
+    let changed = Section.set(mut c.sections[sidx], lx, ly, lz, state, tables)
+    if changed {
+        if sidx < 32u64 { c.rt_mask = c.rt_mask | (1u32 << sidx.to_u32()) }
+        let col = lz * 16 + lx
+        let rel = wy - min_y + 1
+        if !tables.is_air(state) && rel > c.surface_hm[col] {
+            c.surface_hm[col] = rel
+        }
+        if state == 5444u16 || (state >= 37624u16 && state <= 37635u16) {
+            c.has_spawner = true
+        }
+        c.wire_dirty = true
+        c.disk_dirty = true
+    }
+    changed
+}
+
+@overflow(wrap)
+priv fn push_bitset_u64(mut out: std.bytes.Bytes, mask: u64) {
+    let bytes: [u8; 8] = [0u8; 8]
+    let len: u64 = 0
+    for i in 0..8u64 {
+        let b = ((mask >> (i * 8u64)) & 0xFFu64).to_u8()
+        bytes[i] = b
+        if b != 0u8 { len = i + 1 }
+    }
+    crimson.proto.push_varint(mut out, len.to_i32())
+    for i in 0..len {
+        out.push_byte(bytes[i])
+    }
+}
+
+@overflow(wrap)
+priv fn push_heightmap_longs(mut out: std.bytes.Bytes, hm: Vec<i32>) {
+    crimson.proto.push_varint(mut out, 37)
+    for li in 0..37u64 {
+        let base = li * 7
+        let w: u64 = 0u64
+        for k in 0..7u64 {
+            let idx = base + k
+            if idx < 256 {
+                w = w | ((hm[idx].to_u64() & 0x1FFu64) << (k * 9u64))
+            }
+        }
+        crimson.proto.push_i64_be(mut out, w.to_i64())
+    }
+}
+
+priv fn push_single_palette(mut out: std.bytes.Bytes, value: i32) {
+    out.push_byte(0u8)
+    crimson.proto.push_varint(mut out, value)
+}
+
+@overflow(wrap)
+priv fn push_section_biomes(mut out: std.bytes.Bytes, sec: Section) {
+    // MC 26.4.1 (Protocol 779) uses Strategy.createForBiomes: 16x16x16 (4096 entries)!
+    if sec.biomes.len() == 4096 {
+        let palette: Vec<i32> = Vec.with_capacity(8)
+        let ids: [u8; 4096] = [0u8; 4096]
+        let last_b = -1i32
+        let last_idx = 0u8
+        for i in 0..4096u64 {
+            let b = sec.biomes[i].to_i32()
+            if b == last_b {
+                ids[i] = last_idx
+            } else {
+                let found = -1i32
+                for p in 0..palette.len() {
+                    if palette[p] == b {
+                        found = p.to_i32()
+                        break
+                    }
+                }
+                if found >= 0 {
+                    last_b = b
+                    last_idx = found.to_u8()
+                    ids[i] = last_idx
+                } else {
+                    let ni = palette.len().to_u8()
+                    palette.push(b)
+                    last_b = b
+                    last_idx = ni
+                    ids[i] = ni
+                }
+            }
+        }
+        let plen = palette.len()
+        if plen <= 1 {
+            let val = if plen == 1 { palette[0] } else { sec.biome }
+            push_single_palette(mut out, val)
+            return
+        }
+        let bits: u64 = if plen <= 2 { 1 } else if plen <= 4 { 2 } else if plen <= 8 { 3 } else if plen <= 16 { 4 } else if plen <= 32 { 5 } else if plen <= 64 { 6 } else { 7 }
+        out.push_byte(bits.to_u8())
+        crimson.proto.push_varint(mut out, plen.to_i32())
+        for p in 0..plen {
+            crimson.proto.push_varint(mut out, palette[p])
+        }
+        let per = 64u64 / bits
+        let longs = (4096u64 + per - 1u64) / per
+        let mask = (1u64 << bits) - 1u64
+        for li in 0..longs {
+            let base = li * per
+            let w: u64 = 0u64
+            for k in 0..per {
+                let idx = base + k
+                if idx < 4096 {
+                    w = w | ((ids[idx].to_u64() & mask) << (k * bits))
+                }
+            }
+            crimson.proto.push_i64_be(mut out, w.to_i64())
+        }
+        return
+    }
+    if sec.biomes.len() != 64 {
+        push_single_palette(mut out, sec.biome)
+        return
+    }
+    let palette: Vec<i32> = Vec.with_capacity(8)
+    let qids: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        let b = sec.biomes[i].to_i32()
+        let found = -1i32
+        for p in 0..palette.len() {
+            if palette[p] == b {
+                found = p.to_i32()
+                break
+            }
+        }
+        if found >= 0 {
+            qids[i] = found.to_u8()
+        } else {
+            qids[i] = palette.len().to_u8()
+            palette.push(b)
+        }
+    }
+    let plen = palette.len()
+    if plen <= 1 {
+        let val = if plen == 1 { palette[0] } else { sec.biome }
+        push_single_palette(mut out, val)
+        return
+    }
+    // Strategy$3 supports indirect palettes for 1..8 bits (up to 256 biomes; MC has 68 total)
+    let bits: u64 = if plen <= 2 { 1 } else if plen <= 4 { 2 } else if plen <= 8 { 3 } else if plen <= 16 { 4 } else if plen <= 32 { 5 } else if plen <= 64 { 6 } else { 7 }
+    out.push_byte(bits.to_u8())
+    crimson.proto.push_varint(mut out, plen.to_i32())
+    for p in 0..plen {
+        crimson.proto.push_varint(mut out, palette[p])
+    }
+    // Expand 4x4x4 quart biome indices to 16x16x16 (4096 entries) in (ly<<8)|(lz<<4)|lx order
+    let per = 64u64 / bits
+    let longs = (4096u64 + per - 1u64) / per
+    let mask = (1u64 << bits) - 1u64
+    for li in 0..longs {
+        let base = li * per
+        let w: u64 = 0u64
+        for k in 0..per {
+            let idx = base + k
+            if idx < 4096 {
+                let ly = (idx >> 8u64) & 15u64
+                let lz = (idx >> 4u64) & 15u64
+                let lx = idx & 15u64
+                let qidx = ((ly >> 2u64) << 4u64) | ((lz >> 2u64) << 2u64) | (lx >> 2u64)
+                w = w | ((qids[qidx].to_u64() & mask) << (k * bits))
+            }
+        }
+        crimson.proto.push_i64_be(mut out, w.to_i64())
+    }
+}
+
+@overflow(wrap)
+priv fn push_section_blocks(mut out: std.bytes.Bytes, sec: Section) {
+    if sec.uniform >= 0 {
+        push_single_palette(mut out, sec.uniform)
+        return
+    }
+    let palette: Vec<u16> = Vec.with_capacity(16)
+    let ids: [u8; 4096] = [0u8; 4096]
+    let overflow = false
+    let last_st = 65535u16
+    let last_idx = 0u8
+
+    for i in 0..4096u64 {
+        let st = sec.blocks[i]
+        if st == last_st {
+            ids[i] = last_idx
+        } else {
+            let found = -1i32
+            for p in 0..palette.len() {
+                if palette[p] == st {
+                    found = p.to_i32()
+                    break
+                }
+            }
+            if found >= 0 {
+                last_st = st
+                last_idx = found.to_u8()
+                ids[i] = last_idx
+            } else if palette.len() < 256 {
+                let ni = palette.len().to_u8()
+                palette.push(st)
+                last_st = st
+                last_idx = ni
+                ids[i] = ni
+            } else {
+                overflow = true
+                break
+            }
+        }
+    }
+
+    if !overflow && palette.len() <= 1 {
+        let val = if palette.len() == 1 { palette[0].to_i32() } else { 0 }
+        push_single_palette(mut out, val)
+        return
+    }
+
+    if !overflow {
+        let plen = palette.len()
+        let bits: u64 = if plen <= 16 { 4 } else if plen <= 32 { 5 } else if plen <= 64 { 6 } else if plen <= 128 { 7 } else { 8 }
+        out.push_byte(bits.to_u8())
+        crimson.proto.push_varint(mut out, plen.to_i32())
+        for p in 0..plen {
+            crimson.proto.push_varint(mut out, palette[p].to_i32())
+        }
+        let per = 64u64 / bits
+        let longs = (4096u64 + per - 1u64) / per
+        let mask = (1u64 << bits) - 1u64
+        for li in 0..longs {
+            let base = li * per
+            let w: u64 = 0u64
+            for k in 0..per {
+                let idx = base + k
+                if idx < 4096 {
+                    w = w | ((ids[idx].to_u64() & mask) << (k * bits))
+                }
+            }
+            crimson.proto.push_i64_be(mut out, w.to_i64())
+        }
+    } else {
+        out.push_byte(16u8)
+        for li in 0..1024u64 {
+            let base = li * 4
+            let w: u64 = sec.blocks[base].to_u64()
+                | (sec.blocks[base + 1].to_u64() << 16u64)
+                | (sec.blocks[base + 2].to_u64() << 32u64)
+                | (sec.blocks[base + 3].to_u64() << 48u64)
+            crimson.proto.push_i64_be(mut out, w.to_i64())
+        }
+    }
+}
+
+/// Rebuilds the cached framed (compressed if threshold >= 0) LevelChunkWithLight packet.
+@overflow(wrap)
+priv fn push_nbt_raw_str(mut out: std.bytes.Bytes, s: str) {
+    crimson.proto.push_i16_be(mut out, s.len().to_i16())
+    for i in 0..s.len() { out.push_byte(s.byte(i)) }
+}
+
+priv fn push_nbt_short_be(mut out: std.bytes.Bytes, name: str, val: i16) {
+    out.push_byte(0x02u8)
+    push_nbt_raw_str(mut out, name)
+    crimson.proto.push_i16_be(mut out, val)
+}
+
+/// Exact MC 26.4.1 block_state -> minecraft:block_entity_type protocol ID (-1 if not a block entity).
+pub fn block_entity_type_for_state(st: u16) -> i32 {
+    if st < 122u16 { return -1 }
+    if st <= 125u16 || (st >= 128u16 && st <= 131u16) { return 40 } // suspicious_sand/gravel
+    if st >= 665u16 && st <= 676u16 { return 5 } // dispenser
+    if st >= 3801u16 && st <= 3812u16 { return 11 } // moving_piston
+    if st >= 3836u16 && st <= 4091u16 { return 38 } // chiseled_bookshelf
+    if st >= 4092u16 && st <= 4923u16 { return 39 } // shelf
+    if st == 5444u16 { return 9 } // mob_spawner
+    if st >= 5445u16 && st <= 5462u16 { return 10 } // creaking_heart
+    if st >= 5543u16 && st <= 5566u16 { return 1 } // chest
+    if st >= 6883u16 && st <= 6890u16 { return 0 } // furnace
+    if (st >= 6891u16 && st <= 7242u16) || (st >= 7415u16 && st <= 7502u16) || (st >= 25828u16 && st <= 25907u16) { return 7 } // sign
+    if st >= 7503u16 && st <= 8438u16 { return 8 } // hanging_sign
+    if st >= 9044u16 && st <= 9047u16 { return 4 } // jukebox
+    if st == 11598u16 { return 13 } // enchanting_table
+    if st >= 11599u16 && st <= 11606u16 { return 12 } // brewing_stand
+    if st == 11615u16 { return 14 } // end_portal
+    if st >= 11730u16 && st <= 11737u16 { return 3 } // ender_chest
+    if (st >= 12123u16 && st <= 12134u16) || (st >= 17623u16 && st <= 17646u16) { return 23 } // command_block
+    if st == 12135u16 { return 15 } // beacon
+    if st >= 13095u16 && st <= 13374u16 { return 16 } // skull
+    if st >= 13387u16 && st <= 13410u16 { return 2 } // trapped_chest
+    if st >= 13443u16 && st <= 13458u16 { return 19 } // comparator
+    if st >= 13459u16 && st <= 13490u16 { return 17 } // daylight_detector
+    if st >= 13493u16 && st <= 13502u16 { return 18 } // hopper
+    if st >= 13612u16 && st <= 13623u16 { return 6 } // dropper
+    if st >= 15599u16 && st <= 15918u16 { return 20 } // banner
+    if st == 17622u16 { return 22 } // end_gateway
+    if st >= 17674u16 && st <= 17775u16 { return 24 } // shulker_box
+    if st >= 19462u16 && st <= 19463u16 { return 25 } // conduit
+    if st >= 24928u16 && st <= 24939u16 { return 26 } // barrel
+    if st >= 24940u16 && st <= 24947u16 { return 27 } // smoker
+    if st >= 24948u16 && st <= 24955u16 { return 28 } // blast_furnace
+    if st >= 24970u16 && st <= 24985u16 { return 29 } // lectern
+    if st >= 24991u16 && st <= 25022u16 { return 30 } // bell
+    if st >= 25063u16 && st <= 25126u16 { return 32 } // campfire
+    if st >= 25908u16 && st <= 25911u16 { return 21 } // structure_block
+    if st >= 25912u16 && st <= 25923u16 { return 31 } // jigsaw
+    if st >= 25924u16 && st <= 25927u16 { return 45 } // test_block
+    if st == 25928u16 { return 46 } // test_instance_block
+    if st >= 25954u16 && st <= 26001u16 { return 33 } // beehive
+    if st >= 28886u16 && st <= 28890u16 { return 48 } // potent_sulfur
+    if st >= 32596u16 && st <= 32691u16 { return 34 } // sculk_sensor
+    if st >= 32692u16 && st <= 33075u16 { return 35 } // calibrated_sculk_sensor
+    if st >= 33205u16 && st <= 33206u16 { return 36 } // sculk_catalyst
+    if st >= 33207u16 && st <= 33214u16 { return 37 } // sculk_shrieker
+    if st >= 35002u16 && st <= 35193u16 { return 1 } // copper_chest
+    if st >= 35194u16 && st <= 35449u16 { return 47 } // copper_golem_statue
+    if st >= 37560u16 && st <= 37575u16 { return 41 } // decorated_pot
+    if st >= 37576u16 && st <= 37623u16 { return 42 } // crafter
+    if st >= 37624u16 && st <= 37635u16 { return 43 } // trial_spawner
+    if st >= 37636u16 && st <= 37667u16 { return 44 } // vault
+    -1
+}
+
+pub fn Chunk.rebuild_wire(
+    mut c: Chunk,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) {
+    let n_secs = c.sections.len()
+    let sec_buf = std.bytes.Bytes.with_capacity(12288)
+    for s in 0..n_secs {
+        let sec = c.sections[s]
+        crimson.proto.push_i16_be(mut sec_buf, sec.non_empty)
+        crimson.proto.push_i16_be(mut sec_buf, sec.fluids)
+        push_section_blocks(mut sec_buf, sec)
+        push_section_biomes(mut sec_buf, sec)
+    }
+
+    let body = std.bytes.Bytes.with_capacity(sec_buf.len() + 4096)
+    crimson.proto.push_varint(mut body, 47) // LEVEL_CHUNK_WITH_LIGHT
+    crimson.proto.push_i32_be(mut body, c.cx)
+    crimson.proto.push_i32_be(mut body, c.cz)
+
+    crimson.proto.push_varint(mut body, 2)
+    crimson.proto.push_varint(mut body, 1)
+    push_heightmap_longs(mut body, c.surface_hm)
+    crimson.proto.push_varint(mut body, 4)
+    push_heightmap_longs(mut body, c.surface_hm)
+
+    crimson.proto.push_varint(mut body, sec_buf.len().to_i32())
+    body.push_bytes(sec_buf)
+
+    // Emit exact MC 26.4.1 LEVEL_CHUNK_WITH_LIGHT block_entities list!
+    let be_xz: Vec<u8> = []
+    let be_y: Vec<i16> = []
+    let be_ty: Vec<i32> = []
+    c.has_spawner = false
+    let min_y_be: i32 = if n_secs == 24u64 { -64 } else { 0 }
+    for s in 0..n_secs {
+        let sec = c.sections[s]
+        if sec.uniform >= 0 {
+            continue
+        }
+        let base_y = min_y_be + s.to_i32() * 16
+        for bi in 0..4096u64 {
+            let st = sec.blocks[bi]
+            if st == 0u16 || st < 122u16 { continue }
+            let bt = block_entity_type_for_state(st)
+            if bt >= 0 {
+                if bt == 9 || bt == 43 { c.has_spawner = true }
+                let lx = (bi & 15u64).to_u8()
+                let lz = ((bi >> 4u64) & 15u64).to_u8()
+                let ly = ((bi >> 8u64) & 15u64).to_i32()
+                be_xz.push((lx << 4u8) | lz)
+                be_y.push((base_y + ly).to_i16())
+                be_ty.push(bt)
+            }
+        }
+    }
+    crimson.proto.push_varint(mut body, be_ty.len().to_i32())
+    for bi in 0..be_ty.len() {
+        body.push_byte(be_xz[bi])
+        crimson.proto.push_i16_be(mut body, be_y[bi])
+        crimson.proto.push_varint(mut body, be_ty[bi])
+        // Nameless CompoundTag (MC 26.4.1 network NBT)
+        body.push_byte(0x0Au8)
+        if be_ty[bi] == 9 {
+            // Exact MC 26.4.1 Mob Spawner update tag!
+            push_nbt_short_be(mut body, "Delay", 20i16)
+            push_nbt_short_be(mut body, "MinSpawnDelay", 200i16)
+            push_nbt_short_be(mut body, "MaxSpawnDelay", 800i16)
+            push_nbt_short_be(mut body, "SpawnCount", 4i16)
+            push_nbt_short_be(mut body, "MaxNearbyEntities", 6i16)
+            push_nbt_short_be(mut body, "RequiredPlayerRange", 16i16)
+            push_nbt_short_be(mut body, "SpawnRange", 4i16)
+            // SpawnData: { entity: { id: "minecraft:cave_spider" | "minecraft:zombie" } }
+            body.push_byte(0x0Au8)
+            push_nbt_raw_str(mut body, "SpawnData")
+            body.push_byte(0x0Au8)
+            push_nbt_raw_str(mut body, "entity")
+            body.push_byte(0x08u8)
+            push_nbt_raw_str(mut body, "id")
+            let sp_ent = if be_y[bi] < 0i16 { "minecraft:cave_spider" } else { "minecraft:zombie" }
+            push_nbt_raw_str(mut body, sp_ent)
+            body.push_byte(0x00u8)
+            body.push_byte(0x00u8)
+        }
+        body.push_byte(0x00u8)
+    }
+
+    if c.has_light {
+        let light_secs = n_secs + 2u64
+        let full_mask: u64 = (1u64 << light_secs) - 1u64
+        push_bitset_u64(mut body, c.light_sky_mask)
+        push_bitset_u64(mut body, c.light_block_mask)
+        push_bitset_u64(mut body, full_mask ^ c.light_sky_mask)
+        push_bitset_u64(mut body, full_mask ^ c.light_block_mask)
+
+        crimson.proto.push_varint(mut body, c.light_sky.len().to_i32())
+        for i in 0..c.light_sky.len() {
+            crimson.proto.push_varint(mut body, 2048)
+            body.push_bytes(c.light_sky[i])
+        }
+        crimson.proto.push_varint(mut body, c.light_block.len().to_i32())
+        for i in 0..c.light_block.len() {
+            crimson.proto.push_varint(mut body, 2048)
+            body.push_bytes(c.light_block[i])
+        }
+    } else {
+        let light_secs = n_secs + 2
+        let is_nether = n_secs == 16 && c.sections[0].biome == BIOME_NETHER_WASTES
+        let sky_mask: u64 = 0u64
+        let empty_sky_mask: u64 = 0u64
+        let blk_mask: u64 = 0u64
+        let empty_blk_mask: u64 = 0u64
+        let sky_count: i32 = 0
+        let blk_count: i32 = 0
+
+        for ls in 0..light_secs {
+            if is_nether {
+                empty_sky_mask = empty_sky_mask | (1u64 << ls)
+                if ls >= 1 && ls <= 9 {
+                    blk_mask = blk_mask | (1u64 << ls)
+                    blk_count += 1
+                } else {
+                    empty_blk_mask = empty_blk_mask | (1u64 << ls)
+                }
+            } else if n_secs == 16 {
+                sky_mask = sky_mask | (1u64 << ls)
+                sky_count += 1
+                empty_blk_mask = empty_blk_mask | (1u64 << ls)
+            } else {
+                if ls >= 7 {
+                    sky_mask = sky_mask | (1u64 << ls)
+                    sky_count += 1
+                } else {
+                    empty_sky_mask = empty_sky_mask | (1u64 << ls)
+                }
+                empty_blk_mask = empty_blk_mask | (1u64 << ls)
+            }
+        }
+        push_bitset_u64(mut body, sky_mask)
+        push_bitset_u64(mut body, blk_mask)
+        push_bitset_u64(mut body, empty_sky_mask)
+        push_bitset_u64(mut body, empty_blk_mask)
+
+        crimson.proto.push_varint(mut body, sky_count)
+        let full_light: [u8; 2048] = [0xFFu8; 2048]
+        for _ in 0..sky_count.to_u64() {
+            crimson.proto.push_varint(mut body, 2048)
+            body.push_bytes(full_light)
+        }
+        crimson.proto.push_varint(mut body, blk_count)
+        let amb_light: [u8; 2048] = [0x88u8; 2048]
+        for _ in 0..blk_count.to_u64() {
+            crimson.proto.push_varint(mut body, 2048)
+            body.push_bytes(amb_light)
+        }
+    }
+
+    c.wire_cache.clear()
+    crimson.proto.frame_packet(mut c.wire_cache, body, threshold, mut cs, mut cbuf)
+    c.wire_dirty = false
+}
+
+pub struct WireOut {
+    pub wire_cache: std.bytes.Bytes,
+    pub has_spawner: bool,
+}
+
+pub fn Chunk.build_wire_ro(
+    cx: i32,
+    cz: i32,
+    sections: Vec<Section>,
+    surface_hm: Vec<i32>,
+    sky_mask: u64,
+    block_mask: u64,
+    sky: Vec<[u8; 2048]>,
+    block: Vec<[u8; 2048]>,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> WireOut {
+    let n_secs = sections.len()
+    let sec_buf = std.bytes.Bytes.with_capacity(12288)
+    for s in 0..n_secs {
+        let sec = sections[s]
+        crimson.proto.push_i16_be(mut sec_buf, sec.non_empty)
+        crimson.proto.push_i16_be(mut sec_buf, sec.fluids)
+        push_section_blocks(mut sec_buf, sec)
+        push_section_biomes(mut sec_buf, sec)
+    }
+
+    let body = std.bytes.Bytes.with_capacity(sec_buf.len() + 4096)
+    crimson.proto.push_varint(mut body, 47)
+    crimson.proto.push_i32_be(mut body, cx)
+    crimson.proto.push_i32_be(mut body, cz)
+
+    crimson.proto.push_varint(mut body, 2)
+    crimson.proto.push_varint(mut body, 1)
+    push_heightmap_longs(mut body, surface_hm)
+    crimson.proto.push_varint(mut body, 4)
+    push_heightmap_longs(mut body, surface_hm)
+
+    crimson.proto.push_varint(mut body, sec_buf.len().to_i32())
+    body.push_bytes(sec_buf)
+
+    let be_xz: Vec<u8> = []
+    let be_y: Vec<i16> = []
+    let be_ty: Vec<i32> = []
+    let has_sp = false
+    let min_y_be: i32 = if n_secs == 24u64 { -64 } else { 0 }
+    for s in 0..n_secs {
+        let sec = sections[s]
+        if sec.uniform >= 0 { continue }
+        let base_y = min_y_be + s.to_i32() * 16
+        for bi in 0..4096u64 {
+            let st = sec.blocks[bi]
+            if st == 0u16 || st < 122u16 { continue }
+            let bt = block_entity_type_for_state(st)
+            if bt >= 0 {
+                if bt == 9 || bt == 43 { has_sp = true }
+                let lx = (bi & 15u64).to_u8()
+                let lz = ((bi >> 4u64) & 15u64).to_u8()
+                let ly = ((bi >> 8u64) & 15u64).to_i32()
+                be_xz.push((lx << 4u8) | lz)
+                be_y.push((base_y + ly).to_i16())
+                be_ty.push(bt)
+            }
+        }
+    }
+    crimson.proto.push_varint(mut body, be_ty.len().to_i32())
+    for bi in 0..be_ty.len() {
+        body.push_byte(be_xz[bi])
+        crimson.proto.push_i16_be(mut body, be_y[bi])
+        crimson.proto.push_varint(mut body, be_ty[bi])
+        body.push_byte(0x0Au8)
+        if be_ty[bi] == 9 {
+            push_nbt_short_be(mut body, "Delay", 20i16)
+            push_nbt_short_be(mut body, "MinSpawnDelay", 200i16)
+            push_nbt_short_be(mut body, "MaxSpawnDelay", 800i16)
+            push_nbt_short_be(mut body, "SpawnCount", 4i16)
+            push_nbt_short_be(mut body, "MaxNearbyEntities", 6i16)
+            push_nbt_short_be(mut body, "RequiredPlayerRange", 16i16)
+            push_nbt_short_be(mut body, "SpawnRange", 4i16)
+            body.push_byte(0x0Au8)
+            push_nbt_raw_str(mut body, "SpawnData")
+            body.push_byte(0x0Au8)
+            push_nbt_raw_str(mut body, "entity")
+            body.push_byte(0x08u8)
+            push_nbt_raw_str(mut body, "id")
+            let sp_ent = if be_y[bi] < 0i16 { "minecraft:cave_spider" } else { "minecraft:zombie" }
+            push_nbt_raw_str(mut body, sp_ent)
+            body.push_byte(0x00u8)
+            body.push_byte(0x00u8)
+        }
+        body.push_byte(0x00u8)
+    }
+
+    let light_secs = n_secs + 2u64
+    let full_mask: u64 = (1u64 << light_secs) - 1u64
+    push_bitset_u64(mut body, sky_mask)
+    push_bitset_u64(mut body, block_mask)
+    push_bitset_u64(mut body, full_mask ^ sky_mask)
+    push_bitset_u64(mut body, full_mask ^ block_mask)
+
+    crimson.proto.push_varint(mut body, sky.len().to_i32())
+    for i in 0..sky.len() {
+        crimson.proto.push_varint(mut body, 2048)
+        body.push_bytes(sky[i])
+    }
+    crimson.proto.push_varint(mut body, block.len().to_i32())
+    for i in 0..block.len() {
+        crimson.proto.push_varint(mut body, 2048)
+        body.push_bytes(block[i])
+    }
+
+    let wire = std.bytes.Bytes.with_capacity(4096)
+    crimson.proto.frame_packet(mut wire, body, threshold, mut cs, mut cbuf)
+    WireOut { wire_cache: move wire, has_spawner: has_sp }
+}
+
+test "mutable chunk edits and compressed cache" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let cbuf: Vec<u8> = []
+    let c = Chunk.generate(0, 0, 12345u64, 256, mut cs, mut cbuf)
+    assert c.wire_cache.len() > 200
+    assert c.wire_cache.len() < 8000
+    assert Chunk.get_block(c, 0, -64, 0) == crimson.blocks.BEDROCK
+    assert Chunk.get_block(c, 0, 200, 0) == crimson.blocks.AIR
+}

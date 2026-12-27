@@ -1,0 +1,1114 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.wg_noise
+
+// Exact MC 26.4.1 GradientNoise.GRADIENT table (16 entries)
+priv const GRAD_X: [f32; 16] = [
+    1.0f32, -1.0f32,  1.0f32, -1.0f32,
+    1.0f32, -1.0f32,  1.0f32, -1.0f32,
+    0.0f32,  0.0f32,  0.0f32,  0.0f32,
+    1.0f32,  0.0f32, -1.0f32,  0.0f32,
+]
+priv const GRAD_Y: [f32; 16] = [
+    1.0f32,  1.0f32, -1.0f32, -1.0f32,
+    0.0f32,  0.0f32,  0.0f32,  0.0f32,
+    1.0f32, -1.0f32,  1.0f32, -1.0f32,
+    1.0f32, -1.0f32,  1.0f32, -1.0f32,
+]
+priv const GRAD_Z: [f32; 16] = [
+    0.0f32,  0.0f32,  0.0f32,  0.0f32,
+    1.0f32,  1.0f32, -1.0f32, -1.0f32,
+    1.0f32,  1.0f32, -1.0f32, -1.0f32,
+    0.0f32,  1.0f32,  0.0f32, -1.0f32,
+]
+
+@derive(Copy)
+pub struct DensityVolume {
+    pub sx: i32,
+    pub sy: i32,
+    pub sz: i32,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub step_x: i32,
+    pub step_y: i32,
+    pub step_z: i32,
+}
+
+pub fn DensityVolume.unit(sx: i32, sy: i32, sz: i32, min_x: i32, min_y: i32, min_z: i32) -> DensityVolume {
+    DensityVolume {
+        sx: sx, sy: sy, sz: sz,
+        min_x: min_x, min_y: min_y, min_z: min_z,
+        step_x: 1, step_y: 1, step_z: 1,
+    }
+}
+
+pub fn DensityVolume.size(v: DensityVolume) -> u64 {
+    (v.sx * v.sy * v.sz).to_u64()
+}
+
+pub fn DensityVolume.stride_x(v: DensityVolume) -> i32 { v.sz * v.sy }
+pub fn DensityVolume.stride_z(v: DensityVolume) -> i32 { v.sy }
+
+pub fn DensityVolume.index(v: DensityVolume, x: i32, y: i32, z: i32) -> u64 {
+    ((x * v.sz + z) * v.sy + y).to_u64()
+}
+
+pub fn DensityVolume.block_x(v: DensityVolume, x: i32) -> i32 { v.min_x + x * v.step_x }
+pub fn DensityVolume.block_y(v: DensityVolume, y: i32) -> i32 { v.min_y + y * v.step_y }
+pub fn DensityVolume.block_z(v: DensityVolume, z: i32) -> i32 { v.min_z + z * v.step_z }
+
+pub fn DensityVolume.max_block_x(v: DensityVolume) -> i32 { v.min_x + (v.sx - 1) * v.step_x }
+pub fn DensityVolume.max_block_y(v: DensityVolume) -> i32 { v.min_y + (v.sy - 1) * v.step_y }
+pub fn DensityVolume.max_block_z(v: DensityVolume) -> i32 { v.min_z + (v.sz - 1) * v.step_z }
+
+pub fn DensityVolume.eq(a: DensityVolume, b: DensityVolume) -> bool {
+    a.sx == b.sx && a.sy == b.sy && a.sz == b.sz &&
+    a.min_x == b.min_x && a.min_y == b.min_y && a.min_z == b.min_z &&
+    a.step_x == b.step_x && a.step_y == b.step_y && a.step_z == b.step_z
+}
+
+pub fn DensityVolume.index_of_block(v: DensityVolume, bx: i32, by: i32, bz: i32) -> i32 {
+    let dx = bx - v.min_x
+    if dx < 0 || dx % v.step_x != 0 { return -1 }
+    let x = dx / v.step_x
+    if x >= v.sx { return -1 }
+    let dy = by - v.min_y
+    if dy < 0 || dy % v.step_y != 0 { return -1 }
+    let y = dy / v.step_y
+    if y >= v.sy { return -1 }
+    let dz = bz - v.min_z
+    if dz < 0 || dz % v.step_z != 0 { return -1 }
+    let z = dz / v.step_z
+    if z >= v.sz { return -1 }
+    (x * v.sz + z) * v.sy + y
+}
+
+pub fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+pub fn floor_mod(a: i32, b: i32) -> i32 {
+    a - floor_div(a, b) * b
+}
+
+pub fn floor_f64(x: f64) -> i32 {
+    let i = x.to_i32()
+    if x < i.to_f64() { i - 1 } else { i }
+}
+
+pub fn floor_f32(x: f32) -> i32 {
+    let i = x.to_i32()
+    if x < i.to_f32() { i - 1 } else { i }
+}
+
+pub fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn lerp_f32(t: f32, a: f32, b: f32) -> f32 {
+    a + t * (b - a)
+}
+
+pub fn lerp2_f32(ax: f32, ay: f32, x00: f32, x10: f32, x01: f32, x11: f32) -> f32 {
+    lerp_f32(ay, lerp_f32(ax, x00, x10), lerp_f32(ax, x01, x11))
+}
+
+pub fn lerp3_f32(
+    ax: f32, ay: f32, az: f32,
+    x000: f32, x100: f32, x010: f32, x110: f32,
+    x001: f32, x101: f32, x011: f32, x111: f32,
+) -> f32 {
+    lerp_f32(
+        az,
+        lerp2_f32(ax, ay, x000, x100, x010, x110),
+        lerp2_f32(ax, ay, x001, x101, x011, x111),
+    )
+}
+
+pub fn smoothstep_f32(x: f32) -> f32 {
+    x * x * x * (x * (x * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+pub fn squeeze_f32(x: f32) -> f32 {
+    let c = clamp_f32(x, -1.0f32, 1.0f32)
+    c / 2.0f32 - (c * c * c) / 24.0f32
+}
+
+pub fn ensure_len(mut buf: Vec<f32>, n: u64) {
+    if buf.len() < n {
+        let i = buf.len()
+        while i < n {
+            buf.push(0.0f32)
+            i += 1
+        }
+    }
+}
+
+pub fn fill_buf(mut buf: Vec<f32>, n: u64, val: f32) {
+    ensure_len(mut buf, n)
+    for i in 0..n {
+        buf[i] = val
+    }
+}
+
+pub fn copy_buf(mut dst: Vec<f32>, src: Vec<f32>, n: u64) {
+    ensure_len(mut dst, n)
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+}
+
+// Per-chunk cache slot for minecraft:cache nodes
+pub struct CacheSlot {
+    pub valid: bool,
+    pub vol: DensityVolume,
+    pub data: Vec<f32>,
+}
+
+pub fn CacheSlot.new() -> CacheSlot {
+    CacheSlot {
+        valid: false,
+        vol: DensityVolume.unit(0, 0, 0, 0, 0, 0),
+        data: Vec.new(),
+    }
+}
+
+pub fn CacheSlot.reset(mut s: CacheSlot) {
+    s.valid = false
+}
+
+// Wrap coordinate matching GradientNoise.wrap
+priv const HALF_ROUND_OFF: f64 = 16777215.999999998
+
+priv fn wrap_coord(x: f64) -> f64 {
+    if x >= -HALF_ROUND_OFF && x < HALF_ROUND_OFF {
+        return x
+    }
+    x - std.f64.floor(x / 33554432.0 + 0.5) * 33554432.0
+}
+
+// Exact MC 26.4.1 PerlinNoise & SmearedPerlinNoise
+pub struct PerlinNoise {
+    pub perms: [u8; 256],
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub offset_z: f64,
+    pub fudge_y_scale: f64,
+    pub is_smeared: bool,
+}
+
+pub fn PerlinNoise.from_xoroshiro(mut rng: crimson.random.XoroshiroRandomSource) -> PerlinNoise {
+    let ox = rng.next_double() * 256.0
+    let oy = rng.next_double() * 256.0
+    let oz = rng.next_double() * 256.0
+    let perms: [u8; 256] = [0; 256]
+    for i in 0..256u64 { perms[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = i + rng.bounded(256 - i)
+        let tmp = perms[i]
+        perms[i] = perms[j]
+        perms[j] = tmp
+    }
+    PerlinNoise { perms: perms, offset_x: ox, offset_y: oy, offset_z: oz, fudge_y_scale: 0.0, is_smeared: false }
+}
+
+pub fn PerlinNoise.from_legacy(mut rng: crimson.random.Lcg48Rng) -> PerlinNoise {
+    let ox = rng.next_double() * 256.0
+    let oy = rng.next_double() * 256.0
+    let oz = rng.next_double() * 256.0
+    let perms: [u8; 256] = [0; 256]
+    for i in 0..256u64 { perms[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = i + rng.bounded(256 - i)
+        let tmp = perms[i]
+        perms[i] = perms[j]
+        perms[j] = tmp
+    }
+    PerlinNoise { perms: perms, offset_x: ox, offset_y: oy, offset_z: oz, fudge_y_scale: 0.0, is_smeared: false }
+}
+
+pub fn PerlinNoise.smeared_xoroshiro(mut rng: crimson.random.XoroshiroRandomSource, fudge: f64) -> PerlinNoise {
+    let p = PerlinNoise.from_xoroshiro(mut rng)
+    p.fudge_y_scale = fudge
+    p.is_smeared = true
+    p
+}
+
+pub fn PerlinNoise.smeared_legacy(mut rng: crimson.random.Lcg48Rng, fudge: f64) -> PerlinNoise {
+    let p = PerlinNoise.from_legacy(mut rng)
+    p.fudge_y_scale = fudge
+    p.is_smeared = true
+    p
+}
+
+@overflow(wrap)
+priv fn perm(p: PerlinNoise, x: i32) -> i32 {
+    p.perms[(x & 255).to_u64()].to_i32()
+}
+
+priv fn grad_dot(hash: i32, x: f32, y: f32, z: f32) -> f32 {
+    let g = (hash & 15).to_u64()
+    GRAD_X[g] * x + GRAD_Y[g] * y + GRAD_Z[g] * z
+}
+
+priv fn compute_fudge_y(fudge_y_scale: f64, orig_y: f64, rel_y: f64) -> f64 {
+    let limit = if orig_y >= 0.0 && orig_y < rel_y { orig_y } else { rel_y }
+    std.f64.floor(limit / fudge_y_scale + (1.0e-7f32).to_f64()) * fudge_y_scale
+}
+
+@overflow(wrap)
+pub fn PerlinNoise.get(p: PerlinNoise, _x: f64, _y: f64, _z: f64) -> f32 {
+    let x = wrap_coord(_x) + p.offset_x
+    let y = wrap_coord(_y) + p.offset_y
+    let z = wrap_coord(_z) + p.offset_z
+    let fx = floor_f64(x)
+    let fy = floor_f64(y)
+    let fz = floor_f64(z)
+    let rx = (x - fx.to_f64()).to_f32()
+    let ry_d = y - fy.to_f64()
+    let rz = (z - fz.to_f64()).to_f32()
+    let orig_ry = ry_d.to_f32()
+    let ry = if p.is_smeared {
+        (ry_d - compute_fudge_y(p.fudge_y_scale, _y, ry_d)).to_f32()
+    } else {
+        orig_ry
+    }
+    let x0 = perm(p, fx)
+    let x1 = perm(p, fx + 1)
+    let xy00 = perm(p, x0 + fy)
+    let xy01 = perm(p, x0 + fy + 1)
+    let xy10 = perm(p, x1 + fy)
+    let xy11 = perm(p, x1 + fy + 1)
+    let d000 = grad_dot(perm(p, xy00 + fz), rx, ry, rz)
+    let d100 = grad_dot(perm(p, xy10 + fz), rx - 1.0f32, ry, rz)
+    let d010 = grad_dot(perm(p, xy01 + fz), rx, ry - 1.0f32, rz)
+    let d110 = grad_dot(perm(p, xy11 + fz), rx - 1.0f32, ry - 1.0f32, rz)
+    let d001 = grad_dot(perm(p, xy00 + fz + 1), rx, ry, rz - 1.0f32)
+    let d101 = grad_dot(perm(p, xy10 + fz + 1), rx - 1.0f32, ry, rz - 1.0f32)
+    let d011 = grad_dot(perm(p, xy01 + fz + 1), rx, ry - 1.0f32, rz - 1.0f32)
+    let d111 = grad_dot(perm(p, xy11 + fz + 1), rx - 1.0f32, ry - 1.0f32, rz - 1.0f32)
+    let ax = smoothstep_f32(rx)
+    let ay = smoothstep_f32(orig_ry)
+    let az = smoothstep_f32(rz)
+    lerp3_f32(ax, ay, az, d000, d100, d010, d110, d001, d101, d011, d111)
+}
+
+@overflow(wrap)
+pub fn PerlinNoise.add_to_volume(
+    p: PerlinNoise,
+    mut buf: Vec<f32>,
+    vol: DensityVolume,
+    xz_scale: f64,
+    y_scale: f64,
+    amplitude: f32,
+) {
+    let d000xz = 0.0f32
+    let d100xz = 0.0f32
+    let d010xz = 0.0f32
+    let d110xz = 0.0f32
+    let d001xz = 0.0f32
+    let d101xz = 0.0f32
+    let d011xz = 0.0f32
+    let d111xz = 0.0f32
+    let g000y = 0.0f32
+    let g100y = 0.0f32
+    let g010y = 0.0f32
+    let g110y = 0.0f32
+    let g001y = 0.0f32
+    let g101y = 0.0f32
+    let g011y = 0.0f32
+    let g111y = 0.0f32
+    let index = 0u64
+
+    for ix in 0..vol.sx {
+        let x = wrap_coord(vol.block_x(ix).to_f64() * xz_scale) + p.offset_x
+        let fx = floor_f64(x)
+        let rx = (x - fx.to_f64()).to_f32()
+        let x0 = perm(p, fx)
+        let x1 = perm(p, fx + 1)
+        let ax = smoothstep_f32(rx)
+
+        for iz in 0..vol.sz {
+            let z = wrap_coord(vol.block_z(iz).to_f64() * xz_scale) + p.offset_z
+            let fz = floor_f64(z)
+            let rz = (z - fz.to_f64()).to_f32()
+            let az = smoothstep_f32(rz)
+            let last_fy = -2147483647 - 1
+
+            for iy in 0..vol.sy {
+                let orig_y = vol.block_y(iy).to_f64() * y_scale
+                let y = wrap_coord(orig_y) + p.offset_y
+                let fy = floor_f64(y)
+                let ry_d = y - fy.to_f64()
+                let orig_ry = ry_d.to_f32()
+                let ay = smoothstep_f32(orig_ry)
+
+                if last_fy != fy {
+                    let xy00 = perm(p, x0 + fy)
+                    let xy01 = perm(p, x0 + fy + 1)
+                    let xy10 = perm(p, x1 + fy)
+                    let xy11 = perm(p, x1 + fy + 1)
+                    let h000 = (perm(p, xy00 + fz) & 15).to_u64()
+                    d000xz = GRAD_X[h000] * rx + GRAD_Z[h000] * rz
+                    g000y = GRAD_Y[h000]
+                    let h100 = (perm(p, xy10 + fz) & 15).to_u64()
+                    d100xz = GRAD_X[h100] * (rx - 1.0f32) + GRAD_Z[h100] * rz
+                    g100y = GRAD_Y[h100]
+                    let h010 = (perm(p, xy01 + fz) & 15).to_u64()
+                    d010xz = GRAD_X[h010] * rx + GRAD_Z[h010] * rz
+                    g010y = GRAD_Y[h010]
+                    let h110 = (perm(p, xy11 + fz) & 15).to_u64()
+                    d110xz = GRAD_X[h110] * (rx - 1.0f32) + GRAD_Z[h110] * rz
+                    g110y = GRAD_Y[h110]
+                    let h001 = (perm(p, xy00 + fz + 1) & 15).to_u64()
+                    d001xz = GRAD_X[h001] * rx + GRAD_Z[h001] * (rz - 1.0f32)
+                    g001y = GRAD_Y[h001]
+                    let h101 = (perm(p, xy10 + fz + 1) & 15).to_u64()
+                    d101xz = GRAD_X[h101] * (rx - 1.0f32) + GRAD_Z[h101] * (rz - 1.0f32)
+                    g101y = GRAD_Y[h101]
+                    let h011 = (perm(p, xy01 + fz + 1) & 15).to_u64()
+                    d011xz = GRAD_X[h011] * rx + GRAD_Z[h011] * (rz - 1.0f32)
+                    g011y = GRAD_Y[h011]
+                    let h111 = (perm(p, xy11 + fz + 1) & 15).to_u64()
+                    d111xz = GRAD_X[h111] * (rx - 1.0f32) + GRAD_Z[h111] * (rz - 1.0f32)
+                    g111y = GRAD_Y[h111]
+                    last_fy = fy
+                }
+
+                let ry = if p.is_smeared {
+                    (ry_d - compute_fudge_y(p.fudge_y_scale, orig_y, ry_d)).to_f32()
+                } else {
+                    orig_ry
+                }
+                let val = lerp3_f32(
+                    ax, ay, az,
+                    d000xz + g000y * ry,
+                    d100xz + g100y * ry,
+                    d010xz + g010y * (ry - 1.0f32),
+                    d110xz + g110y * (ry - 1.0f32),
+                    d001xz + g001y * ry,
+                    d101xz + g101y * ry,
+                    d011xz + g011y * (ry - 1.0f32),
+                    d111xz + g111y * (ry - 1.0f32),
+                )
+                buf[index] = buf[index] + amplitude * val
+                index += 1
+            }
+        }
+    }
+}
+
+pub struct NoiseLayer {
+    pub noise: PerlinNoise,
+    pub frequency: f64,
+    pub amplitude: f32,
+}
+
+pub struct NoiseStack {
+    pub layers: Vec<NoiseLayer>,
+}
+
+pub fn NoiseStack.get(s: NoiseStack, x: f64, y: f64, z: f64) -> f32 {
+    let val = 0.0f32
+    for i in 0..s.layers.len() {
+        let f = s.layers[i].frequency
+        val = val + s.layers[i].amplitude * s.layers[i].noise.get(x * f, y * f, z * f)
+    }
+    val
+}
+
+pub fn NoiseStack.add_to_volume(
+    s: NoiseStack,
+    mut buf: Vec<f32>,
+    vol: DensityVolume,
+    xz_scale: f64,
+    y_scale: f64,
+    amplitude: f32,
+) {
+    for i in 0..s.layers.len() {
+        let f = s.layers[i].frequency
+        s.layers[i].noise.add_to_volume(mut buf, vol, xz_scale * f, y_scale * f, amplitude * s.layers[i].amplitude)
+    }
+}
+
+priv fn pow2(exp: i32) -> f64 {
+    if exp >= 0 {
+        let r: f64 = 1.0
+        let i: i32 = 0
+        while i < exp { r = r * 2.0; i += 1 }
+        r
+    } else {
+        let r: f64 = 1.0
+        let n = -exp
+        let i: i32 = 0
+        while i < n { r = r * 0.5; i += 1 }
+        r
+    }
+}
+
+priv fn octave_seed_name(oct: i32) -> str {
+    "octave_${oct}"
+}
+
+// Exact NormalNoise.create (MC 26.4.1) for XoroshiroRandomSource
+pub fn build_normal_noise_xoro(
+    mut rng: crimson.random.XoroshiroRandomSource,
+    base_octave: i32,
+    octave_count: i32,
+    base_amplitude: f64,
+    mods: Vec<f64>,
+) -> NoiseStack {
+    let first_random = rng.fork_positional()
+    let second_random = rng.fork_positional()
+
+    // buildOctaves (normalize = true in all 65 MC 26.4.1 noises)
+    let freq = pow2(base_octave)
+    let amp = base_amplitude * (pow2(octave_count - 1) / (pow2(octave_count) - 1.0))
+
+    let oct_idx: Vec<i32> = Vec.new()
+    let oct_freq: Vec<f64> = Vec.new()
+    let oct_amp: Vec<f64> = Vec.new()
+    let target_amp = 0.0
+    let variance = 0.0
+
+    for i in 0..octave_count {
+        let m = if mods.len() == 0 { 1.0 } else { mods[i.to_u64()] }
+        if m != 0.0 {
+            let ma = amp * m
+            let abs_a = if ma < 0.0 { -ma } else { ma }
+            oct_idx.push(base_octave + i)
+            oct_freq.push(freq)
+            oct_amp.push(ma)
+            target_amp = target_amp + abs_a
+            let dev = 0.2702247831245211 * abs_a
+            variance = variance + dev * dev
+        }
+        freq = freq * 2.0
+        amp = amp * 0.5
+    }
+
+    let input_dev = std.f64.sqrt(variance)
+    let norm = if input_dev == 0.0 {
+        0.0
+    } else {
+        (target_amp * 0.3333333333333333) / (input_dev * std.f64.sqrt(2.0))
+    }
+
+    let layers: Vec<NoiseLayer> = Vec.new()
+    for i in 0..oct_idx.len() {
+        let name = octave_seed_name(oct_idx[i])
+        let r1 = first_random.named(name)
+        let r2 = second_random.named(name)
+        let n1 = PerlinNoise.from_xoroshiro(mut r1)
+        let n2 = PerlinNoise.from_xoroshiro(mut r2)
+        let vf = (norm * oct_amp[i]).to_f32()
+        layers.push(NoiseLayer { noise: n1, frequency: oct_freq[i], amplitude: vf })
+        layers.push(NoiseLayer { noise: n2, frequency: oct_freq[i] * 1.0181268882175227, amplitude: vf })
+    }
+    NoiseStack { layers: layers }
+}
+
+// Exact NormalNoise.create for Lcg48Rng (when use_legacy_random_source = true, e.g. Nether/End)
+pub fn build_normal_noise_legacy(
+    mut rng: crimson.random.Lcg48Rng,
+    base_octave: i32,
+    octave_count: i32,
+    base_amplitude: f64,
+    mods: Vec<f64>,
+) -> NoiseStack {
+    let first_random = rng.fork_positional()
+    let second_random = rng.fork_positional()
+
+    let freq = pow2(base_octave)
+    let amp = base_amplitude * (pow2(octave_count - 1) / (pow2(octave_count) - 1.0))
+
+    let oct_idx: Vec<i32> = Vec.new()
+    let oct_freq: Vec<f64> = Vec.new()
+    let oct_amp: Vec<f64> = Vec.new()
+    let target_amp = 0.0
+    let variance = 0.0
+
+    for i in 0..octave_count {
+        let m = if mods.len() == 0 { 1.0 } else { mods[i.to_u64()] }
+        if m != 0.0 {
+            let ma = amp * m
+            let abs_a = if ma < 0.0 { -ma } else { ma }
+            oct_idx.push(base_octave + i)
+            oct_freq.push(freq)
+            oct_amp.push(ma)
+            target_amp = target_amp + abs_a
+            let dev = 0.2702247831245211 * abs_a
+            variance = variance + dev * dev
+        }
+        freq = freq * 2.0
+        amp = amp * 0.5
+    }
+
+    let input_dev = std.f64.sqrt(variance)
+    let norm = if input_dev == 0.0 {
+        0.0
+    } else {
+        (target_amp * 0.3333333333333333) / (input_dev * std.f64.sqrt(2.0))
+    }
+
+    let layers: Vec<NoiseLayer> = Vec.new()
+    for i in 0..oct_idx.len() {
+        let name = octave_seed_name(oct_idx[i])
+        let r1 = first_random.named(name)
+        let r2 = second_random.named(name)
+        let n1 = PerlinNoise.from_legacy(mut r1)
+        let n2 = PerlinNoise.from_legacy(mut r2)
+        let vf = (norm * oct_amp[i]).to_f32()
+        layers.push(NoiseLayer { noise: n1, frequency: oct_freq[i], amplitude: vf })
+        layers.push(NoiseLayer { noise: n2, frequency: oct_freq[i] * 1.0181268882175227, amplitude: vf })
+    }
+    NoiseStack { layers: layers }
+}
+
+priv fn skip_legacy_octave(mut rng: crimson.random.Lcg48Rng) {
+    for _ in 0..262 {
+        let _ = rng.next_int()
+    }
+}
+
+priv fn legacy_fbm_nether_single(
+    mut rng: crimson.random.Lcg48Rng,
+    first_octave: i32,
+    octave_count: i32,
+    mods: Vec<f64>,
+) -> NoiseStack {
+    let zero_idx = -first_octave
+    let has_level: Vec<bool> = Vec.new()
+    let levels: Vec<PerlinNoise> = Vec.new()
+    for _ in 0..octave_count {
+        has_level.push(false)
+        levels.push(PerlinNoise { perms: [0; 256], offset_x: 0.0, offset_y: 0.0, offset_z: 0.0, fudge_y_scale: 0.0, is_smeared: false })
+    }
+    let zero_noise = PerlinNoise.from_legacy(mut rng)
+    if zero_idx >= 0 && zero_idx < octave_count {
+        let m0 = if mods.len() == 0 { 1.0 } else { mods[zero_idx.to_u64()] }
+        if m0 != 0.0 {
+            has_level[zero_idx.to_u64()] = true
+            levels[zero_idx.to_u64()] = zero_noise
+        }
+    }
+    let i = zero_idx - 1
+    while i >= 0 {
+        if i < octave_count {
+            let m = if mods.len() == 0 { 1.0 } else { mods[i.to_u64()] }
+            if m != 0.0 {
+                has_level[i.to_u64()] = true
+                levels[i.to_u64()] = PerlinNoise.from_legacy(mut rng)
+            } else {
+                skip_legacy_octave(mut rng)
+            }
+        } else {
+            skip_legacy_octave(mut rng)
+        }
+        i -= 1
+    }
+    let factor = pow2(-zero_idx)
+    let vf = pow2(octave_count - 1) / (pow2(octave_count) - 1.0)
+    let layers: Vec<NoiseLayer> = Vec.new()
+    for j in 0..octave_count {
+        let ju = j.to_u64()
+        if has_level[ju] {
+            let m = if mods.len() == 0 { 1.0 } else { mods[ju] }
+            layers.push(NoiseLayer { noise: levels[ju], frequency: factor, amplitude: (vf * m).to_f32() })
+        }
+        factor = factor * 2.0
+        vf = vf / 2.0
+    }
+    NoiseStack { layers: layers }
+}
+
+// Exact NormalNoise.createForLegacyNetherBiome (MC 26.4.1)
+pub fn build_legacy_nether_biome_noise(
+    mut rng: crimson.random.Lcg48Rng,
+    base_octave: i32,
+    octave_count: i32,
+    base_amplitude: f64,
+    mods: Vec<f64>,
+) -> NoiseStack {
+    // Compute normalizationFactor exactly as in NormalNoise constructor
+    let freq = pow2(base_octave)
+    let amp = base_amplitude * (pow2(octave_count - 1) / (pow2(octave_count) - 1.0))
+    let target_amp = 0.0
+    let variance = 0.0
+    for i in 0..octave_count {
+        let m = if mods.len() == 0 { 1.0 } else { mods[i.to_u64()] }
+        if m != 0.0 {
+            let ma = amp * m
+            let abs_a = if ma < 0.0 { -ma } else { ma }
+            target_amp = target_amp + abs_a
+            let dev = 0.2702247831245211 * abs_a
+            variance = variance + dev * dev
+        }
+        freq = freq * 2.0
+        amp = amp * 0.5
+    }
+    let input_dev = std.f64.sqrt(variance)
+    let norm = if input_dev == 0.0 {
+        0.0
+    } else {
+        (target_amp * 0.3333333333333333) / (input_dev * std.f64.sqrt(2.0))
+    }
+
+    let first = legacy_fbm_nether_single(mut rng, base_octave, octave_count, mods)
+    let second = legacy_fbm_nether_single(mut rng, base_octave, octave_count, mods)
+    let vf = (norm * base_amplitude).to_f32()
+    let layers: Vec<NoiseLayer> = Vec.new()
+    for i in 0..first.layers.len() {
+        layers.push(NoiseLayer {
+            noise: first.layers[i].noise,
+            frequency: first.layers[i].frequency,
+            amplitude: first.layers[i].amplitude * vf,
+        })
+    }
+    for i in 0..second.layers.len() {
+        layers.push(NoiseLayer {
+            noise: second.layers[i].noise,
+            frequency: second.layers[i].frequency * 1.0181268882175227,
+            amplitude: second.layers[i].amplitude * vf,
+        })
+    }
+    NoiseStack { layers: layers }
+}
+
+// Exact MC 26.4.1 BlendedNoise (old_blended_noise)
+pub struct BlendedNoise {
+    pub min_limit: NoiseStack,
+    pub max_limit: NoiseStack,
+    pub main: NoiseStack,
+    pub xz_mult: f64,
+    pub y_mult: f64,
+    pub xz_factor: f64,
+    pub y_factor: f64,
+}
+
+priv fn create_fbm_xoro(mut rng: crimson.random.XoroshiroRandomSource, first_octave: i32, smear_y: f64, init_vf: f64) -> NoiseStack {
+    let octaves = -first_octave + 1
+    let factor = 1.0
+    let vf = init_vf / (pow2(octaves) - 1.0)
+    let layers: Vec<NoiseLayer> = Vec.new()
+    for _ in 0..octaves {
+        layers.push(NoiseLayer {
+            noise: PerlinNoise.smeared_xoroshiro(mut rng, smear_y * factor),
+            frequency: factor,
+            amplitude: vf.to_f32(),
+        })
+        factor = factor / 2.0
+        vf = vf * 2.0
+    }
+    NoiseStack { layers: layers }
+}
+
+priv fn create_fbm_legacy(mut rng: crimson.random.Lcg48Rng, first_octave: i32, smear_y: f64, init_vf: f64) -> NoiseStack {
+    let octaves = -first_octave + 1
+    let factor = 1.0
+    let vf = init_vf / (pow2(octaves) - 1.0)
+    let layers: Vec<NoiseLayer> = Vec.new()
+    for _ in 0..octaves {
+        layers.push(NoiseLayer {
+            noise: PerlinNoise.smeared_legacy(mut rng, smear_y * factor),
+            frequency: factor,
+            amplitude: vf.to_f32(),
+        })
+        factor = factor / 2.0
+        vf = vf * 2.0
+    }
+    NoiseStack { layers: layers }
+}
+
+pub fn BlendedNoise.new_xoro(
+    mut rng: crimson.random.XoroshiroRandomSource,
+    xz_scale: f64, y_scale: f64, xz_factor: f64, y_factor: f64, smear_mult: f64,
+) -> BlendedNoise {
+    let xz_mult = 684.412 * xz_scale
+    let y_mult = 684.412 * y_scale
+    let limit_smear = y_mult * smear_mult
+    let main_smear = limit_smear / y_factor
+    let limit_f = (0.99998474f32).to_f64()
+    let min_l = create_fbm_xoro(mut rng, -15, limit_smear, limit_f)
+    let max_l = create_fbm_xoro(mut rng, -15, limit_smear, limit_f)
+    let main_n = create_fbm_xoro(mut rng, -7, main_smear, 12.75)
+    BlendedNoise {
+        min_limit: min_l, max_limit: max_l, main: main_n,
+        xz_mult: xz_mult, y_mult: y_mult, xz_factor: xz_factor, y_factor: y_factor,
+    }
+}
+
+pub fn BlendedNoise.new_legacy(
+    mut rng: crimson.random.Lcg48Rng,
+    xz_scale: f64, y_scale: f64, xz_factor: f64, y_factor: f64, smear_mult: f64,
+) -> BlendedNoise {
+    let xz_mult = 684.412 * xz_scale
+    let y_mult = 684.412 * y_scale
+    let limit_smear = y_mult * smear_mult
+    let main_smear = limit_smear / y_factor
+    let limit_f = (0.99998474f32).to_f64()
+    let min_l = create_fbm_legacy(mut rng, -15, limit_smear, limit_f)
+    let max_l = create_fbm_legacy(mut rng, -15, limit_smear, limit_f)
+    let main_n = create_fbm_legacy(mut rng, -7, main_smear, 12.75)
+    BlendedNoise {
+        min_limit: min_l, max_limit: max_l, main: main_n,
+        xz_mult: xz_mult, y_mult: y_mult, xz_factor: xz_factor, y_factor: y_factor,
+    }
+}
+
+pub fn BlendedNoise.sample_value(b: BlendedNoise, bx: i32, by: i32, bz: i32) -> f32 {
+    let x = bx.to_f64()
+    let y = by.to_f64()
+    let z = bz.to_f64()
+    let main_v = b.main.get(x * (b.xz_mult / b.xz_factor), y * (b.y_mult / b.y_factor), z * (b.xz_mult / b.xz_factor))
+    let alpha = clamp_f32(main_v + 0.5f32, 0.0f32, 1.0f32)
+    if alpha == 0.0f32 {
+        return b.min_limit.get(x * b.xz_mult, y * b.y_mult, z * b.xz_mult)
+    }
+    if alpha == 1.0f32 {
+        return b.max_limit.get(x * b.xz_mult, y * b.y_mult, z * b.xz_mult)
+    }
+    let lo = b.min_limit.get(x * b.xz_mult, y * b.y_mult, z * b.xz_mult)
+    let hi = b.max_limit.get(x * b.xz_mult, y * b.y_mult, z * b.xz_mult)
+    lerp_f32(alpha, lo, hi)
+}
+
+pub fn BlendedNoise.sample_volume(
+    b: BlendedNoise,
+    mut out: Vec<f32>,
+    vol: DensityVolume,
+) {
+    let n = vol.size()
+    fill_buf(mut out, n, 0.0f32)
+    b.main.add_to_volume(mut out, vol, b.xz_mult / b.xz_factor, b.y_mult / b.y_factor, 1.0f32)
+    for i in 0..n {
+        out[i] = clamp_f32(out[i] + 0.5f32, 0.0f32, 1.0f32)
+    }
+    let b1: Vec<f32> = Vec.new()
+    fill_buf(mut b1, n, 0.0f32)
+    b.min_limit.add_to_volume(mut b1, vol, b.xz_mult, b.y_mult, 1.0f32)
+    let b2: Vec<f32> = Vec.new()
+    fill_buf(mut b2, n, 0.0f32)
+    b.max_limit.add_to_volume(mut b2, vol, b.xz_mult, b.y_mult, 1.0f32)
+    for i in 0..n {
+        let a = out[i]
+        if a == 0.0f32 { out[i] = b1[i] }
+        else if a == 1.0f32 { out[i] = b2[i] }
+        else { out[i] = lerp_f32(a, b1[i], b2[i]) }
+    }
+}
+
+// Exact MC 26.4.1 SimplexNoise & EndIslandFunction
+pub struct EndIslands {
+    pub perms: [u8; 256],
+}
+
+pub fn EndIslands.new(seed: u64) -> EndIslands {
+    let rng = crimson.random.Lcg48Rng.new(seed)
+    for _ in 0..17292 {
+        let _ = rng.next_int()
+    }
+    // SimplexNoise(random, discardNoiseOffset = true): still consumes 3 nextDouble()!
+    let _ = rng.next_double()
+    let _ = rng.next_double()
+    let _ = rng.next_double()
+    let perms: [u8; 256] = [0; 256]
+    for i in 0..256u64 { perms[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = i + rng.bounded(256 - i)
+        let tmp = perms[i]
+        perms[i] = perms[j]
+        perms[j] = tmp
+    }
+    EndIslands { perms: perms }
+}
+
+@overflow(wrap)
+priv fn simplex_perm(e: EndIslands, x: i32) -> i32 {
+    e.perms[(x & 255).to_u64()].to_i32()
+}
+
+priv fn simplex_corner(gi: i32, x: f64, y: f64) -> f64 {
+    let t = 0.5 - x * x - y * y
+    if t < 0.0 { return 0.0 }
+    t = t * t
+    let g = gi.to_u64()
+    t * t * (GRAD_X[g].to_f64() * x + GRAD_Y[g].to_f64() * y)
+}
+
+@overflow(wrap)
+priv fn simplex_2d(e: EndIslands, xin: f64, yin: f64) -> f32 {
+    let f2 = 0.3660254037844386
+    let g2 = 0.21132486540518713
+    let s = (xin + yin) * f2
+    let i = floor_f64(xin + s)
+    let j = floor_f64(yin + s)
+    let t = (i + j).to_f64() * g2
+    let x0 = xin - (i.to_f64() - t)
+    let y0 = yin - (j.to_f64() - t)
+    let i1 = if x0 > y0 { 1 } else { 0 }
+    let j1 = if x0 > y0 { 0 } else { 1 }
+    let x1 = x0 - i1.to_f64() + g2
+    let y1 = y0 - j1.to_f64() + g2
+    let x2 = x0 - 1.0 + 2.0 * g2
+    let y2 = y0 - 1.0 + 2.0 * g2
+    let ii = i & 255
+    let jj = j & 255
+    let gi0 = simplex_perm(e, ii + simplex_perm(e, jj)) % 12
+    let gi1 = simplex_perm(e, ii + i1 + simplex_perm(e, jj + j1)) % 12
+    let gi2 = simplex_perm(e, ii + 1 + simplex_perm(e, jj + 1)) % 12
+    let n0 = simplex_corner(gi0, x0, y0)
+    let n1 = simplex_corner(gi1, x1, y1)
+    let n2 = simplex_corner(gi2, x2, y2)
+    (70.0 * (n0 + n1 + n2)).to_f32()
+}
+
+pub fn EndIslands.sample_value(e: EndIslands, bx: i32, bz: i32) -> f32 {
+    // Java integer division truncates toward zero!
+    let section_x = bx / 8
+    let section_z = bz / 8
+    let chunk_x = section_x / 2
+    let chunk_z = section_z / 2
+    let sub_x = section_x % 2
+    let sub_z = section_z % 2
+    let doffs = -100.0f32
+    let xo: i32 = -12
+    while xo <= 12 {
+        let zo: i32 = -12
+        while zo <= 12 {
+            let tcx = (chunk_x + xo).to_i64()
+            let tcz = (chunk_z + zo).to_i64()
+            if tcx * tcx + tcz * tcz > 4096i64 {
+                if simplex_2d(e, tcx.to_f64(), tcz.to_f64()) < -0.9f32 {
+                    let ax = abs_f32(tcx.to_f32())
+                    let az = abs_f32(tcz.to_f32())
+                    let island_size = ((ax * 3439.0f32 + az * 147.0f32) % 13.0f32) + 9.0f32
+                    let xd = (sub_x - xo * 2).to_f32()
+                    let zd = (sub_z - zo * 2).to_f32()
+                    let raw = 100.0f32 - std.f32.sqrt(xd * xd + zd * zd) * island_size
+                    let clamped = clamp_f32(raw, -100.0f32, 80.0f32)
+                    if clamped > doffs { doffs = clamped }
+                }
+            }
+            zo += 1
+        }
+        xo += 1
+    }
+    (doffs - 8.0f32) / 128.0f32
+}
+
+pub fn EndIslands.sample_volume(e: EndIslands, mut out: Vec<f32>, vol: DensityVolume) {
+    ensure_len(mut out, vol.size())
+    for ix in 0..vol.sx {
+        let bx = vol.block_x(ix)
+        for iz in 0..vol.sz {
+            let bz = vol.block_z(iz)
+            let v = e.sample_value(bx, bz)
+            let base = vol.index(ix, 0, iz)
+            for iy in 0..vol.sy.to_u64() {
+                out[base + iy] = v
+            }
+        }
+    }
+}
+
+// Exact MC 26.4.1 PolymorphicUpscaler (INTERPOLATE_LINEAR along X, Z, Y)
+// Handles arbitrary outputVolume step and alignment, matching UpscaleFunction.Axis.planUpsample!
+pub fn compute_upscale_cell_vol(
+    out_vol: DensityVolume,
+    csx: i32, csy: i32, csz: i32,
+) -> DensityVolume {
+    // Check each axis: if cell_size == 1 or exact vertex aligned, cell_step matches; else cell grid
+    let min_cx = floor_div(out_vol.min_x, csx)
+    let max_cx = floor_div(out_vol.max_block_x(), csx)
+    let need_x_hi = if csx == 1 || (out_vol.max_block_x() == max_cx * csx) { 0 } else { 1 }
+    let cells_x = max_cx - min_cx + 1 + need_x_hi
+
+    let min_cy = floor_div(out_vol.min_y, csy)
+    let max_cy = floor_div(out_vol.max_block_y(), csy)
+    let need_y_hi = if csy == 1 || (out_vol.max_block_y() == max_cy * csy) { 0 } else { 1 }
+    let cells_y = max_cy - min_cy + 1 + need_y_hi
+
+    let min_cz = floor_div(out_vol.min_z, csz)
+    let max_cz = floor_div(out_vol.max_block_z(), csz)
+    let need_z_hi = if csz == 1 || (out_vol.max_block_z() == max_cz * csz) { 0 } else { 1 }
+    let cells_z = max_cz - min_cz + 1 + need_z_hi
+
+    DensityVolume {
+        sx: cells_x, sy: cells_y, sz: cells_z,
+        min_x: min_cx * csx, min_y: min_cy * csy, min_z: min_cz * csz,
+        step_x: csx, step_y: csy, step_z: csz,
+    }
+}
+
+// Exact PolymorphicUpscaler.doUpscale for linear interpolation (X -> Z -> Y)
+pub fn upscale_linear_vol(
+    csx: i32, csy: i32, csz: i32,
+    cell_buf: Vec<f32>, cell_vol: DensityVolume,
+    mut out: Vec<f32>, out_vol: DensityVolume,
+) {
+    ensure_len(mut out, out_vol.size())
+    if csx == 4 && csy == 8 && csz == 4 && out_vol.step_x == 1 && out_vol.step_y == 1 && out_vol.step_z == 1
+        && out_vol.min_x == cell_vol.min_x && out_vol.min_y == cell_vol.min_y && out_vol.min_z == cell_vol.min_z
+        && (out_vol.sy & 7) == 0 {
+        let inv_y = 0.125f32
+        let n_cy = out_vol.sy / 8
+        let idx = 0u64
+        for ix in 0..out_vol.sx {
+            let cx = ix >> 2
+            let rx = ix & 3
+            let ax = rx.to_f32() * 0.25f32
+            let c1x = 1.0f32 - ax
+            let cx1 = if rx == 0 { cx } else { cx + 1 }
+            for iz in 0..out_vol.sz {
+                let cz = iz >> 2
+                let rz = iz & 3
+                let az = rz.to_f32() * 0.25f32
+                let c1z = 1.0f32 - az
+                let cz1 = if rz == 0 { cz } else { cz + 1 }
+                let base00 = cell_vol.index(cx, 0, cz)
+                let base10 = cell_vol.index(cx1, 0, cz)
+                let base01 = cell_vol.index(cx, 0, cz1)
+                let base11 = cell_vol.index(cx1, 0, cz1)
+                let v0 = if rx == 0 {
+                    let x00 = cell_buf[base00]
+                    if rz == 0 { x00 } else { c1z * x00 + az * cell_buf[base01] }
+                } else {
+                    let x00 = c1x * cell_buf[base00] + ax * cell_buf[base10]
+                    if rz == 0 { x00 } else {
+                        let x01 = c1x * cell_buf[base01] + ax * cell_buf[base11]
+                        c1z * x00 + az * x01
+                    }
+                }
+                for cy in 0..n_cy {
+                    let cy1u = (cy + 1).to_u64()
+                    let v1 = if rx == 0 {
+                        let x10 = cell_buf[base00 + cy1u]
+                        if rz == 0 { x10 } else { c1z * x10 + az * cell_buf[base01 + cy1u] }
+                    } else {
+                        let x10 = c1x * cell_buf[base00 + cy1u] + ax * cell_buf[base10 + cy1u]
+                        if rz == 0 { x10 } else {
+                            let x11 = c1x * cell_buf[base01 + cy1u] + ax * cell_buf[base11 + cy1u]
+                            c1z * x10 + az * x11
+                        }
+                    }
+                    let dv = (v1 - v0) * inv_y
+                    out[idx] = v0
+                    out[idx + 1u64] = v0 + dv * 1.0f32
+                    out[idx + 2u64] = v0 + dv * 2.0f32
+                    out[idx + 3u64] = v0 + dv * 3.0f32
+                    out[idx + 4u64] = v0 + dv * 4.0f32
+                    out[idx + 5u64] = v0 + dv * 5.0f32
+                    out[idx + 6u64] = v0 + dv * 6.0f32
+                    out[idx + 7u64] = v0 + dv * 7.0f32
+                    idx += 8u64
+                    v0 = v1
+                }
+            }
+        }
+        return
+    }
+    let inv_x = 1.0f32 / csx.to_f32()
+    let inv_y = 1.0f32 / csy.to_f32()
+    let inv_z = 1.0f32 / csz.to_f32()
+
+    let idx = 0u64
+    for ix in 0..out_vol.sx {
+        let bx = out_vol.block_x(ix)
+        let cx = floor_div(bx - cell_vol.min_x, csx)
+        let rx = bx - (cell_vol.min_x + cx * csx)
+        let ax = rx.to_f32() * inv_x
+        let c1x = 1.0f32 - ax
+        let cx1 = if rx == 0 || csx == 1 { cx } else { cx + 1 }
+
+        for iz in 0..out_vol.sz {
+            let bz = out_vol.block_z(iz)
+            let cz = floor_div(bz - cell_vol.min_z, csz)
+            let rz = bz - (cell_vol.min_z + cz * csz)
+            let az = rz.to_f32() * inv_z
+            let c1z = 1.0f32 - az
+            let cz1 = if rz == 0 || csz == 1 { cz } else { cz + 1 }
+
+            let base00 = cell_vol.index(cx, 0, cz)
+            let base10 = cell_vol.index(cx1, 0, cz)
+            let base01 = cell_vol.index(cx, 0, cz1)
+            let base11 = cell_vol.index(cx1, 0, cz1)
+
+            for iy in 0..out_vol.sy {
+                let by = out_vol.block_y(iy)
+                let cy = floor_div(by - cell_vol.min_y, csy)
+                let ry = by - (cell_vol.min_y + cy * csy)
+                let cyu = cy.to_u64()
+
+                // X interpolation first: c1x * s0 + ax * s1
+                let x00 = if rx == 0 || csx == 1 { cell_buf[base00 + cyu] } else { c1x * cell_buf[base00 + cyu] + ax * cell_buf[base10 + cyu] }
+                let x01 = if rx == 0 || csx == 1 { cell_buf[base01 + cyu] } else { c1x * cell_buf[base01 + cyu] + ax * cell_buf[base11 + cyu] }
+                // Z interpolation second: c1z * x00 + az * x01
+                let v0 = if rz == 0 || csz == 1 { x00 } else { c1z * x00 + az * x01 }
+
+                if ry == 0 || csy == 1 {
+                    out[idx] = v0
+                } else {
+                    let cy1u = (cy + 1).to_u64()
+                    let x10 = if rx == 0 || csx == 1 { cell_buf[base00 + cy1u] } else { c1x * cell_buf[base00 + cy1u] + ax * cell_buf[base10 + cy1u] }
+                    let x11 = if rx == 0 || csx == 1 { cell_buf[base01 + cy1u] } else { c1x * cell_buf[base01 + cy1u] + ax * cell_buf[base11 + cy1u] }
+                    let v1 = if rz == 0 || csz == 1 { x10 } else { c1z * x10 + az * x11 }
+                    // Exact PolymorphicUpscaler.fillCellY: v0 + ((v1 - v0) * inv_y) * ry
+                    out[idx] = v0 + ((v1 - v0) * inv_y) * ry.to_f32()
+                }
+                idx += 1
+            }
+        }
+    }
+}
+
+pub fn upscale_linear_8(
+    csx: i32, csy: i32, csz: i32,
+    rx: i32, ry: i32, rz: i32,
+    s000: f32, s001: f32, s010: f32, s011: f32,
+    s100: f32, s101: f32, s110: f32, s111: f32,
+) -> f32 {
+    // Matches PolymorphicUpscaler.upscaleValue (X -> Z -> Y, note layout (x*2+z)*2+y)
+    let ax = rx.to_f32() / csx.to_f32()
+    let c1x = 1.0f32 - ax
+    let x00 = c1x * s000 + ax * s100
+    let x01 = c1x * s001 + ax * s101
+    let x10 = c1x * s010 + ax * s110
+    let x11 = c1x * s011 + ax * s111
+
+    let az = rz.to_f32() / csz.to_f32()
+    let c1z = 1.0f32 - az
+    let z0 = c1z * x00 + az * x10
+    let z1 = c1z * x01 + az * x11
+
+    let ay = ry.to_f32() / csy.to_f32()
+    let c1y = 1.0f32 - ay
+    c1y * z0 + ay * z1
+}
+
+pub fn hermite_f32(t: f32, x1: f32, x2: f32, y1: f32, y2: f32, d1: f32, d2: f32) -> f32 {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let a = d1 * dx - dy
+    let b = -d2 * dx + dy
+    lerp_f32(t, y1, y2) + t * (1.0f32 - t) * lerp_f32(t, a, b)
+}

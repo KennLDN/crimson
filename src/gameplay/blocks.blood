@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Protocol 779 runtime table loader (data/tables/, outside git).
+namespace crimson.blocks
+
+pub const AIR: u16 = 0u16
+pub const CAVE_AIR: u16 = 19479u16
+pub const STONE: u16 = 1u16
+pub const GRANITE: u16 = 2u16
+pub const DIORITE: u16 = 4u16
+pub const ANDESITE: u16 = 6u16
+pub const GRASS_BLOCK: u16 = 9u16
+pub const DIRT: u16 = 10u16
+pub const COARSE_DIRT: u16 = 11u16
+pub const COBBLESTONE: u16 = 14u16
+pub const OAK_PLANKS: u16 = 15u16
+pub const BEDROCK: u16 = 88u16
+pub const WATER: u16 = 89u16
+pub const LAVA: u16 = 105u16
+pub const SAND: u16 = 121u16
+pub const RED_SAND: u16 = 126u16
+pub const GRAVEL: u16 = 127u16
+pub const OAK_LOG: u16 = 140u16
+pub const OAK_LEAVES: u16 = 294u16
+pub const GLASS: u16 = 661u16
+pub const SNOW_BLOCK: u16 = 8598u16
+pub const ICE: u16 = 8597u16
+pub const CLAY: u16 = 9027u16
+pub const TERRACOTTA: u16 = 15172u16
+pub const DEEPSLATE: u16 = 35891u16
+pub const TUFF: u16 = 27650u16
+pub const GLOWSTONE: u16 = 9099u16
+pub const NETHERRACK: u16 = 9080u16
+pub const SOUL_SAND: u16 = 9081u16
+pub const END_STONE: u16 = 11624u16
+pub const OBSIDIAN: u16 = 4925u16
+pub const COAL_ORE: u16 = 136u16
+pub const IRON_ORE: u16 = 134u16
+pub const GOLD_ORE: u16 = 132u16
+pub const DIAMOND_ORE: u16 = 6863u16
+pub const DEEPSLATE_IRON_ORE: u16 = 135u16
+pub const DEEPSLATE_DIAMOND_ORE: u16 = 6864u16
+
+pub const ENTITY_PLAYER: i32 = 161
+pub const ENTITY_ITEM: i32 = 74
+
+pub struct BlockTables {
+    pub state_flags: Vec<u8>,
+    pub item_to_state: Vec<u16>,
+}
+
+@overflow(wrap)
+priv fn read_u32_le(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | (d[at + 1].to_u32() << 8u32) | (d[at + 2].to_u32() << 16u32) | (d[at + 3].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn read_u16_le(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | (d[at + 1].to_u16() << 8u16)
+}
+
+pub fn BlockTables.load() -> BlockTables needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.with_capacity(45000)
+    let _ = std.sys.Fs.read_into("data/tables.bin", mut raw)?
+    let d = raw.view_of()
+    let n_states = read_u32_le(d, 0).to_u64()
+    let flags: Vec<u8> = Vec.with_capacity(n_states)
+    for i in 0..n_states {
+        flags.push(d[4 + i])
+    }
+    let off = 4 + n_states
+    let n_items = read_u32_le(d, off).to_u64()
+    let items: Vec<u16> = Vec.with_capacity(n_items)
+    let ioff = off + 4
+    for i in 0..n_items {
+        items.push(read_u16_le(d, ioff + i * 2))
+    }
+    BlockTables { state_flags: flags, item_to_state: items }
+}
+
+pub fn BlockTables.is_air(t: BlockTables, state: u16) -> bool {
+    let idx = state.to_u64()
+    if idx >= t.state_flags.len() { return true }
+    (t.state_flags[idx] & 1u8) != 0u8
+}
+
+pub fn BlockTables.is_fluid(t: BlockTables, state: u16) -> bool {
+    let idx = state.to_u64()
+    if idx >= t.state_flags.len() { return false }
+    (t.state_flags[idx] & 2u8) != 0u8
+}
+
+pub fn BlockTables.is_solid(t: BlockTables, state: u16) -> bool {
+    let idx = state.to_u64()
+    if idx >= t.state_flags.len() { return false }
+    (t.state_flags[idx] & 4u8) != 0u8
+}
+
+pub fn BlockTables.item_block_state(t: BlockTables, item_id: i32) -> u16 {
+    if item_id < 0 { return 0u16 }
+    let idx = item_id.to_u64()
+    if idx >= t.item_to_state.len() { return 0u16 }
+    t.item_to_state[idx]
+}

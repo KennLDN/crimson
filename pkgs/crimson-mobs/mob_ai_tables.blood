@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Runtime binary table loader (data/tables/*.bin, outside git).
+// MobCategories (8), GossipTypes (5), TradeSets (68), and VillagerTrades (393).
+// DO NOT EDIT MANUALLY - run tools/gen_mob_ai_tables.py
+namespace crimson_mobs.mob_ai_tables
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+
+@derive(Copy)
+pub struct MobCategoryDef {
+    pub name_off: u32,
+    pub name_len: u16,
+    pub max_per_chunk: i32,
+    pub flags: u8,
+    pub despawn_dist: i32,
+    pub no_despawn_dist: i32,
+}
+
+@derive(Copy)
+pub struct GossipTypeDef {
+    pub name_off: u32,
+    pub name_len: u16,
+    pub weight: i32,
+    pub max_val: i32,
+    pub decay_per_day: i32,
+    pub decay_per_transfer: i32,
+}
+
+@derive(Copy)
+pub struct BiomeSpawnEntry {
+    pub category: u8,
+    pub entity_type_id: u16,
+    pub weight: u16,
+    pub min_count: u8,
+    pub max_count: u8,
+}
+
+@derive(Copy)
+pub struct BiomeSpawnTable {
+    pub name_off: u32,
+    pub name_len: u16,
+    pub creature_gen_prob: f32,
+    pub entry_off: u32,
+    pub entry_len: u16,
+}
+
+@derive(Copy)
+pub struct VillagerTradeDef {
+    pub want_a_item: u16,
+    pub want_a_min: u8,
+    pub want_a_max: u8,
+    pub want_b_item: u16,
+    pub want_b_min: u8,
+    pub want_b_max: u8,
+    pub give_item: u16,
+    pub give_count: u8,
+    pub max_uses: u8,
+    pub xp: u8,
+    pub flags: u8,
+    pub price_mult: f32,
+}
+
+@derive(Copy)
+pub struct TradeSetDef {
+    pub name_off: u32,
+    pub name_len: u16,
+    pub amount_min: u8,
+    pub amount_max: u8,
+    pub allow_duplicates: u8,
+    pub member_off: u16,
+    pub member_len: u16,
+}
+
+pub struct MobAiDb {
+    pub name_pool: Vec<u8>,
+    pub categories: Vec<MobCategoryDef>,
+    pub gossip_types: Vec<GossipTypeDef>,
+    pub biomes: Vec<BiomeSpawnTable>,
+    pub spawners: Vec<BiomeSpawnEntry>,
+    pub trades: Vec<VillagerTradeDef>,
+    pub trade_sets: Vec<TradeSetDef>,
+    pub trade_set_members: Vec<u16>,
+}
+
+
+priv fn b64_val(c: u8) -> u32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_u32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 71u8).to_u32() }
+    if c >= 48u8 && c <= 57u8 { return (c + 4u8).to_u32() }
+    if c == 43u8 { return 62u32 }
+    if c == 47u8 { return 63u32 }
+    0u32
+}
+
+priv fn b64_decode(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1u64)
+        let c2 = s.byte(i + 2u64)
+        let c3 = s.byte(i + 3u64)
+        let v = (b64_val(c0) << 18u32) | (b64_val(c1) << 12u32) | (b64_val(c2) << 6u32) | b64_val(c3)
+        out.push(((v >> 16u32) & 255u32).to_u8())
+        if c2 != 61u8 { out.push(((v >> 8u32) & 255u32).to_u8()) }
+        if c3 != 61u8 { out.push((v & 255u32).to_u8()) }
+        i = i + 4u64
+    }
+    out
+}
+
+priv fn ru8(b: Vec<u8>, mut p: u64) -> u8 { let v = b[p]; p = p + 1u64; v }
+priv fn ru16(b: Vec<u8>, mut p: u64) -> u16 {
+    let v = b[p].to_u16() | (b[p + 1u64].to_u16() << 8u16)
+    p = p + 2u64
+    v
+}
+priv fn ru32(b: Vec<u8>, mut p: u64) -> u32 {
+    let v = b[p].to_u32() | (b[p + 1u64].to_u32() << 8u32) | (b[p + 2u64].to_u32() << 16u32) | (b[p + 3u64].to_u32() << 24u32)
+    p = p + 4u64
+    v
+}
+priv fn ri32(b: Vec<u8>, mut p: u64) -> i32 { ru32(b, mut p).to_i32() }
+priv fn rf32(b: Vec<u8>, mut p: u64) -> f32 { std.f32.from_bits(ru32(b, mut p)) }
+
+priv fn intern_str(b: Vec<u8>, mut p: u64, mut pool: Vec<u8>) -> (u32, u16) {
+    let len = ru16(b, mut p)
+    let off = pool.len().to_u32()
+    let i: u64 = 0u64
+    while i < len.to_u64() {
+        pool.push(b[p + i])
+        i += 1u64
+    }
+    p = p + len.to_u64()
+    (off, len)
+}
+
+pub fn pool_eq_str(pool: Vec<u8>, off: u32, len: u16, s: str) -> bool {
+    if len.to_u64() != s.len() { return false }
+    let i: u64 = 0u64
+    while i < len.to_u64() {
+        if pool[off.to_u64() + i] != s.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn find_biome(db: MobAiDb, name: str) -> i32 {
+    let i: u64 = 0u64
+    while i < db.biomes.len() {
+        let bm = db.biomes[i]
+        if pool_eq_str(db.name_pool, bm.name_off, bm.name_len, name) {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+pub fn find_trade_set(db: MobAiDb, name: str) -> i32 {
+    let i: u64 = 0u64
+    while i < db.trade_sets.len() {
+        let ts = db.trade_sets[i]
+        if pool_eq_str(db.name_pool, ts.name_off, ts.name_len, name) {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+pub fn load_mob_ai_db() -> MobAiDb needs { std.sys.Fs } {
+    let name_pool: Vec<u8> = Vec.with_capacity(4096u64)
+    let raw = read_table_bin("mob_ai.bin")
+    let p: u64 = 0u64
+
+    let n_cats = ru8(raw, mut p).to_u64()
+    let categories: Vec<MobCategoryDef> = Vec.with_capacity(n_cats)
+    let i: u64 = 0u64
+    while i < n_cats {
+        let (name_off, name_len) = intern_str(raw, mut p, mut name_pool)
+        let max_per_chunk = ri32(raw, mut p)
+        let flags = ru8(raw, mut p)
+        let despawn_dist = ri32(raw, mut p)
+        let no_despawn_dist = ri32(raw, mut p)
+        categories.push(MobCategoryDef { name_off, name_len, max_per_chunk, flags, despawn_dist, no_despawn_dist })
+        i += 1u64
+    }
+
+    let n_gt = ru8(raw, mut p).to_u64()
+    let gossip_types: Vec<GossipTypeDef> = Vec.with_capacity(n_gt)
+    let gi: u64 = 0u64
+    while gi < n_gt {
+        let (name_off, name_len) = intern_str(raw, mut p, mut name_pool)
+        let weight = ri32(raw, mut p)
+        let max_val = ri32(raw, mut p)
+        let decay_per_day = ri32(raw, mut p)
+        let decay_per_transfer = ri32(raw, mut p)
+        gossip_types.push(GossipTypeDef { name_off, name_len, weight, max_val, decay_per_day, decay_per_transfer })
+        gi += 1u64
+    }
+
+    let n_biomes = ru16(raw, mut p).to_u64()
+    let biomes: Vec<BiomeSpawnTable> = Vec.with_capacity(n_biomes)
+    let spawners: Vec<BiomeSpawnEntry> = Vec.with_capacity(1024u64)
+    let bi: u64 = 0u64
+    while bi < n_biomes {
+        let (name_off, name_len) = intern_str(raw, mut p, mut name_pool)
+        let creature_gen_prob = rf32(raw, mut p)
+        let entry_len = ru16(raw, mut p)
+        let entry_off = spawners.len().to_u32()
+        let ei: u64 = 0u64
+        while ei < entry_len.to_u64() {
+            let category = ru8(raw, mut p)
+            let entity_type_id = ru16(raw, mut p)
+            let weight = ru16(raw, mut p)
+            let min_count = ru8(raw, mut p)
+            let max_count = ru8(raw, mut p)
+            spawners.push(BiomeSpawnEntry { category, entity_type_id, weight, min_count, max_count })
+            ei += 1u64
+        }
+        biomes.push(BiomeSpawnTable { name_off, name_len, creature_gen_prob, entry_off, entry_len })
+        bi += 1u64
+    }
+
+    let traw = read_table_bin("mob_trades.bin")
+    let tp: u64 = 0u64
+    let n_trades = ru16(traw, mut tp).to_u64()
+    let trades: Vec<VillagerTradeDef> = Vec.with_capacity(n_trades)
+    let ti: u64 = 0u64
+    while ti < n_trades {
+        let want_a_item = ru16(traw, mut tp)
+        let want_a_min = ru8(traw, mut tp)
+        let want_a_max = ru8(traw, mut tp)
+        let want_b_item = ru16(traw, mut tp)
+        let want_b_min = ru8(traw, mut tp)
+        let want_b_max = ru8(traw, mut tp)
+        let give_item = ru16(traw, mut tp)
+        let give_count = ru8(traw, mut tp)
+        let max_uses = ru8(traw, mut tp)
+        let xp = ru8(traw, mut tp)
+        let flags = ru8(traw, mut tp)
+        let price_mult = rf32(traw, mut tp)
+        let _pad = ru8(traw, mut tp)
+        trades.push(VillagerTradeDef {
+            want_a_item, want_a_min, want_a_max,
+            want_b_item, want_b_min, want_b_max,
+            give_item, give_count, max_uses, xp, flags, price_mult,
+        })
+        ti += 1u64
+    }
+
+    let n_sets = ru16(traw, mut tp).to_u64()
+    let trade_sets: Vec<TradeSetDef> = Vec.with_capacity(n_sets)
+    let si: u64 = 0u64
+    while si < n_sets {
+        let (name_off, name_len) = intern_str(traw, mut tp, mut name_pool)
+        let amount_min = ru8(traw, mut tp)
+        let amount_max = ru8(traw, mut tp)
+        let allow_duplicates = ru8(traw, mut tp)
+        let member_off = ru16(traw, mut tp)
+        let member_len = ru16(traw, mut tp)
+        trade_sets.push(TradeSetDef { name_off, name_len, amount_min, amount_max, allow_duplicates, member_off, member_len })
+        si += 1u64
+    }
+
+    let n_mem = ru32(traw, mut tp).to_u64()
+    let trade_set_members: Vec<u16> = Vec.with_capacity(n_mem)
+    let mi: u64 = 0u64
+    while mi < n_mem {
+        trade_set_members.push(ru16(traw, mut tp))
+        mi += 1u64
+    }
+
+    MobAiDb { name_pool, categories, gossip_types, biomes, spawners, trades, trade_sets, trade_set_members }
+}

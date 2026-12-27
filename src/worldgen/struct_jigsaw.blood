@@ -1,0 +1,1189 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.struct_jigsaw
+
+// Exact MC 26.4.1 Jigsaw Structure Engine:
+// - JigsawStructure.findGenerationPoint + PoolAliasLookup (direct, random, random_group)
+// - JigsawPlacement.addPieces (SequencedPriorityIterator, exact FreeShape boolean subtraction,
+//   expansion hack, terrain_matching / rigid, JigsawJunctions)
+// - SinglePoolElement, LegacySinglePoolElement, FeaturePoolElement, ListPoolElement, EmptyPoolElement
+// - StructureTemplate.placeInWorld + processBlockInfos (RuleProcessor, BlockRotProcessor,
+//   ProtectedBlockProcessor, CappedProcessor, GravityProcessor, JigsawReplacementProcessor,
+//   BlockIgnoreProcessor, waterlogging + 5-dir floodfill)
+
+// ---- Direction 3D helpers (0=DOWN, 1=UP, 2=NORTH, 3=SOUTH, 4=WEST, 5=EAST) ----
+priv fn dir_dx(d: i32) -> i32 { if d == 4 { -1 } else if d == 5 { 1 } else { 0 } }
+priv fn dir_dy(d: i32) -> i32 { if d == 0 { -1 } else if d == 1 { 1 } else { 0 } }
+priv fn dir_dz(d: i32) -> i32 { if d == 2 { -1 } else if d == 3 { 1 } else { 0 } }
+priv fn dir_opp(d: i32) -> i32 { d ^ 1 }
+
+// Exact StructureTemplate.transform(pos, mirror=NONE, rotation, pivot=ZERO)
+pub fn transform_rot(x: i32, y: i32, z: i32, rot: i32) -> (i32, i32, i32) {
+    if rot == 1 { return (-z, y, x) }       // CLOCKWISE_90
+    if rot == 2 { return (-x, y, -z) }      // CLOCKWISE_180
+    if rot == 3 { return (z, y, -x) }       // COUNTERCLOCKWISE_90
+    (x, y, z)
+}
+
+// Exact StructureTemplate.getBoundingBox(position, rotation, pivot=ZERO, mirror=NONE, size)
+pub fn tmpl_bounding_box(st: crimson.struct_tables.StructTables, tmpl_id: i32, px: i32, py: i32, pz: i32, rot: i32) -> crimson.struct_placement.BoundingBox {
+    let base = (tmpl_id * 6).to_u64()
+    let sx = st.tmpls[base] - 1
+    let sy = st.tmpls[base + 1u64] - 1
+    let sz = st.tmpls[base + 2u64] - 1
+    let (cx2, cy2, cz2) = transform_rot(sx, sy, sz, rot)
+    let bb = crimson.struct_placement.BoundingBox.from_corners(0, 0, 0, cx2, cy2, cz2)
+    bb.moved(px, py, pz)
+}
+
+pub fn elem_bounding_box(st: crimson.struct_tables.StructTables, elem_id: i32, px: i32, py: i32, pz: i32, rot: i32) -> crimson.struct_placement.BoundingBox {
+    let eb = (elem_id * 8).to_u64()
+    let kind = st.elems[eb]
+    if kind == 1 || kind == 2 {
+        return tmpl_bounding_box(st, st.elems[eb + 2u64], px, py, pz, rot)
+    }
+    if kind == 3 {
+        return crimson.struct_placement.BoundingBox.new(px, py, pz, px, py, pz)
+    }
+    if kind == 4 {
+        let sub_off = st.elems[eb + 2u64]
+        let sub_cnt = st.elems[eb + 3u64]
+        let has = false
+        let out = crimson.struct_placement.BoundingBox.new(px, py, pz, px, py, pz)
+        let i: i32 = 0
+        while i < sub_cnt {
+            let sid = st.pool_i32[(sub_off + i).to_u64()]
+            if sid != 0 {
+                let b = elem_bounding_box(st, sid, px, py, pz, rot)
+                if !has { out = b; has = true } else { out.encapsulate_box(b) }
+            }
+            i += 1
+        }
+        return out
+    }
+    crimson.struct_placement.BoundingBox.new(px, py, pz, px, py, pz)
+}
+
+// ---- Exact PoolElementStructurePiece & JigsawStart ----
+pub struct JigsawPiece {
+    pub elem_id: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub rot: i32,
+    pub ground_level_delta: i32,
+    pub bb: crimson.struct_placement.BoundingBox,
+    pub liq_settings: i32, // 0=apply_waterlogging, 1=ignore_waterlogging
+    pub junctions: Vec<crimson.struct_placement.JigsawJunction>,
+}
+
+pub struct JigsawStart {
+    pub valid: bool,
+    pub struct_id: i32,
+    pub pieces: Vec<JigsawPiece>,
+    pub bb: crimson.struct_placement.BoundingBox,
+}
+
+// ---- Exact PoolAliasLookup ----
+@derive(Copy)
+priv struct AliasEntry {
+    alias_pool: i32,
+    target_pool: i32,
+}
+
+priv fn resolve_alias_binding(
+    st: crimson.struct_tables.StructTables,
+    off: i32,
+    mut rng: crimson.random.Lcg48Rng,
+    mut out: Vec<AliasEntry>
+) {
+    let kind = st.pool_i32[off.to_u64()]
+    if kind == 0 {
+        out.push(AliasEntry { alias_pool: st.pool_i32[(off + 1).to_u64()], target_pool: st.pool_i32[(off + 2).to_u64()] })
+        return
+    }
+    if kind == 1 {
+        let alias_p = st.pool_i32[(off + 1).to_u64()]
+        let cnt = st.pool_i32[(off + 2).to_u64()]
+        let tot_w = st.pool_i32[(off + 3).to_u64()]
+        let pick = rng.bounded(tot_w.to_u64()).to_i32()
+        let cur = off + 4
+        let i: i32 = 0
+        while i < cnt {
+            let w = st.pool_i32[cur.to_u64()]
+            let tgt = st.pool_i32[(cur + 1).to_u64()]
+            pick -= w
+            if pick < 0 {
+                out.push(AliasEntry { alias_pool: alias_p, target_pool: tgt })
+                return
+            }
+            cur += 2
+            i += 1
+        }
+        return
+    }
+    // kind == 2: RandomGroupPoolAlias
+    let cnt = st.pool_i32[(off + 1).to_u64()]
+    let tot_w = st.pool_i32[(off + 2).to_u64()]
+    let pick = rng.bounded(tot_w.to_u64()).to_i32()
+    let cur = off + 3
+    let i: i32 = 0
+    while i < cnt {
+        let w = st.pool_i32[cur.to_u64()]
+        let soff = st.pool_i32[(cur + 1).to_u64()]
+        let scnt = st.pool_i32[(cur + 2).to_u64()]
+        pick -= w
+        if pick < 0 {
+            let j: i32 = 0
+            while j < scnt {
+                resolve_alias_binding(st, st.pool_i32[(soff + j).to_u64()], mut rng, mut out)
+                j += 1
+            }
+            return
+        }
+        cur += 3
+        i += 1
+    }
+}
+
+priv fn lookup_alias(aliases: Vec<AliasEntry>, pool_id: i32) -> i32 {
+    let n = aliases.len()
+    let i: u64 = 0u64
+    while i < n {
+        if aliases[i].alias_pool == pool_id { return aliases[i].target_pool }
+        i += 1u64
+    }
+    pool_id
+}
+
+// ---- Exact HeightProvider for Structure.startHeight (over Lcg48Rng!) ----
+priv fn resolve_struct_anchor(kind: i32, val: i32, min_y: i32, height: i32) -> i32 {
+    if kind == 0 { return val }
+    if kind == 1 { return min_y + val }
+    (min_y + height - 1) - val
+}
+
+priv fn sample_start_height(
+    st: crimson.struct_tables.StructTables, off: i32, min_y: i32, height: i32,
+    mut rng: crimson.random.Lcg48Rng
+) -> i32 {
+    let kind = st.pool_i32[off.to_u64()]
+    let mn = resolve_struct_anchor(st.pool_i32[(off + 1).to_u64()], st.pool_i32[(off + 2).to_u64()], min_y, height)
+    if kind == 0 { return mn }
+    let mx = resolve_struct_anchor(st.pool_i32[(off + 3).to_u64()], st.pool_i32[(off + 4).to_u64()], min_y, height)
+    let extra = st.pool_i32[(off + 5).to_u64()]
+    if kind == 1 {
+        // UniformHeight: Mth.randomBetweenInclusive(rng, mn, mx)
+        if mx <= mn { return mn }
+        return mn + rng.bounded((mx - mn + 1).to_u64()).to_i32()
+    }
+    if kind == 2 {
+        // BiasedToBottomHeight
+        if mx - mn - extra + 1 <= 0 { return mn }
+        let r1 = rng.bounded((mx - mn - extra + 1).to_u64()).to_i32()
+        return rng.bounded((r1 + extra).to_u64()).to_i32() + mn
+    }
+    if kind == 3 {
+        // VeryBiasedToBottomHeight
+        if mx - mn - extra + 1 <= 0 { return mn }
+        let r1 = rng.bounded((mx - mn - extra + 1).to_u64()).to_i32()
+        let r2 = rng.bounded((r1 + extra).to_u64()).to_i32()
+        return rng.bounded((r2 + extra).to_u64()).to_i32() + mn
+    }
+    // TrapezoidHeight
+    if mn > mx { return mn }
+    let range = mx - mn
+    if range <= extra {
+        return mn + rng.bounded((range + 1).to_u64()).to_i32()
+    }
+    let half = (range - extra) / 2
+    let other = range - half
+    mn + rng.bounded((other + 1).to_u64()).to_i32() + rng.bounded((half + 1).to_u64()).to_i32()
+}
+
+// ---- Exact Util.shuffle on i32 & JigsawInfo ----
+priv fn shuffle_i32(mut v: Vec<i32>, mut rng: crimson.random.Lcg48Rng) {
+    let i = v.len().to_i32()
+    while i > 1 {
+        let j = rng.bounded(i.to_u64())
+        let last = (i - 1).to_u64()
+        let tmp = v[last]
+        v[last] = v[j]
+        v[j] = tmp
+        i -= 1
+    }
+}
+
+@derive(Copy)
+priv struct JigInfo {
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u16,
+    joint: i32,
+    name_id: i32,
+    pool_id: i32,
+    target_id: i32,
+    place_prio: i32,
+    sel_prio: i32,
+}
+
+priv fn get_shuffled_jigsaws(
+    st: crimson.struct_tables.StructTables,
+    elem_id: i32, px: i32, py: i32, pz: i32, rot: i32,
+    mut rng: crimson.random.Lcg48Rng
+) -> Vec<JigInfo> {
+    let eb = (elem_id * 8).to_u64()
+    let kind = st.elems[eb]
+    let out: Vec<JigInfo> = Vec.new()
+    if kind == 0 { return out }
+    if kind == 4 {
+        // ListPoolElement delegates to elements.get(0)
+        let sub_off = st.elems[eb + 2u64]
+        return get_shuffled_jigsaws(st, st.pool_i32[sub_off.to_u64()], px, py, pz, rot, mut rng)
+    }
+    if kind == 3 {
+        // FeaturePoolElement: single virtual jigsaw facing DOWN, top SOUTH, ROLLABLE, name=null (-1), target=empty (0)
+        out.push(JigInfo {
+            x: px, y: py, z: pz,
+            state: 65535u16, // sentinel for virtual DOWN/SOUTH jigsaw
+            joint: 0,
+            name_id: -1,
+            pool_id: -1,
+            target_id: 0,
+            place_prio: 0,
+            sel_prio: 0,
+        })
+        return out
+    }
+    // SinglePoolElement / LegacySinglePoolElement
+    let tmpl_id = st.elems[eb + 2u64]
+    let tb = (tmpl_id * 6).to_u64()
+    let pal_off = st.tmpls[tb + 3u64]
+    let pal_cnt = st.tmpls[tb + 4u64]
+    // Exact StructurePlaceSettings.getRandomPalette(palettes, position):
+    // settings.getRandom(position) = RandomSource.create(Mth.getSeed(position))
+    let pal_idx: i32 = 0
+    if pal_cnt > 1 {
+        let prng = crimson.random.Lcg48Rng.new(crimson.struct_placement.mth_get_seed(px, py, pz).to_u64())
+        pal_idx = prng.bounded(pal_cnt.to_u64()).to_i32()
+    }
+    let po = (pal_off + pal_idx * 4).to_u64()
+    let jig_off = st.pool_i32[po + 2u64]
+    let jig_cnt = st.pool_i32[po + 3u64]
+    let i: i32 = 0
+    while i < jig_cnt {
+        let jb = ((jig_off + i) * 10).to_u64()
+        let (rx, ry, rz) = transform_rot(st.tmpl_jigsaws[jb], st.tmpl_jigsaws[jb + 1u64], st.tmpl_jigsaws[jb + 2u64], rot)
+        let sid = st.rotate_state(st.tmpl_jigsaws[jb + 3u64].to_u16(), rot)
+        out.push(JigInfo {
+            x: rx + px, y: ry + py, z: rz + pz,
+            state: sid,
+            joint: st.tmpl_jigsaws[jb + 4u64],
+            name_id: st.tmpl_jigsaws[jb + 5u64],
+            pool_id: st.tmpl_jigsaws[jb + 6u64],
+            target_id: st.tmpl_jigsaws[jb + 7u64],
+            place_prio: st.tmpl_jigsaws[jb + 8u64],
+            sel_prio: st.tmpl_jigsaws[jb + 9u64],
+        })
+        i += 1
+    }
+    // Exact Util.shuffle(jigsaws, random)
+    let k = out.len().to_i32()
+    while k > 1 {
+        let j = rng.bounded(k.to_u64())
+        let last = (k - 1).to_u64()
+        let tmp = out[last]
+        out[last] = out[j]
+        out[j] = tmp
+        k -= 1
+    }
+    // Exact stable sort descending by selection_priority (insertion sort preserves exact TimSort tie order!)
+    let n = out.len()
+    let a: u64 = 1u64
+    while a < n {
+        let key = out[a]
+        let b = a
+        while b > 0u64 && out[b - 1u64].sel_prio < key.sel_prio {
+            out[b] = out[b - 1u64]
+            b -= 1u64
+        }
+        out[b] = key
+        a += 1u64
+    }
+    out
+}
+
+priv fn jig_front(st: crimson.struct_tables.StructTables, j: JigInfo) -> i32 {
+    if j.state == 65535u16 { return 0 } // DOWN
+    st.jigsaw_front(j.state)
+}
+
+priv fn jig_top(st: crimson.struct_tables.StructTables, j: JigInfo) -> i32 {
+    if j.state == 65535u16 { return 3 } // SOUTH
+    st.jigsaw_top(j.state)
+}
+
+priv fn can_attach(st: crimson.struct_tables.StructTables, src: JigInfo, tgt: JigInfo) -> bool {
+    let sf = jig_front(st, src)
+    let tf = jig_front(st, tgt)
+    if sf != dir_opp(tf) { return false }
+    if src.joint != 0 {
+        if jig_top(st, src) != jig_top(st, tgt) { return false }
+    }
+    if tgt.name_id >= 0 && src.target_id != tgt.name_id { return false }
+    true
+}
+
+// ---- Exact FreeShape (mathematically identical to Minecraft VoxelShape ONLY_FIRST / ONLY_SECOND on integer AABBs) ----
+priv struct FreeShape {
+    outer: crimson.struct_placement.BoundingBox,
+    holes: Vec<crimson.struct_placement.BoundingBox>,
+}
+
+priv fn FreeShape.fits(s: FreeShape, target: crimson.struct_placement.BoundingBox) -> bool {
+    if target.min_x < s.outer.min_x || target.max_x > s.outer.max_x { return false }
+    if target.min_y < s.outer.min_y || target.max_y > s.outer.max_y { return false }
+    if target.min_z < s.outer.min_z || target.max_z > s.outer.max_z { return false }
+    let n = s.holes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.holes[i].intersects(target) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// ---- Exact SequencedPriorityIterator (FIFO per priority, always pops from highest priority) ----
+@derive(Copy)
+priv struct PlaceItem {
+    piece_idx: i32,
+    free_id: i32,
+    depth: i32,
+    prio: i32,
+    done: bool,
+}
+
+priv fn pop_next_item(mut queue: Vec<PlaceItem>) -> (bool, i32, i32, i32) {
+    let n = queue.len()
+    let best_i: i64 = -1i64
+    let best_p: i32 = -2147483648
+    let i: u64 = 0u64
+    while i < n {
+        let it = queue[i]
+        if !it.done {
+            if best_i < 0i64 || it.prio > best_p {
+                best_p = it.prio
+                best_i = i.to_i64()
+            }
+        }
+        i += 1u64
+    }
+    if best_i < 0i64 { return (false, 0, 0, 0) }
+    let bi = best_i.to_u64()
+    let res = queue[bi]
+    queue[bi].done = true
+    (true, res.piece_idx, res.free_id, res.depth)
+}
+
+// ---- Exact JigsawStructure.generate + JigsawPlacement.addPieces ----
+pub fn generate_jigsaw(
+    mut ctx: crimson.struct_placement.StructWorldCtx,
+    dim: i32,
+    struct_id: i32,
+    cx: i32,
+    cz: i32
+) -> JigsawStart {
+    let empty_bb = crimson.struct_placement.BoundingBox.new(0, 0, 0, 0, 0, 0)
+    let sb = (struct_id * 20).to_u64()
+    let stype = ctx.st.structs[sb]
+    if stype != 0 {
+        return JigsawStart { valid: false, struct_id: struct_id, pieces: Vec.new(), bb: empty_bb }
+    }
+    let start_pool_raw = ctx.st.structs[sb + 7u64]
+    let start_jig_name = ctx.st.structs[sb + 8u64]
+    let max_depth = ctx.st.structs[sb + 9u64]
+    let start_h_off = ctx.st.structs[sb + 10u64]
+    let do_exp_hack = ctx.st.structs[sb + 11u64] != 0
+    let proj_hm = ctx.st.structs[sb + 12u64]
+    let max_dh = ctx.st.structs[sb + 13u64]
+    let max_dv = ctx.st.structs[sb + 14u64]
+    let alias_off = ctx.st.structs[sb + 15u64]
+    let alias_cnt = ctx.st.structs[sb + 16u64]
+    let pad_b = ctx.st.structs[sb + 17u64]
+    let pad_t = ctx.st.structs[sb + 18u64]
+    let liq_set = ctx.st.structs[sb + 19u64]
+
+    let dim_min_y = if dim == 0 { -64 } else { 0 }
+    let dim_height = if dim == 0 { 384 } else if dim == 2 { 256 } else { 128 }
+    let dim_max_y = dim_min_y + dim_height - 1
+
+    // Exact Structure.GenerationContext.makeRandom: Lcg48Rng + setLargeFeatureSeed
+    let rng = crimson.random.Lcg48Rng.new(0u64)
+    rng.set_large_feature_seed(ctx.seed.to_u64(), cx, cz)
+
+    // JigsawStructure.findGenerationPoint:
+    let start_h = sample_start_height(ctx.st, start_h_off, dim_min_y, dim_height, mut rng)
+    let sx = cx << 4
+    let sy = start_h
+    let sz = cz << 4
+
+    // PoolAliasLookup.create(aliases, startPos, seed)
+    let aliases: Vec<AliasEntry> = Vec.new()
+    if alias_cnt > 0 {
+        let arng_base = crimson.random.Lcg48Rng.new(ctx.seed.to_u64())
+        let arng = arng_base.fork_positional().at(sx, sy, sz)
+        let ai: i32 = 0
+        while ai < alias_cnt {
+            resolve_alias_binding(ctx.st, ctx.st.pool_i32[(alias_off + ai).to_u64()], mut arng, mut aliases)
+            ai += 1
+        }
+    }
+
+    // JigsawPlacement.addPieces:
+    let center_rot = rng.bounded(4u64).to_i32()
+    let center_pool = lookup_alias(aliases, start_pool_raw)
+    let cpb = (center_pool * 4).to_u64()
+    let cp_off = ctx.st.pools[cpb + 1u64]
+    let cp_cnt = ctx.st.pools[cpb + 2u64]
+    if cp_cnt == 0 {
+        return JigsawStart { valid: false, struct_id: struct_id, pieces: Vec.new(), bb: empty_bb }
+    }
+    let center_elem = ctx.st.pool_i32[(cp_off + rng.bounded(cp_cnt.to_u64()).to_i32()).to_u64()]
+    if center_elem == 0 {
+        return JigsawStart { valid: false, struct_id: struct_id, pieces: Vec.new(), bb: empty_bb }
+    }
+
+    let anc_x = sx
+    let anc_y = sy
+    let anc_z = sz
+    if start_jig_name >= 0 {
+        let jigs = get_shuffled_jigsaws(ctx.st, center_elem, sx, sy, sz, center_rot, mut rng)
+        let found_anc = false
+        let ji: u64 = 0u64
+        while ji < jigs.len() {
+            if jigs[ji].name_id == start_jig_name {
+                anc_x = jigs[ji].x
+                anc_y = jigs[ji].y
+                anc_z = jigs[ji].z
+                found_anc = true
+                break
+            }
+            ji += 1u64
+        }
+        if !found_anc {
+            return JigsawStart { valid: false, struct_id: struct_id, pieces: Vec.new(), bb: empty_bb }
+        }
+    }
+
+    let local_anc_x = anc_x - sx
+    let local_anc_y = anc_y - sy
+    let local_anc_z = anc_z - sz
+    let adj_x = sx - local_anc_x
+    let adj_y = sy - local_anc_y
+    let adj_z = sz - local_anc_z
+
+    let center_gld = ctx.st.elems[(center_elem * 8 + 5).to_u64()]
+    let cbox = elem_bounding_box(ctx.st, center_elem, adj_x, adj_y, adj_z, center_rot)
+    let center_x = (cbox.max_x + cbox.min_x) / 2
+    let center_z = (cbox.max_z + cbox.min_z) / 2
+
+    let bottom_y = adj_y
+    if proj_hm >= 0 {
+        if !ctx.could_structure_exist_in_column(dim, struct_id, center_x, center_z, dim_min_y, dim_max_y) {
+            return JigsawStart { valid: false, struct_id: struct_id, pieces: Vec.new(), bb: empty_bb }
+        }
+        bottom_y = sy + ctx.get_first_free_height(dim, center_x, center_z, proj_hm)
+    }
+
+    let old_abs_ground = cbox.min_y + center_gld
+    let dy_move = bottom_y - old_abs_ground
+    let cbox_moved = cbox.moved(0, dy_move, 0)
+    let cpos_y = adj_y + dy_move
+
+    if pad_b != 0 || pad_t != 0 {
+        if cbox_moved.min_y < dim_min_y + pad_b || cbox_moved.max_y > dim_max_y - pad_t {
+            return JigsawStart { valid: false, struct_id: struct_id, pieces: Vec.new(), bb: empty_bb }
+        }
+    }
+
+    let center_y = bottom_y + local_anc_y
+    // Exact Structure.findValidGenerationPoint biome check at stub.position() = (center_x, center_y, center_z)!
+    let stub_biome = ctx.get_noise_biome(dim, center_x >> 2, center_y >> 2, center_z >> 2)
+    if !ctx.st.struct_allows_biome(struct_id, stub_biome) {
+        return JigsawStart { valid: false, struct_id: struct_id, pieces: Vec.new(), bb: empty_bb }
+    }
+
+    let pieces: Vec<JigsawPiece> = Vec.new()
+    pieces.push(JigsawPiece {
+        elem_id: center_elem,
+        x: adj_x, y: cpos_y, z: adj_z,
+        rot: center_rot,
+        ground_level_delta: center_gld,
+        bb: cbox_moved,
+        liq_settings: liq_set,
+        junctions: Vec.new(),
+    })
+
+    if max_depth > 0 {
+        let min_ay = center_y - max_dv
+        if dim_min_y + pad_b > min_ay { min_ay = dim_min_y + pad_b }
+        let max_ay = center_y + max_dv
+        if dim_max_y - pad_t < max_ay { max_ay = dim_max_y - pad_t }
+        let outer = crimson.struct_placement.BoundingBox.new(
+            center_x - max_dh, min_ay, center_z - max_dh,
+            center_x + max_dh, max_ay, center_z + max_dh
+        )
+        let init_holes: Vec<crimson.struct_placement.BoundingBox> = Vec.new()
+        init_holes.push(cbox_moved)
+        let shapes: Vec<FreeShape> = Vec.new()
+        shapes.push(FreeShape { outer: outer, holes: init_holes })
+
+        let queue: Vec<PlaceItem> = Vec.new()
+        try_placing_children(mut ctx, dim, max_depth, do_exp_hack, liq_set, aliases, mut rng, mut pieces, mut shapes, mut queue, 0, 0, 0)
+
+        while true {
+            let (has, pidx, fid, depth) = pop_next_item(mut queue)
+            if !has { break }
+            try_placing_children(mut ctx, dim, max_depth, do_exp_hack, liq_set, aliases, mut rng, mut pieces, mut shapes, mut queue, pidx, fid, depth)
+        }
+    }
+
+    let total_bb = pieces[0u64].bb
+    let pi: u64 = 1u64
+    while pi < pieces.len() {
+        total_bb.encapsulate_box(pieces[pi].bb)
+        pi += 1u64
+    }
+    JigsawStart { valid: true, struct_id: struct_id, pieces: pieces, bb: total_bb }
+}
+
+priv fn try_placing_children(
+    mut ctx: crimson.struct_placement.StructWorldCtx,
+    dim: i32,
+    max_depth: i32,
+    do_exp_hack: bool,
+    liq_set: i32,
+    aliases: Vec<AliasEntry>,
+    mut rng: crimson.random.Lcg48Rng,
+    mut pieces: Vec<JigsawPiece>,
+    mut shapes: Vec<FreeShape>,
+    mut queue: Vec<PlaceItem>,
+    src_idx: i32,
+    ctx_free_id: i32,
+    depth: i32
+) {
+    let src_u = src_idx.to_u64()
+    let src_elem = pieces[src_u].elem_id
+    let src_px = pieces[src_u].x
+    let src_py = pieces[src_u].y
+    let src_pz = pieces[src_u].z
+    let src_rot = pieces[src_u].rot
+    let src_bb = pieces[src_u].bb
+    let src_box_y = src_bb.min_y
+    let src_proj = ctx.st.elems[(src_elem * 8 + 1).to_u64()]
+    let src_rigid = src_proj == 0
+    let src_free_id: i32 = -1
+
+    let src_jigs = get_shuffled_jigsaws(ctx.st, src_elem, src_px, src_py, src_pz, src_rot, mut rng)
+    let sji: u64 = 0u64
+    while sji < src_jigs.len() {
+        let sj = src_jigs[sji]
+        sji += 1u64
+        if sj.pool_id < 0 { continue }
+        let sdir = jig_front(ctx.st, sj)
+        let tj_x = sj.x + dir_dx(sdir)
+        let tj_y = sj.y + dir_dy(sdir)
+        let tj_z = sj.z + dir_dz(sdir)
+        let sj_local_y = sj.y - src_box_y
+        let sj_base_h: i32 = -2147483648
+
+        let pool_id = lookup_alias(aliases, sj.pool_id)
+        let pb = (pool_id * 4).to_u64()
+        let fb_id = ctx.st.pools[pb]
+        let p_off = ctx.st.pools[pb + 1u64]
+        let p_cnt = ctx.st.pools[pb + 2u64]
+        let fbb = (fb_id * 4).to_u64()
+        let fb_off = ctx.st.pools[fbb + 1u64]
+        let fb_cnt = ctx.st.pools[fbb + 2u64]
+
+        // Empty pool check matches JigsawPlacement.java lines 265-272
+        let attach_inside = src_bb.is_inside(tj_x, tj_y, tj_z)
+        let child_free_id = ctx_free_id
+        if attach_inside {
+            if src_free_id < 0 {
+                src_free_id = shapes.len().to_i32()
+                shapes.push(FreeShape { outer: src_bb, holes: Vec.new() })
+            }
+            child_free_id = src_free_id
+        }
+
+        // Build targetPieces = shuffled(pool) if depth != max_depth + shuffled(fallback)
+        let target_elems: Vec<i32> = Vec.new()
+        if depth != max_depth && p_cnt > 0 {
+            let tmp: Vec<i32> = Vec.with_capacity(p_cnt.to_u64())
+            let k: i32 = 0
+            while k < p_cnt { tmp.push(ctx.st.pool_i32[(p_off + k).to_u64()]); k += 1 }
+            shuffle_i32(mut tmp, mut rng)
+            let m: u64 = 0u64
+            while m < tmp.len() { target_elems.push(tmp[m]); m += 1u64 }
+        }
+        if fb_cnt > 0 {
+            let tmp: Vec<i32> = Vec.with_capacity(fb_cnt.to_u64())
+            let k: i32 = 0
+            while k < fb_cnt { tmp.push(ctx.st.pool_i32[(fb_off + k).to_u64()]); k += 1 }
+            shuffle_i32(mut tmp, mut rng)
+            let m: u64 = 0u64
+            while m < tmp.len() { target_elems.push(tmp[m]); m += 1u64 }
+        }
+
+        let placed_this_jig = false
+        let tei: u64 = 0u64
+        while tei < target_elems.len() && !placed_this_jig {
+            let tgt_elem = target_elems[tei]
+            tei += 1u64
+            if tgt_elem == 0 { break }
+
+            // Rotation.getShuffled(random)
+            let rots: Vec<i32> = Vec.with_capacity(4u64)
+            rots.push(0); rots.push(1); rots.push(2); rots.push(3)
+            shuffle_i32(mut rots, mut rng)
+
+            let ri: u64 = 0u64
+            while ri < 4u64 && !placed_this_jig {
+                let tgt_rot = rots[ri]
+                ri += 1u64
+                let tgt_jigs = get_shuffled_jigsaws(ctx.st, tgt_elem, 0, 0, 0, tgt_rot, mut rng)
+                let hack_bb = elem_bounding_box(ctx.st, tgt_elem, 0, 0, 0, tgt_rot)
+                let expand_to: i32 = 0
+                if do_exp_hack && hack_bb.y_span() <= 16 {
+                    let hi: u64 = 0u64
+                    while hi < tgt_jigs.len() {
+                        let hj = tgt_jigs[hi]
+                        let hd = jig_front(ctx.st, hj)
+                        if hj.pool_id >= 0 && hack_bb.is_inside(hj.x + dir_dx(hd), hj.y + dir_dy(hd), hj.z + dir_dz(hd)) {
+                            let cpid = lookup_alias(aliases, hj.pool_id)
+                            let cpb2 = (cpid * 4).to_u64()
+                            let cps = ctx.st.pools[cpb2 + 3u64]
+                            let cfid = ctx.st.pools[cpb2]
+                            let cfs = ctx.st.pools[(cfid * 4 + 3).to_u64()]
+                            let msz = if cps > cfs { cps } else { cfs }
+                            if msz > expand_to { expand_to = msz }
+                        }
+                        hi += 1u64
+                    }
+                }
+
+                let tji: u64 = 0u64
+                while tji < tgt_jigs.len() && !placed_this_jig {
+                    let tj = tgt_jigs[tji]
+                    tji += 1u64
+                    if !can_attach(ctx.st, sj, tj) { continue }
+
+                    let raw_px = tj_x - tj.x
+                    let raw_py = tj_y - tj.y
+                    let raw_pz = tj_z - tj.z
+                    let raw_bb = elem_bounding_box(ctx.st, tgt_elem, raw_px, raw_py, raw_pz, tgt_rot)
+                    let raw_y = raw_bb.min_y
+                    let tgt_proj = ctx.st.elems[(tgt_elem * 8 + 1).to_u64()]
+                    let tgt_rigid = tgt_proj == 0
+                    let tj_local_y = tj.y
+                    let delta_y = sj_local_y - tj_local_y + dir_dy(sdir)
+                    let tgt_box_y: i32 = 0
+                    if src_rigid && tgt_rigid {
+                        tgt_box_y = src_box_y + delta_y
+                    } else {
+                        if sj_base_h == -2147483648 {
+                            sj_base_h = ctx.get_first_free_height(dim, sj.x, sj.z, 0)
+                        }
+                        tgt_box_y = sj_base_h - tj_local_y
+                    }
+                    let y_off = tgt_box_y - raw_y
+                    let tgt_bb = raw_bb.moved(0, y_off, 0)
+                    let tgt_px = raw_px
+                    let tgt_py = raw_py + y_off
+                    let tgt_pz = raw_pz
+                    if expand_to > 0 {
+                        let span_m1 = tgt_bb.max_y - tgt_bb.min_y
+                        let new_sz = if expand_to + 1 > span_m1 { expand_to + 1 } else { span_m1 }
+                        tgt_bb.encapsulate_pt(tgt_bb.min_x, tgt_bb.min_y + new_sz, tgt_bb.min_z)
+                    }
+
+                    if shapes[child_free_id.to_u64()].fits(tgt_bb) {
+                        let src_gld = pieces[src_u].ground_level_delta
+                        let tgt_gld = if tgt_rigid { src_gld - delta_y } else { ctx.st.elems[(tgt_elem * 8 + 5).to_u64()] }
+
+                        shapes[child_free_id.to_u64()].holes.push(tgt_bb)
+
+                        let junc_y: i32 = 0
+                        if src_rigid {
+                            junc_y = src_box_y + sj_local_y
+                        } else if tgt_rigid {
+                            junc_y = tgt_box_y + tj_local_y
+                        } else {
+                            if sj_base_h == -2147483648 {
+                                sj_base_h = ctx.get_first_free_height(dim, sj.x, sj.z, 0)
+                            }
+                            junc_y = sj_base_h + delta_y / 2
+                        }
+
+                        pieces[src_u].junctions.push(crimson.struct_placement.JigsawJunction {
+                            source_x: tj_x,
+                            source_ground_y: junc_y - sj_local_y + src_gld,
+                            source_z: tj_z,
+                            delta_y: delta_y,
+                            dest_proj: tgt_proj,
+                        })
+                        let tgt_juncs: Vec<crimson.struct_placement.JigsawJunction> = Vec.new()
+                        tgt_juncs.push(crimson.struct_placement.JigsawJunction {
+                            source_x: sj.x,
+                            source_ground_y: junc_y - tj_local_y + tgt_gld,
+                            source_z: sj.z,
+                            delta_y: -delta_y,
+                            dest_proj: src_proj,
+                        })
+                        let new_idx = pieces.len().to_i32()
+                        pieces.push(JigsawPiece {
+                            elem_id: tgt_elem,
+                            x: tgt_px, y: tgt_py, z: tgt_pz,
+                            rot: tgt_rot,
+                            ground_level_delta: tgt_gld,
+                            bb: tgt_bb,
+                            liq_settings: liq_set,
+                            junctions: tgt_juncs,
+                        })
+                        if depth + 1 <= max_depth {
+                            queue.push(PlaceItem {
+                                piece_idx: new_idx,
+                                free_id: child_free_id,
+                                depth: depth + 1,
+                                prio: sj.place_prio,
+                                done: false,
+                            })
+                        }
+                        placed_this_jig = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Exact StructureStart.placeInChunk + StructureTemplate.placeInWorld + Processors
+// =========================================================================
+
+@derive(Copy)
+priv struct ProcBlk {
+    // Template-relative pos
+    rx: i32, ry: i32, rz: i32,
+    // World pos (may be shifted by GravityProcessor)
+    wx: i32, wy: i32, wz: i32,
+    state: u16,
+    final_state: u16, // 65534=not jigsaw, 65535=structure_void, else parsed state
+    has_nbt: bool,
+    alive: bool,
+}
+
+priv fn test_rule(
+    st: crimson.struct_tables.StructTables,
+    kind: i32, a: i32, b: i32,
+    sid: u16,
+    mut rng: crimson.random.Lcg48Rng
+) -> bool {
+    if kind == 0 { return true }
+    if kind == 1 { return st.state_to_block[sid.to_u64()].to_i32() == a }
+    if kind == 2 { return sid.to_i32() == a }
+    if kind == 3 {
+        if st.state_to_block[sid.to_u64()].to_i32() != a { return false }
+        let prob = f32.from_bits(b.to_u32())
+        return rng.next_float() < prob
+    }
+    // kind == 4: tag_match
+    st.state_in_tag(a, sid)
+}
+
+priv fn test_pos_rule(
+    kind: i32, a: i32, b: i32, c: i32, d: i32, ax: i32,
+    wx: i32, wy: i32, wz: i32, ref_x: i32, ref_y: i32, ref_z: i32,
+    mut rng: crimson.random.Lcg48Rng
+) -> bool {
+    if kind == 0 { return true }
+    // AxisAlignedLinearPosTest
+    let min_ch = f32.from_bits(a.to_u32())
+    let max_ch = f32.from_bits(b.to_u32())
+    let min_d = c
+    let max_d = d
+    let diff = if ax == 0 { wx - ref_x } else if ax == 1 { wy - ref_y } else { wz - ref_z }
+    let dist = if diff < 0 { -diff } else { diff }
+    let t = (dist - min_d).to_f32() / (max_d - min_d).to_f32()
+    let clamped = if t <= 0.0f32 { min_ch } else if t >= 1.0f32 { max_ch } else { min_ch + t * (max_ch - min_ch) }
+    rng.next_float() <= clamped
+}
+
+// Run a single JSON processor (kind 0=Rule, 1=BlockRot, 2=ProtectedBlocks) on one ProcBlk
+priv fn run_single_proc(
+    st: crimson.struct_tables.StructTables,
+    reg: crimson.feat_core.Region3x3,
+    poff: i32,
+    ref_x: i32, ref_y: i32, ref_z: i32,
+    mut blk: ProcBlk
+) -> (bool, ProcBlk) {
+    let pkind = st.pool_i32[poff.to_u64()]
+    if pkind == 0 {
+        // RuleProcessor: RandomSource.create(Mth.getSeed(processedBlockInfo.pos()))
+        let rrng = crimson.random.Lcg48Rng.new(crimson.struct_placement.mth_get_seed(blk.wx, blk.wy, blk.wz).to_u64())
+        let n_rules = st.pool_i32[(poff + 1).to_u64()]
+        let cur = poff + 2
+        let ri: i32 = 0
+        while ri < n_rules {
+            let cu = cur.to_u64()
+            let ik = st.pool_i32[cu]; let ia = st.pool_i32[cu + 1u64]; let ib = st.pool_i32[cu + 2u64]
+            let lk = st.pool_i32[cu + 3u64]; let la = st.pool_i32[cu + 4u64]; let lb = st.pool_i32[cu + 5u64]
+            let pk = st.pool_i32[cu + 6u64]; let pa = st.pool_i32[cu + 7u64]; let pb = st.pool_i32[cu + 8u64]
+            let pc = st.pool_i32[cu + 9u64]; let pd = st.pool_i32[cu + 10u64]; let pe = st.pool_i32[cu + 11u64]
+            let osid = st.pool_i32[cu + 12u64].to_u16()
+            let has_loot = st.pool_i32[cu + 13u64] != 0
+            if test_rule(st, ik, ia, ib, blk.state, mut rrng) {
+                let world_st = reg.get_block(blk.wx, blk.wy, blk.wz)
+                if test_rule(st, lk, la, lb, world_st, mut rrng) {
+                    if test_pos_rule(pk, pa, pb, pc, pd, pe, blk.wx, blk.wy, blk.wz, ref_x, ref_y, ref_z, mut rrng) {
+                        blk.state = osid
+                        blk.final_state = 65534u16
+                        if has_loot { blk.has_nbt = true }
+                        return (true, blk)
+                    }
+                }
+            }
+            cur += 14
+            ri += 1
+        }
+        return (false, blk)
+    }
+    if pkind == 1 {
+        // BlockRotProcessor
+        let tid = st.pool_i32[(poff + 1).to_u64()]
+        let integ = f32.from_bits(st.pool_i32[(poff + 2).to_u64()].to_u32())
+        let rrng = crimson.random.Lcg48Rng.new(crimson.struct_placement.mth_get_seed(blk.wx, blk.wy, blk.wz).to_u64())
+        if (tid < 0 || st.state_in_tag(tid, blk.state)) && !(rrng.next_float() <= integ) {
+            blk.alive = false
+            return (true, blk)
+        }
+        return (false, blk)
+    }
+    if pkind == 2 {
+        // ProtectedBlockProcessor
+        let tid = st.pool_i32[(poff + 1).to_u64()]
+        let world_st = reg.get_block(blk.wx, blk.wy, blk.wz)
+        if st.state_in_tag(tid, world_st) {
+            blk.alive = false
+            return (true, blk)
+        }
+        return (false, blk)
+    }
+    // kind == 3: CappedProcessor (handled in finalizeProcessing!)
+    (false, blk)
+}
+
+priv fn place_single_template(
+    st: crimson.struct_tables.StructTables,
+    ft: crimson.feat_tables.FeatTables,
+    mut reg: crimson.feat_core.Region3x3,
+    tmpl_id: i32,
+    proc_list_id: i32,
+    is_legacy: bool,
+    terrain_matching: bool,
+    apply_waterlog: bool,
+    px: i32, py: i32, pz: i32,
+    ref_x: i32, ref_y: i32, ref_z: i32,
+    rot: i32,
+    chunk_bb: crimson.struct_placement.BoundingBox
+) {
+    let tb = (tmpl_id * 6).to_u64()
+    let sx = st.tmpls[tb]
+    let sy = st.tmpls[tb + 1u64]
+    let sz = st.tmpls[tb + 2u64]
+    let pal_off = st.tmpls[tb + 3u64]
+    let pal_cnt = st.tmpls[tb + 4u64]
+    if pal_cnt == 0 || sx < 1 || sy < 1 || sz < 1 { return }
+
+    let pal_idx: i32 = 0
+    if pal_cnt > 1 {
+        let prng = crimson.random.Lcg48Rng.new(crimson.struct_placement.mth_get_seed(px, py, pz).to_u64())
+        pal_idx = prng.bounded(pal_cnt.to_u64()).to_i32()
+    }
+    let po = (pal_off + pal_idx * 4).to_u64()
+    let blk_off = st.pool_i32[po]
+    let blk_cnt = st.pool_i32[po + 1u64]
+    if blk_cnt == 0 { return }
+
+    let plb = (proc_list_id * 2).to_u64()
+    let pl_off = st.proc_lists[plb]
+    let pl_cnt = st.proc_lists[plb + 1u64]
+
+    // Check if any processor is CappedProcessor (evaluatesEntirePieceState == true)
+    let eval_entire = false
+    let pi: i32 = 0
+    while pi < pl_cnt {
+        let poff = st.pool_i32[(pl_off + pi).to_u64()]
+        if st.pool_i32[poff.to_u64()] == 3 {
+            eval_entire = true
+            break
+        }
+        pi += 1
+    }
+
+    // Exact StructureTemplate.processBlockInfos:
+    let processed: Vec<ProcBlk> = Vec.with_capacity(blk_cnt.to_u64())
+    let bi: i32 = 0
+    while bi < blk_cnt {
+        let bo = ((blk_off + bi) * 2).to_u64()
+        let w0 = st.tmpl_blocks[bo].to_u32()
+        let w1 = st.tmpl_blocks[bo + 1u64].to_u32()
+        let rx = (w0 & 255u32).to_i32()
+        let ry = ((w0 >> 8) & 255u32).to_i32()
+        let rz = ((w0 >> 16) & 255u32).to_i32()
+        let has_nbt = ((w0 >> 24) & 1u32) != 0u32
+        let sid = (w1 & 65535u32).to_u16()
+        let fsid = ((w1 >> 16) & 65535u32).to_u16()
+
+        let (tx, ty, tz) = transform_rot(rx, ry, rz, rot)
+        let wx = tx + px
+        let wy = ty + py
+        let wz = tz + pz
+
+        if eval_entire || chunk_bb.is_inside(wx, wy, wz) {
+            let cur = ProcBlk {
+                rx: rx, ry: ry, rz: rz,
+                wx: wx, wy: wy, wz: wz,
+                state: sid, final_state: fsid, has_nbt: has_nbt, alive: true,
+            }
+            // Processor order in SinglePoolElement vs LegacySinglePoolElement:
+            // Single: [BlockIgnore(STRUCTURE_BLOCK), JigsawReplacement, ...proc_list, Gravity(if terrain_matching)]
+            // Legacy: [JigsawReplacement, ...proc_list, Gravity(if terrain_matching), BlockIgnore(STRUCTURE_AND_AIR)]
+            if !is_legacy {
+                if st.is_structure_block(cur.state) { cur.alive = false }
+            }
+            if cur.alive && st.is_jigsaw(cur.state) && cur.final_state != 65534u16 {
+                if cur.final_state == 65535u16 {
+                    cur.alive = false
+                } else {
+                    cur.state = cur.final_state
+                    cur.final_state = 65534u16
+                    cur.has_nbt = false
+                }
+            }
+            let pj: i32 = 0
+            while cur.alive && pj < pl_cnt {
+                let poff = st.pool_i32[(pl_off + pj).to_u64()]
+                let (_chg, nxt) = run_single_proc(st, reg, poff, ref_x, ref_y, ref_z, mut cur)
+                cur = nxt
+                pj += 1
+            }
+            if cur.alive && terrain_matching {
+                // GravityProcessor(WORLD_SURFACE_WG=0, offset=-1)
+                let h = reg.get_height(0, cur.wx, cur.wz) - 1
+                cur.wy = h + cur.ry
+            }
+            if cur.alive && is_legacy {
+                if st.is_structure_block(cur.state) || st.is_air(cur.state) { cur.alive = false }
+            }
+            if cur.alive {
+                processed.push(cur)
+            }
+        }
+        bi += 1
+    }
+
+    // finalizeProcessing for CappedProcessors
+    let fi: i32 = 0
+    while fi < pl_cnt {
+        let poff = st.pool_i32[(pl_off + fi).to_u64()]
+        if st.pool_i32[poff.to_u64()] == 3 && !processed.is_empty() {
+            let lk = st.pool_i32[(poff + 1).to_u64()]
+            let la = st.pool_i32[(poff + 2).to_u64()]
+            let lb = st.pool_i32[(poff + 3).to_u64()]
+            let del_off = st.pool_i32[(poff + 4).to_u64()]
+            let crng_base = crimson.random.Lcg48Rng.new(reg.world_seed.to_u64())
+            let crng = crng_base.fork_positional().at(px, py, pz)
+            let lim = if lk == 0 { la } else { la + crng.bounded((lb - la + 1).to_u64()).to_i32() }
+            let n_proc = processed.len().to_i32()
+            let max_rep = if lim < n_proc { lim } else { n_proc }
+            if max_rep >= 1 {
+                let idxs: Vec<i32> = Vec.with_capacity(n_proc.to_u64())
+                let k: i32 = 0
+                while k < n_proc { idxs.push(k); k += 1 }
+                shuffle_i32(mut idxs, mut crng)
+                let rep: i32 = 0
+                let ii: i32 = 0
+                while ii < n_proc && rep < max_rep {
+                    let idx_u = idxs[ii.to_u64()].to_u64()
+                    let orig = processed[idx_u]
+                    let work = orig
+                    let (_chg, alt) = run_single_proc(st, reg, del_off, ref_x, ref_y, ref_z, mut work)
+                    if alt.alive && (alt.state != orig.state || alt.has_nbt != orig.has_nbt) {
+                        processed[idx_u] = alt
+                        rep += 1
+                    }
+                    ii += 1
+                }
+            }
+        }
+        fi += 1
+    }
+
+    // Place blocks into Region3x3 (exact StructureTemplate.placeInWorld loop + waterlogging!)
+    let to_fill_x: Vec<i32> = Vec.new()
+    let to_fill_y: Vec<i32> = Vec.new()
+    let to_fill_z: Vec<i32> = Vec.new()
+    let locked_x: Vec<i32> = Vec.new()
+    let locked_y: Vec<i32> = Vec.new()
+    let locked_z: Vec<i32> = Vec.new()
+
+    let pi2: u64 = 0u64
+    let np = processed.len()
+    while pi2 < np {
+        let b = processed[pi2]
+        if chunk_bb.is_inside(b.wx, b.wy, b.wz) && !reg.is_outside_build_height(b.wy) {
+            let prev_st = if apply_waterlog { reg.get_block(b.wx, b.wy, b.wz) } else { 0u16 }
+            let prev_water_src = apply_waterlog && st.is_water_source(prev_st)
+            let new_st = st.rotate_state(b.state, rot)
+            let _ = reg.set_block(ft, b.wx, b.wy, b.wz, new_st)
+            if apply_waterlog {
+                if st.is_fluid_source(new_st) {
+                    locked_x.push(b.wx); locked_y.push(b.wy); locked_z.push(b.wz)
+                } else if st.is_liquid_container(new_st) {
+                    if prev_water_src {
+                        let wls = st.waterlog_state[new_st.to_u64()]
+                        if wls != 65535u16 {
+                            let _ = reg.set_block(ft, b.wx, b.wy, b.wz, wls)
+                        }
+                    } else {
+                        to_fill_x.push(b.wx); to_fill_y.push(b.wy); to_fill_z.push(b.wz)
+                    }
+                }
+            }
+        }
+        pi2 += 1u64
+    }
+
+    // Waterlogging floodfill (UP, NORTH, EAST, SOUTH, WEST)
+    if apply_waterlog && !to_fill_x.is_empty() {
+        let active: Vec<u8> = Vec.with_capacity(to_fill_x.len())
+        let ai: u64 = 0u64
+        while ai < to_fill_x.len() { active.push(1u8); ai += 1u64 }
+        let filled = true
+        while filled {
+            filled = false
+            let ti: u64 = 0u64
+            while ti < to_fill_x.len() {
+                if active[ti] != 0u8 {
+                    let fx = to_fill_x[ti]; let fy = to_fill_y[ti]; let fz = to_fill_z[ti]
+                    let has_src = st.is_water_source(reg.get_block(fx, fy, fz))
+                    let d: i32 = 0
+                    while d < 5 && !has_src {
+                        let nx = fx + if d == 2 { 1 } else if d == 4 { -1 } else { 0 }
+                        let ny = fy + if d == 0 { 1 } else { 0 }
+                        let nz = fz + if d == 1 { -1 } else if d == 3 { 1 } else { 0 }
+                        if st.is_water_source(reg.get_block(nx, ny, nz)) {
+                            let is_locked = false
+                            let li: u64 = 0u64
+                            while li < locked_x.len() {
+                                if locked_x[li] == nx && locked_y[li] == ny && locked_z[li] == nz {
+                                    is_locked = true; break
+                                }
+                                li += 1u64
+                            }
+                            if !is_locked { has_src = true }
+                        }
+                        d += 1
+                    }
+                    if has_src {
+                        let cur_st = reg.get_block(fx, fy, fz)
+                        if st.is_liquid_container(cur_st) {
+                            let wls = st.waterlog_state[cur_st.to_u64()]
+                            if wls != 65535u16 { let _ = reg.set_block(ft, fx, fy, fz, wls) }
+                            active[ti] = 0u8
+                            filled = true
+                        }
+                    }
+                }
+                ti += 1u64
+            }
+        }
+    }
+}
+
+priv fn place_element(
+    st: crimson.struct_tables.StructTables,
+    fctx: crimson.feat_core.FeatCtx,
+    mut reg: crimson.feat_core.Region3x3,
+    elem_id: i32,
+    px: i32, py: i32, pz: i32,
+    ref_x: i32, ref_y: i32, ref_z: i32,
+    rot: i32,
+    chunk_bb: crimson.struct_placement.BoundingBox,
+    mut place_rng: crimson.feat_core.WorldgenRng,
+    liq_settings: i32
+) {
+    let eb = (elem_id * 8).to_u64()
+    let kind = st.elems[eb]
+    if kind == 0 { return }
+    let proj = st.elems[eb + 1u64]
+    let a = st.elems[eb + 2u64]
+    let b = st.elems[eb + 3u64]
+    let ov_liq = st.elems[eb + 4u64]
+    let eff_liq = if ov_liq >= 0 { ov_liq } else { liq_settings }
+
+    if kind == 1 || kind == 2 {
+        place_single_template(
+            st, fctx.ft, mut reg, a, b, kind == 2, proj == 1, eff_liq == 0,
+            px, py, pz, ref_x, ref_y, ref_z, rot, chunk_bb
+        )
+        return
+    }
+    if kind == 3 {
+        // FeaturePoolElement: PlacedFeature.place(level, generator, random, position)
+        let _ = crimson.feat_exec.place_placed(fctx, mut reg, a, false, mut place_rng, px, py, pz)
+        return
+    }
+    if kind == 4 {
+        // ListPoolElement
+        let i: i32 = 0
+        while i < b {
+            let sub_id = st.pool_i32[(a + i).to_u64()]
+            place_element(st, fctx, mut reg, sub_id, px, py, pz, ref_x, ref_y, ref_z, rot, chunk_bb, mut place_rng, liq_settings)
+            i += 1
+        }
+    }
+}
+
+// Exact StructureStart.placeInChunk
+pub fn place_jigsaw_in_chunk(
+    st: crimson.struct_tables.StructTables,
+    fctx: crimson.feat_core.FeatCtx,
+    mut reg: crimson.feat_core.Region3x3,
+    start: JigsawStart,
+    chunk_bb: crimson.struct_placement.BoundingBox,
+    mut place_rng: crimson.feat_core.WorldgenRng
+) {
+    if !start.valid || start.pieces.is_empty() { return }
+    let p0bb = start.pieces[0u64].bb
+    // Exact BoundingBox.getCenter(): minX + (maxX - minX + 1) / 2
+    let ref_x = p0bb.min_x + (p0bb.max_x - p0bb.min_x + 1) / 2
+    let ref_y = p0bb.min_y
+    let ref_z = p0bb.min_z + (p0bb.max_z - p0bb.min_z + 1) / 2
+
+    let i: u64 = 0u64
+    while i < start.pieces.len() {
+        let p = start.pieces[i]
+        if p.bb.intersects(chunk_bb) {
+            place_element(
+                st, fctx, mut reg, p.elem_id,
+                p.x, p.y, p.z, ref_x, ref_y, ref_z,
+                p.rot, chunk_bb, mut place_rng, p.liq_settings
+            )
+        }
+        i += 1u64
+    }
+}

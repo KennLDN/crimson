@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.struct_tables
+
+// Binary loader + O(1) lookup helpers for MC 26.4.1 data/struct_data.bin
+
+pub struct StructTables {
+    pub n_states: i32,
+    pub n_blocks: i32,
+    pub n_sets: i32,
+    pub n_structs: i32,
+    pub n_pools: i32,
+    pub n_elems: i32,
+    pub n_procs: i32,
+    pub n_tmpls: i32,
+    pub n_tmpl_blocks: i32,
+    pub n_tmpl_jigsaws: i32,
+    pub n_tags: i32,
+    pub tag_words: i32,
+    pub sh_pref_lo: u64,
+    pub sh_pref_hi: u64,
+
+    // State tables
+    pub rot_state: Vec<u16>,      // n_states * 4
+    pub mir_state: Vec<u16>,      // n_states * 3
+    pub waterlog_state: Vec<u16>, // n_states (65535 = none)
+    pub state_flags: Vec<u8>,     // bit0:fluidSrc, bit1:waterSrc, bit2:liqCont, bit3:jigsaw, bit4:structBlk, bit5:air, bit6:waterlogged
+    pub jigsaw_orient: Vec<u8>,   // 255 = none, else front3 | (top3 << 3)
+    pub state_to_block: Vec<u16>, // n_states
+
+    // Flat record arrays
+    pub sets: Vec<i32>,           // n_sets * 12
+    pub structs: Vec<i32>,        // n_structs * 20
+    pub pools: Vec<i32>,          // n_pools * 4
+    pub elems: Vec<i32>,          // n_elems * 8
+    pub proc_lists: Vec<i32>,     // n_procs * 2
+    pub tmpls: Vec<i32>,          // n_tmpls * 6
+    pub tmpl_blocks: Vec<i32>,    // n_tmpl_blocks * 2
+    pub tmpl_jigsaws: Vec<i32>,   // n_tmpl_jigsaws * 10
+    pub tag_bits: Vec<u64>,       // n_tags * tag_words
+    pub pool_i32: Vec<i32>,
+
+    // Name tables for lookup / oracle verification
+    pub set_names: Vec<str>,
+    pub struct_names: Vec<str>,
+    pub names: Vec<str>,
+}
+
+priv fn rd_u16(b: [u8], off: u64) -> u16 {
+    let b0 = b[off].to_u16()
+    let b1 = b[off + 1u64].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn rd_u32(b: [u8], off: u64) -> u32 {
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn rd_i32(b: [u8], off: u64) -> i32 {
+    rd_u32(b, off).to_i32()
+}
+
+priv fn rd_u64(b: [u8], off: u64) -> u64 {
+    let lo = rd_u32(b, off).to_u64()
+    let hi = rd_u32(b, off + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn rd_u16_vec(b: [u8], mut off: u64, count: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        v.push(rd_u16(b, off))
+        off += 2u64
+        i += 1u64
+    }
+    v
+}
+
+priv fn rd_u8_vec(b: [u8], mut off: u64, count: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        v.push(b[off])
+        off += 1u64
+        i += 1u64
+    }
+    v
+}
+
+priv fn rd_i32_vec(b: [u8], mut off: u64, count: u64) -> Vec<i32> {
+    let v: Vec<i32> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        v.push(rd_i32(b, off))
+        off += 4u64
+        i += 1u64
+    }
+    v
+}
+
+priv fn rd_u64_vec(b: [u8], mut off: u64, count: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        v.push(rd_u64(b, off))
+        off += 8u64
+        i += 1u64
+    }
+    v
+}
+
+priv fn rd_str_vec(b: [u8], mut off: u64) -> Vec<str> {
+    let cnt = rd_u32(b, off).to_u64(); off += 4u64
+    let v: Vec<str> = Vec.with_capacity(cnt)
+    let i: u64 = 0u64
+    while i < cnt {
+        let slen = rd_u16(b, off).to_u64(); off += 2u64
+        let sb: Vec<u8> = Vec.with_capacity(slen)
+        let j: u64 = 0u64
+        while j < slen {
+            sb.push(b[off + j])
+            j += 1u64
+        }
+        off += slen
+        let s = try { std.bytes.to_str(sb.view_of())? } catch { _ => { assert false; "" } }
+        v.push(s)
+        i += 1u64
+    }
+    v
+}
+
+pub fn StructTables.load(path: str) -> StructTables needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut raw)? } catch { _ => { assert false } }
+    let b = raw.view_of()
+    let off: u64 = 0u64
+    let _magic = rd_u32(b, off); off += 4u64
+    let _ver = rd_u32(b, off); off += 4u64
+    let n_states = rd_i32(b, off); off += 4u64
+    let n_blocks = rd_i32(b, off); off += 4u64
+    let n_sets = rd_i32(b, off); off += 4u64
+    let n_structs = rd_i32(b, off); off += 4u64
+    let n_pools = rd_i32(b, off); off += 4u64
+    let n_elems = rd_i32(b, off); off += 4u64
+    let n_procs = rd_i32(b, off); off += 4u64
+    let n_tmpls = rd_i32(b, off); off += 4u64
+    let n_tmpl_blocks = rd_i32(b, off); off += 4u64
+    let n_tmpl_jigsaws = rd_i32(b, off); off += 4u64
+    let n_tags = rd_i32(b, off); off += 4u64
+    let n_pool_i32 = rd_i32(b, off); off += 4u64
+    let sh_pref_lo = rd_u64(b, off); off += 8u64
+    let sh_pref_hi = rd_u64(b, off); off += 8u64
+
+    let ns = n_states.to_u64()
+    let rot_state = rd_u16_vec(b, mut off, ns * 4u64)
+    let mir_state = rd_u16_vec(b, mut off, ns * 3u64)
+    let waterlog_state = rd_u16_vec(b, mut off, ns)
+    let state_flags = rd_u8_vec(b, mut off, ns)
+    let jigsaw_orient = rd_u8_vec(b, mut off, ns)
+    let state_to_block = rd_u16_vec(b, mut off, ns)
+
+    let sets = rd_i32_vec(b, mut off, (n_sets * 12).to_u64())
+    let structs = rd_i32_vec(b, mut off, (n_structs * 20).to_u64())
+    let pools = rd_i32_vec(b, mut off, (n_pools * 4).to_u64())
+    let elems = rd_i32_vec(b, mut off, (n_elems * 8).to_u64())
+    let proc_lists = rd_i32_vec(b, mut off, (n_procs * 2).to_u64())
+    let tmpls = rd_i32_vec(b, mut off, (n_tmpls * 6).to_u64())
+    let tmpl_blocks = rd_i32_vec(b, mut off, (n_tmpl_blocks * 2).to_u64())
+    let tmpl_jigsaws = rd_i32_vec(b, mut off, (n_tmpl_jigsaws * 10).to_u64())
+    let tag_words = (n_blocks + 63) / 64
+    let tag_bits = rd_u64_vec(b, mut off, (n_tags * tag_words).to_u64())
+    let pool_i32 = rd_i32_vec(b, mut off, n_pool_i32.to_u64())
+
+    let set_names = rd_str_vec(b, mut off)
+    let struct_names = rd_str_vec(b, mut off)
+    let names = rd_str_vec(b, mut off)
+
+    StructTables {
+        n_states: n_states,
+        n_blocks: n_blocks,
+        n_sets: n_sets,
+        n_structs: n_structs,
+        n_pools: n_pools,
+        n_elems: n_elems,
+        n_procs: n_procs,
+        n_tmpls: n_tmpls,
+        n_tmpl_blocks: n_tmpl_blocks,
+        n_tmpl_jigsaws: n_tmpl_jigsaws,
+        n_tags: n_tags,
+        tag_words: tag_words,
+        sh_pref_lo: sh_pref_lo,
+        sh_pref_hi: sh_pref_hi,
+        rot_state: rot_state,
+        mir_state: mir_state,
+        waterlog_state: waterlog_state,
+        state_flags: state_flags,
+        jigsaw_orient: jigsaw_orient,
+        state_to_block: state_to_block,
+        sets: sets,
+        structs: structs,
+        pools: pools,
+        elems: elems,
+        proc_lists: proc_lists,
+        tmpls: tmpls,
+        tmpl_blocks: tmpl_blocks,
+        tmpl_jigsaws: tmpl_jigsaws,
+        tag_bits: tag_bits,
+        pool_i32: pool_i32,
+        set_names: set_names,
+        struct_names: struct_names,
+        names: names,
+    }
+}
+
+pub fn StructTables.rotate_state(st: StructTables, sid: u16, rot: i32) -> u16 {
+    let idx = (sid.to_u64() * 4u64) + (rot & 3).to_u64()
+    st.rot_state[idx]
+}
+
+pub fn StructTables.mirror_state(st: StructTables, sid: u16, mir: i32) -> u16 {
+    let idx = (sid.to_u64() * 3u64) + mir.to_u64()
+    st.mir_state[idx]
+}
+
+pub fn StructTables.is_fluid_source(st: StructTables, sid: u16) -> bool {
+    (st.state_flags[sid.to_u64()] & 1u8) != 0u8
+}
+
+pub fn StructTables.is_water_source(st: StructTables, sid: u16) -> bool {
+    (st.state_flags[sid.to_u64()] & 2u8) != 0u8
+}
+
+pub fn StructTables.is_liquid_container(st: StructTables, sid: u16) -> bool {
+    (st.state_flags[sid.to_u64()] & 4u8) != 0u8
+}
+
+pub fn StructTables.is_jigsaw(st: StructTables, sid: u16) -> bool {
+    (st.state_flags[sid.to_u64()] & 8u8) != 0u8
+}
+
+pub fn StructTables.is_structure_block(st: StructTables, sid: u16) -> bool {
+    (st.state_flags[sid.to_u64()] & 16u8) != 0u8
+}
+
+pub fn StructTables.is_air(st: StructTables, sid: u16) -> bool {
+    (st.state_flags[sid.to_u64()] & 32u8) != 0u8
+}
+
+pub fn StructTables.jigsaw_front(st: StructTables, sid: u16) -> i32 {
+    (st.jigsaw_orient[sid.to_u64()] & 7u8).to_i32()
+}
+
+pub fn StructTables.jigsaw_top(st: StructTables, sid: u16) -> i32 {
+    ((st.jigsaw_orient[sid.to_u64()] >> 3) & 7u8).to_i32()
+}
+
+pub fn StructTables.block_in_tag(st: StructTables, tag_id: i32, block_id: u16) -> bool {
+    let bid = block_id.to_i32()
+    let word = st.tag_bits[(tag_id * st.tag_words + (bid >> 6)).to_u64()]
+    ((word >> (bid & 63).to_u64()) & 1u64) != 0u64
+}
+
+pub fn StructTables.state_in_tag(st: StructTables, tag_id: i32, sid: u16) -> bool {
+    let bid = st.state_to_block[sid.to_u64()]
+    st.block_in_tag(tag_id, bid)
+}
+
+pub fn StructTables.struct_allows_biome(st: StructTables, struct_id: i32, biome_id: i32) -> bool {
+    if biome_id < 0 || biome_id >= 128 { return false }
+    let base = (struct_id * 20).to_u64()
+    let w = st.structs[base + 1u64 + (biome_id >> 5).to_u64()].to_u32()
+    ((w >> (biome_id & 31).to_u32()) & 1u32) != 0u32
+}
+
+pub fn StructTables.sh_prefers_biome(st: StructTables, biome_id: i32) -> bool {
+    if biome_id < 0 || biome_id >= 128 { return false }
+    if biome_id < 64 {
+        ((st.sh_pref_lo >> biome_id.to_u64()) & 1u64) != 0u64
+    } else {
+        ((st.sh_pref_hi >> (biome_id - 64).to_u64()) & 1u64) != 0u64
+    }
+}
+
+pub fn StructTables.find_set(st: StructTables, name: str) -> i32 {
+    let i: i32 = 0
+    while i < st.n_sets {
+        if st.set_names[i.to_u64()] == name { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn StructTables.find_struct(st: StructTables, name: str) -> i32 {
+    let i: i32 = 0
+    while i < st.n_structs {
+        if st.struct_names[i.to_u64()] == name { return i }
+        i += 1
+    }
+    -1
+}

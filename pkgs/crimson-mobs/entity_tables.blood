@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson_mobs.entity_tables
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+
+// Auto-generated from MC 26.4.1 external protocol data (163 EntityTypes, 2,598 Protocol 779 SynchedEntityData fields,
+// 8 MobCategories, and ALL 111 official entity + piglin bartering loot tables).
+
+@derive(Copy)
+pub struct SynchedField {
+    pub index: u8,
+    pub serializer_id: u8,
+}
+
+@derive(Copy)
+pub struct MobCategoryDef {
+    pub max_per_chunk: u16,
+    pub flags: u8,
+    pub despawn_dist: u16,
+    pub no_despawn_dist: u16,
+}
+
+pub struct EntityTypeDef {
+    pub id: u16,
+    pub name_off: u32,
+    pub name_len: u16,
+    pub width: f32,
+    pub height: f32,
+    pub eye_height: f32,
+    pub baby_scale: f32,
+    pub passenger_y: f32,
+    pub category: u8,
+    pub flags: u8,
+    pub tracking_range: u8,
+    pub update_interval: u8,
+    pub xp_base: u16,
+    pub max_health: f32,
+    pub movement_speed: f32,
+    pub attack_damage: f32,
+    pub follow_range: f32,
+    pub armor: f32,
+    pub knockback_resistance: f32,
+    pub flying_speed: f32,
+    pub synched_off: u32,
+    pub synched_len: u8,
+}
+
+pub struct EntityRegistry {
+    pub types: Vec<EntityTypeDef>,
+    pub name_pool: Vec<u8>,
+    pub synched_fields: Vec<SynchedField>,
+    pub categories: Vec<MobCategoryDef>,
+}
+
+@derive(Copy)
+pub struct LootPoolDef {
+    pub roll_mode: u8,
+    pub roll_a: i16,
+    pub roll_b: i16,
+    pub cond_idx: u16,
+    pub mod_off: u16,
+    pub mod_cnt: u16,
+    pub entry_off: u16,
+    pub entry_cnt: u16,
+}
+
+@derive(Copy)
+pub struct LootEntryDef {
+    pub kind: u8,
+    pub val: u16,
+    pub weight: u16,
+    pub cond_idx: u16,
+    pub mod_off: u16,
+    pub mod_cnt: u16,
+    pub child_start: u16,
+    pub child_cnt: u16,
+}
+
+@derive(Copy)
+pub struct LootCondDef {
+    pub op: u8,
+    pub a: u16,
+    pub b: u16,
+    pub f0: f32,
+    pub f1: f32,
+    pub f2: f32,
+}
+
+@derive(Copy)
+pub struct LootModDef {
+    pub op: u8,
+    pub mode: u8,
+    pub add_flag: u8,
+    pub cond_idx: u16,
+    pub a: f32,
+    pub b: f32,
+    pub limit: i16,
+}
+
+@derive(Copy)
+pub struct LootTableDef {
+    pub name_off: u32,
+    pub name_len: u16,
+    pub pool_off: u16,
+    pub pool_cnt: u16,
+}
+
+@derive(Copy)
+pub struct SmeltPair {
+    pub raw_id: u16,
+    pub cooked_id: u16,
+}
+
+pub struct EntityLootDb {
+    pub tables: Vec<LootTableDef>,
+    pub name_pool: Vec<u8>,
+    pub pools: Vec<LootPoolDef>,
+    pub pool_entries: Vec<u16>,
+    pub entries: Vec<LootEntryDef>,
+    pub conds: Vec<LootCondDef>,
+    pub cond_children: Vec<u16>,
+    pub mods: Vec<LootModDef>,
+    pub smelt_map: Vec<SmeltPair>,
+    pub book_id: u16,
+    pub enchanted_book_id: u16,
+    pub creeper_discs: Vec<u16>,
+}
+
+priv fn b64_val(c: u8) -> u32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_u32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 71u8).to_u32() }
+    if c >= 48u8 && c <= 57u8 { return (c + 4u8).to_u32() }
+    if c == 43u8 { return 62u32 }
+    if c == 47u8 { return 63u32 }
+    0u32
+}
+
+priv fn b64_decode(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1u64)
+        let c2 = s.byte(i + 2u64)
+        let c3 = s.byte(i + 3u64)
+        let v = (b64_val(c0) << 18u32) | (b64_val(c1) << 12u32) | (b64_val(c2) << 6u32) | b64_val(c3)
+        out.push(((v >> 16u32) & 255u32).to_u8())
+        if c2 != 61u8 { out.push(((v >> 8u32) & 255u32).to_u8()) }
+        if c3 != 61u8 { out.push((v & 255u32).to_u8()) }
+        i = i + 4u64
+    }
+    out
+}
+
+priv fn ru8(b: Vec<u8>, mut p: u64) -> u8 { let v = b[p]; p = p + 1u64; v }
+priv fn ru16(b: Vec<u8>, mut p: u64) -> u16 {
+    let v = b[p].to_u16() | (b[p + 1u64].to_u16() << 8u16)
+    p = p + 2u64
+    v
+}
+priv fn ri16(b: Vec<u8>, mut p: u64) -> i16 { ru16(b, mut p).to_i16() }
+priv fn ru32(b: Vec<u8>, mut p: u64) -> u32 {
+    let v = b[p].to_u32() | (b[p + 1u64].to_u32() << 8u32) | (b[p + 2u64].to_u32() << 16u32) | (b[p + 3u64].to_u32() << 24u32)
+    p = p + 4u64
+    v
+}
+priv fn rf32(b: Vec<u8>, mut p: u64) -> f32 { std.f32.from_bits(ru32(b, mut p)) }
+
+priv fn rstr_pool(b: Vec<u8>, mut p: u64, mut pool: Vec<u8>) -> (u32, u16) {
+    let n = ru16(b, mut p)
+    let off = pool.len().to_u32()
+    let i: u64 = 0u64
+    let nu = n.to_u64()
+    while i < nu { pool.push(b[p + i]); i = i + 1u64 }
+    p = p + nu
+    (off, n)
+}
+
+pub fn pool_eq_str(pool: Vec<u8>, off: u32, len: u16, s: str) -> bool {
+    if s.len() != len.to_u64() { return false }
+    let o = off.to_u64()
+    let n = len.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if pool[o + i] != s.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn pool_eq_slice(pool: Vec<u8>, off: u32, len: u16, b: Vec<u8>, boff: u64, blen: u64) -> bool {
+    if blen != len.to_u64() { return false }
+    let o = off.to_u64()
+    let i: u64 = 0u64
+    while i < blen {
+        if pool[o + i] != b[boff + i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+
+pub fn load_entity_registry() -> EntityRegistry needs { std.sys.Fs } {
+    let b = read_table_bin("entity_reg.bin")
+    let p: u64 = 0u64
+    let n = ru16(b, mut p).to_u64()
+    let types: Vec<EntityTypeDef> = Vec.with_capacity(n)
+    let name_pool: Vec<u8> = Vec.new()
+    let synched_fields: Vec<SynchedField> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        let (nm_off, nm_len) = rstr_pool(b, mut p, mut name_pool)
+        let w = rf32(b, mut p)
+        let h = rf32(b, mut p)
+        let eh = rf32(b, mut p)
+        let bs = rf32(b, mut p)
+        let py = rf32(b, mut p)
+        let cat = ru8(b, mut p)
+        let fl = ru8(b, mut p)
+        let tr = ru8(b, mut p)
+        let ui = ru8(b, mut p)
+        let xp = ru16(b, mut p)
+        let hp = rf32(b, mut p)
+        let ms = rf32(b, mut p)
+        let ad = rf32(b, mut p)
+        let fr = rf32(b, mut p)
+        let ar = rf32(b, mut p)
+        let kb = rf32(b, mut p)
+        let fs = rf32(b, mut p)
+        let soff = synched_fields.len().to_u32()
+        let slen = ru8(b, mut p)
+        let k: u8 = 0u8
+        while k < slen {
+            let idx = ru8(b, mut p)
+            let sid = ru8(b, mut p)
+            synched_fields.push(SynchedField { index: idx, serializer_id: sid })
+            k = k + 1u8
+        }
+        types.push(EntityTypeDef {
+            id: i.to_u16(), name_off: nm_off, name_len: nm_len, width: w, height: h, eye_height: eh, baby_scale: bs, passenger_y: py,
+            category: cat, flags: fl, tracking_range: tr, update_interval: ui, xp_base: xp,
+            max_health: hp, movement_speed: ms, attack_damage: ad, follow_range: fr,
+            armor: ar, knockback_resistance: kb, flying_speed: fs, synched_off: soff, synched_len: slen,
+        })
+        i = i + 1u64
+    }
+    let nc = ru8(b, mut p).to_u64()
+    let categories: Vec<MobCategoryDef> = Vec.with_capacity(nc)
+    i = 0u64
+    while i < nc {
+        let mx = ru16(b, mut p)
+        let fl = ru8(b, mut p)
+        let dd = ru16(b, mut p)
+        let ndd = ru16(b, mut p)
+        categories.push(MobCategoryDef { max_per_chunk: mx, flags: fl, despawn_dist: dd, no_despawn_dist: ndd })
+        i = i + 1u64
+    }
+    EntityRegistry { types, name_pool, synched_fields, categories }
+}
+
+pub fn load_entity_loot_db() -> EntityLootDb needs { std.sys.Fs } {
+    let b = read_table_bin("entity_loot.bin")
+    let p: u64 = 0u64
+    let nt = ru16(b, mut p).to_u64()
+    let tables: Vec<LootTableDef> = Vec.with_capacity(nt)
+    let name_pool: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < nt {
+        let (nm_off, nm_len) = rstr_pool(b, mut p, mut name_pool)
+        let po = ru16(b, mut p)
+        let pc = ru16(b, mut p)
+        tables.push(LootTableDef { name_off: nm_off, name_len: nm_len, pool_off: po, pool_cnt: pc })
+        i = i + 1u64
+    }
+    let np = ru16(b, mut p).to_u64()
+    let pools: Vec<LootPoolDef> = Vec.with_capacity(np)
+    i = 0u64
+    while i < np {
+        let rm = ru8(b, mut p)
+        let ra = ri16(b, mut p)
+        let rb = ri16(b, mut p)
+        let ci = ru16(b, mut p)
+        let mo = ru16(b, mut p)
+        let mc = ru16(b, mut p)
+        let eo = ru16(b, mut p)
+        let ec = ru16(b, mut p)
+        pools.push(LootPoolDef { roll_mode: rm, roll_a: ra, roll_b: rb, cond_idx: ci, mod_off: mo, mod_cnt: mc, entry_off: eo, entry_cnt: ec })
+        i = i + 1u64
+    }
+    let npe = ru16(b, mut p).to_u64()
+    let pool_entries: Vec<u16> = Vec.with_capacity(npe)
+    i = 0u64
+    while i < npe { pool_entries.push(ru16(b, mut p)); i = i + 1u64 }
+    let ne = ru16(b, mut p).to_u64()
+    let entries: Vec<LootEntryDef> = Vec.with_capacity(ne)
+    i = 0u64
+    while i < ne {
+        let k = ru8(b, mut p)
+        let v = ru16(b, mut p)
+        let w = ru16(b, mut p)
+        let ci = ru16(b, mut p)
+        let mo = ru16(b, mut p)
+        let mc = ru16(b, mut p)
+        let cs = ru16(b, mut p)
+        let cc = ru16(b, mut p)
+        entries.push(LootEntryDef { kind: k, val: v, weight: w, cond_idx: ci, mod_off: mo, mod_cnt: mc, child_start: cs, child_cnt: cc })
+        i = i + 1u64
+    }
+    let nco = ru16(b, mut p).to_u64()
+    let conds: Vec<LootCondDef> = Vec.with_capacity(nco)
+    i = 0u64
+    while i < nco {
+        let op = ru8(b, mut p)
+        let a = ru16(b, mut p)
+        let bb = ru16(b, mut p)
+        let f0 = rf32(b, mut p)
+        let f1 = rf32(b, mut p)
+        let f2 = rf32(b, mut p)
+        conds.push(LootCondDef { op: op, a: a, b: bb, f0: f0, f1: f1, f2: f2 })
+        i = i + 1u64
+    }
+    let ncc = ru16(b, mut p).to_u64()
+    let cond_children: Vec<u16> = Vec.with_capacity(ncc)
+    i = 0u64
+    while i < ncc { cond_children.push(ru16(b, mut p)); i = i + 1u64 }
+    let nm = ru16(b, mut p).to_u64()
+    let mods: Vec<LootModDef> = Vec.with_capacity(nm)
+    i = 0u64
+    while i < nm {
+        let op = ru8(b, mut p)
+        let md = ru8(b, mut p)
+        let af = ru8(b, mut p)
+        let ci = ru16(b, mut p)
+        let a = rf32(b, mut p)
+        let bb = rf32(b, mut p)
+        let lim = ri16(b, mut p)
+        mods.push(LootModDef { op: op, mode: md, add_flag: af, cond_idx: ci, a: a, b: bb, limit: lim })
+        i = i + 1u64
+    }
+    let ns = ru16(b, mut p).to_u64()
+    let smelt_map: Vec<SmeltPair> = Vec.with_capacity(ns)
+    i = 0u64
+    while i < ns {
+        let ri = ru16(b, mut p)
+        let ci = ru16(b, mut p)
+        smelt_map.push(SmeltPair { raw_id: ri, cooked_id: ci })
+        i = i + 1u64
+    }
+    let book_id = ru16(b, mut p)
+    let enchanted_book_id = ru16(b, mut p)
+    let nd = ru16(b, mut p).to_u64()
+    let creeper_discs: Vec<u16> = Vec.with_capacity(nd)
+    i = 0u64
+    while i < nd { creeper_discs.push(ru16(b, mut p)); i = i + 1u64 }
+
+    EntityLootDb {
+        tables, name_pool, pools, pool_entries, entries, conds, cond_children, mods,
+        smelt_map, book_id, enchanted_book_id, creeper_discs,
+    }
+}
+
+pub fn smelt_lookup(db: EntityLootDb, raw_id: u16) -> u16 {
+    let lo: u64 = 0u64
+    let hi = db.smelt_map.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = db.smelt_map[mid].raw_id
+        if v == raw_id { return db.smelt_map[mid].cooked_id }
+        if v < raw_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    raw_id
+}
+
+pub fn find_loot_table(db: EntityLootDb, name: str) -> i32 {
+    let n = db.tables.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool_eq_str(db.name_pool, db.tables[i].name_off, db.tables[i].name_len, name) { return i.to_i32() }
+        i = i + 1u64
+    }
+    -1i32
+}
+
+pub fn find_entity_type(reg: EntityRegistry, name: str) -> i32 {
+    let n = reg.types.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool_eq_str(reg.name_pool, reg.types[i].name_off, reg.types[i].name_len, name) { return i.to_i32() }
+        i = i + 1u64
+    }
+    -1i32
+}

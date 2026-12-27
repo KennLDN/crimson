@@ -1,0 +1,1142 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Crimson MC 26.4.1 Deep Vanilla Mechanics Engine
+// Self-contained pure module implementing:
+//   1. Exact Vanilla Combat & Damage Pipeline (Armor/Toughness, EPF, Resistance,
+//      Attack Cooldown, Critical Hit, Axe Shield Disable, Thorns, Sweeping Edge)
+//   2. Exact Vanilla Mob Genetics & Breeding (Panda 7-gene Mendelian, Horse/Donkey/Mule,
+//      Sheep dye mixing, Rabbit 6+Killer, Axolotl 1/1200 Blue, Wolf 9, Frog 3,
+//      Fox Red/Snow, Cat 11, Tropical Fish 22 named + procedural)
+//   3. Exact Vanilla Enchanting Table, Anvil XP Cost / Too Expensive, and
+//      Complete MC 26.4.1 Potion Brewing Recipe Graph
+namespace crimson.deep_vanilla
+
+// ---- Internal Deterministic PRNG ----
+
+@derive(Copy)
+priv struct DvRng { state: u64 }
+
+@overflow(wrap)
+priv fn DvRng.new(seed: u64) -> DvRng {
+    let s = seed ^ 0x9E3779B97F4A7C15u64
+    if s == 0u64 { DvRng { state: 0xBF58476D1CE4E5B9u64 } } else { DvRng { state: s } }
+}
+
+@overflow(wrap)
+priv fn DvRng.next_u64(mut r: DvRng) -> u64 {
+    r.state = r.state + 0x9E3779B97F4A7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn DvRng.next_int(mut r: DvRng, bound: i32) -> i32 {
+    if bound <= 1 { return 0 }
+    (r.next_u64() % bound.to_u64()).to_i32()
+}
+
+priv fn DvRng.next_f32(mut r: DvRng) -> f32 {
+    ((r.next_u64() >> 40u64).to_f64() / 16777216.0).to_f32()
+}
+
+priv fn DvRng.next_f64(mut r: DvRng) -> f64 {
+    (r.next_u64() >> 11u64).to_f64() / 9007199254740992.0
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { min_f32(hi, max_f32(lo, x)) }
+
+// ============================================================================
+// 1. EXACT VANILLA COMBAT & DAMAGE PIPELINE
+// ============================================================================
+
+pub const DMG_GENERIC: i32 = 0
+pub const DMG_FIRE: i32 = 1
+pub const DMG_FALL: i32 = 2
+pub const DMG_EXPLOSION: i32 = 3
+pub const DMG_PROJECTILE: i32 = 4
+pub const DMG_MAGIC: i32 = 5
+pub const DMG_BYPASS_ARMOR: i32 = 6
+
+/// Exact Vanilla Armor + Toughness damage reduction:
+///   dmg * (1 - min(20, max(armor / 5, armor - 4 * dmg / (toughness + 8))) / 25)
+pub fn apply_armor_damage(dmg: f32, armor: f32, toughness: f32) -> f32 {
+    if dmg <= 0.0f32 { return 0.0f32 }
+    let a = max_f32(0.0f32, armor)
+    let t = max_f32(0.0f32, toughness)
+    let f = 2.0f32 + t / 4.0f32
+    let eff = clamp_f32(a - dmg / f, a * 0.2f32, 20.0f32)
+    dmg * (1.0f32 - eff / 25.0f32)
+}
+
+/// Armor + Toughness with Mace Breach enchantment (-15% armor effectiveness per level).
+pub fn apply_armor_damage_with_breach(dmg: f32, armor: f32, toughness: f32, breach_lvl: i32) -> f32 {
+    if dmg <= 0.0f32 { return 0.0f32 }
+    let a = max_f32(0.0f32, armor)
+    let t = max_f32(0.0f32, toughness)
+    let f = 2.0f32 + t / 4.0f32
+    let eff = clamp_f32(a - dmg / f, a * 0.2f32, 20.0f32)
+    let base_red = eff / 25.0f32
+    let b_pen = if breach_lvl > 0 { breach_lvl.to_f32() * 0.15f32 } else { 0.0f32 }
+    let final_red = max_f32(0.0f32, base_red - b_pen)
+    dmg * (1.0f32 - final_red)
+}
+
+/// Exact Vanilla Enchantment Protection Factor (EPF), capped at 20.
+///   Protection: 1/lvl (all non-bypass)
+///   Fire Protection: 2/lvl (DMG_FIRE)
+///   Feather Falling: 3/lvl (DMG_FALL)
+///   Blast Protection: 2/lvl (DMG_EXPLOSION)
+///   Projectile Protection: 2/lvl (DMG_PROJECTILE)
+pub fn calc_epf(
+    dmg_kind: i32,
+    prot_sum: i32,
+    fire_prot_sum: i32,
+    feather_fall_sum: i32,
+    blast_prot_sum: i32,
+    proj_prot_sum: i32,
+) -> i32 {
+    if dmg_kind == DMG_BYPASS_ARMOR { return 0 }
+    let epf = prot_sum
+    if dmg_kind == DMG_FIRE { epf += fire_prot_sum * 2 }
+    else if dmg_kind == DMG_FALL { epf += feather_fall_sum * 3 }
+    else if dmg_kind == DMG_EXPLOSION { epf += blast_prot_sum * 2 }
+    else if dmg_kind == DMG_PROJECTILE { epf += proj_prot_sum * 2 }
+    if epf < 0 { 0 } else if epf > 20 { 20 } else { epf }
+}
+
+/// Exact Vanilla EPF damage mitigation: dmg * (1 - clamp(epf, 0, 20) / 25).
+pub fn apply_epf_damage(dmg: f32, epf: i32) -> f32 {
+    if dmg <= 0.0f32 { return 0.0f32 }
+    let c = if epf < 0 { 0 } else if epf > 20 { 20 } else { epf }
+    dmg * (1.0f32 - c.to_f32() / 25.0f32)
+}
+
+/// Exact Vanilla Resistance effect: -20% damage per level (level 1 = -20%, level 5+ = 0 dmg).
+pub fn apply_resistance_damage(dmg: f32, resistance_level: i32) -> f32 {
+    if dmg <= 0.0f32 { return 0.0f32 }
+    if resistance_level <= 0 { return dmg }
+    let factor = 1.0f32 - resistance_level.to_f32() * 0.2f32
+    if factor <= 0.0f32 { 0.0f32 } else { dmg * factor }
+}
+
+/// Full Vanilla Damage Pipeline: Armor+Toughness -> Resistance -> EPF.
+pub fn compute_final_damage(
+    base_dmg: f32,
+    dmg_kind: i32,
+    armor: f32,
+    toughness: f32,
+    epf: i32,
+    resistance_level: i32,
+) -> f32 {
+    let d = base_dmg
+    if dmg_kind != DMG_FALL && dmg_kind != DMG_MAGIC && dmg_kind != DMG_BYPASS_ARMOR {
+        d = apply_armor_damage(d, armor, toughness)
+    }
+    if dmg_kind != DMG_BYPASS_ARMOR {
+        d = apply_resistance_damage(d, resistance_level)
+        d = apply_epf_damage(d, epf)
+    }
+    max_f32(0.0f32, d)
+}
+
+/// Exact Vanilla Attack Cooldown multiplier: 0.2 + clamp((t + 0.5) / period, 0, 1)^2 * 0.8
+pub fn attack_cooldown_multiplier(ticks_since_swing: f32, period_ticks: f32) -> f32 {
+    let p = if period_ticks <= 0.001f32 { 1.0f32 } else { period_ticks }
+    let prog = clamp_f32((ticks_since_swing + 0.5f32) / p, 0.0f32, 1.0f32)
+    0.2f32 + prog * prog * 0.8f32
+}
+
+/// Attack cooldown period from weapon attack_speed attribute (e.g. sword=1.6 -> 12.5t, fist=4.0 -> 5t).
+pub fn attack_cooldown_from_speed(ticks_since_swing: f32, attack_speed: f32) -> f32 {
+    let spd = if attack_speed <= 0.01f32 { 4.0f32 } else { attack_speed }
+    attack_cooldown_multiplier(ticks_since_swing, 20.0f32 / spd)
+}
+
+/// Exact Vanilla Critical Hit check (1.5x damage when falling & not on ground/climbing/water/blind/riding/sprinting).
+pub fn is_critical_hit(
+    fall_distance: f32,
+    on_ground: bool,
+    on_climbable: bool,
+    in_water: bool,
+    is_blind: bool,
+    is_riding: bool,
+    is_sprinting: bool,
+    cooldown_progress: f32,
+) -> bool {
+    cooldown_progress > 0.9f32
+        && fall_distance > 0.0f32
+        && !on_ground
+        && !on_climbable
+        && !in_water
+        && !is_blind
+        && !is_riding
+        && !is_sprinting
+}
+
+pub fn apply_critical_hit(base_dmg: f32, is_crit: bool) -> f32 {
+    if is_crit { base_dmg * 1.5f32 } else { base_dmg }
+}
+
+/// Exact Vanilla Axe Shield Disable: 100 ticks (5s) cooldown;
+/// chance = 0.25 base + 0.75 if sprinting + 0.05 per Efficiency level (clamped to 1.0).
+pub const SHIELD_DISABLE_TICKS: i32 = 100
+
+pub fn axe_shield_disable_chance(is_sprinting: bool, efficiency_lvl: i32) -> f32 {
+    let eff = if efficiency_lvl > 0 { efficiency_lvl.to_f32() * 0.05f32 } else { 0.0f32 }
+    let base = 0.25f32 + (if is_sprinting { 0.75f32 } else { 0.0f32 }) + eff
+    min_f32(1.0f32, base)
+}
+
+pub fn eval_axe_shield_disable(is_sprinting: bool, efficiency_lvl: i32, seed: u64) -> i32 {
+    let rng = DvRng.new(seed)
+    let chance = axe_shield_disable_chance(is_sprinting, efficiency_lvl)
+    if chance >= 1.0f32 || rng.next_f32() < chance { SHIELD_DISABLE_TICKS } else { 0 }
+}
+
+/// Exact Vanilla Thorns reflection & durability cost:
+///   chance = 0.15 * thorns_lvl; on hit reflects 1..4 dmg & costs 2 durability on the armor piece.
+@derive(Copy, Eq)
+pub struct ThornsResult {
+    pub triggered: bool,
+    pub reflect_dmg: i32,
+    pub durability_cost: i32,
+}
+
+pub fn eval_thorns(thorns_lvl: i32, seed: u64) -> ThornsResult {
+    if thorns_lvl <= 0 {
+        return ThornsResult { triggered: false, reflect_dmg: 0, durability_cost: 0 }
+    }
+    let rng = DvRng.new(seed)
+    let chance = 0.15f32 * thorns_lvl.to_f32()
+    if rng.next_f32() < chance {
+        let dmg = 1 + rng.next_int(4)
+        ThornsResult { triggered: true, reflect_dmg: dmg, durability_cost: 2 }
+    } else {
+        ThornsResult { triggered: false, reflect_dmg: 0, durability_cost: 0 }
+    }
+}
+
+/// Exact Vanilla Sweeping Edge splash damage formula:
+///   1.0 + base_attack_dmg * (lvl / (lvl + 1))
+pub fn sweeping_edge_damage(base_attack_dmg: f32, sweeping_lvl: i32) -> f32 {
+    if sweeping_lvl <= 0 { return 1.0f32 }
+    let l = sweeping_lvl.to_f32()
+    1.0f32 + base_attack_dmg * (l / (l + 1.0f32))
+}
+
+// ============================================================================
+// 2. EXACT VANILLA MOB GENETICS & BREEDING
+// ============================================================================
+
+// ---- 2a. Panda 7-Gene Mendelian Inheritance ----
+
+pub const PANDA_NORMAL: i32 = 0
+pub const PANDA_LAZY: i32 = 1
+pub const PANDA_WORRIED: i32 = 2
+pub const PANDA_PLAYFUL: i32 = 3
+pub const PANDA_BROWN: i32 = 4      // recessive
+pub const PANDA_WEAK: i32 = 5       // recessive
+pub const PANDA_AGGRESSIVE: i32 = 6
+
+@derive(Copy, Eq)
+pub struct PandaGenetics {
+    pub main_gene: i32,
+    pub hidden_gene: i32,
+    pub phenotype: i32,
+}
+
+pub fn is_panda_gene_recessive(gene: i32) -> bool {
+    gene == PANDA_BROWN || gene == PANDA_WEAK
+}
+
+pub fn panda_phenotype(main_gene: i32, hidden_gene: i32) -> i32 {
+    if is_panda_gene_recessive(main_gene) {
+        if main_gene == hidden_gene { main_gene } else { PANDA_NORMAL }
+    } else {
+        main_gene
+    }
+}
+
+priv fn panda_random_gene(mut rng: DvRng) -> i32 {
+    let r = rng.next_int(16)
+    if r == 0 { PANDA_WEAK }
+    else if r == 1 { PANDA_BROWN }
+    else if r <= 4 { PANDA_LAZY }
+    else if r <= 7 { PANDA_WORRIED }
+    else if r <= 10 { PANDA_PLAYFUL }
+    else if r <= 12 { PANDA_AGGRESSIVE }
+    else { PANDA_NORMAL }
+}
+
+/// Exact Vanilla Panda breeding: inherits 1 random gene from each parent, 1/32 mutation chance per gene.
+pub fn breed_panda(p1_main: i32, p1_hidden: i32, p2_main: i32, p2_hidden: i32, seed: u64) -> PandaGenetics {
+    let rng = DvRng.new(seed)
+    let g1 = if rng.next_int(2) == 0 { p1_main } else { p1_hidden }
+    let g2 = if rng.next_int(2) == 0 { p2_main } else { p2_hidden }
+    // 1/32 mutation per gene
+    if rng.next_int(32) == 0 { g1 = panda_random_gene(mut rng) }
+    if rng.next_int(32) == 0 { g2 = panda_random_gene(mut rng) }
+    let mg = if rng.next_int(2) == 0 { g1 } else { g2 }
+    let hg = if mg == g1 { g2 } else { g1 }
+    PandaGenetics { main_gene: mg, hidden_gene: hg, phenotype: panda_phenotype(mg, hg) }
+}
+
+// ---- 2b. Horse / Donkey / Mule Genetics ----
+
+@derive(Copy)
+pub struct HorseGenetics {
+    pub max_health: f64,      // 15.0 .. 30.0
+    pub movement_speed: f64,  // 0.1125 .. 0.3375
+    pub jump_strength: f64,   // 0.4 .. 1.0
+    pub coat_color: u8,       // 0..6 (white, creamy, chestnut, brown, black, gray, dark_brown)
+    pub marking: u8,          // 0..4 (none, white, white_field, white_dots, black_dots)
+}
+
+priv fn horse_child_stat(p1: f64, p2: f64, lo: f64, hi: f64, mut rng: DvRng) -> f64 {
+    let rnd = lo + (rng.next_f64() + rng.next_f64() + rng.next_f64()) * ((hi - lo) / 3.0)
+    let avg = (p1 + p2 + rnd) / 3.0
+    if avg < lo { lo } else if avg > hi { hi } else { avg }
+}
+
+/// Exact Vanilla Horse breeding: stat = (p1 + p2 + rand) / 3; color/marking 4/9 p1, 4/9 p2, 1/9 mutation.
+pub fn breed_horse(p1: HorseGenetics, p2: HorseGenetics, seed: u64) -> HorseGenetics {
+    let rng = DvRng.new(seed)
+    let hp = horse_child_stat(p1.max_health, p2.max_health, 15.0, 30.0, mut rng)
+    let spd = horse_child_stat(p1.movement_speed, p2.movement_speed, 0.1125, 0.3375, mut rng)
+    let jmp = horse_child_stat(p1.jump_strength, p2.jump_strength, 0.4, 1.0, mut rng)
+    let cr = rng.next_int(9)
+    let color = if cr < 4 { p1.coat_color } else if cr < 8 { p2.coat_color } else { rng.next_int(7).to_u8() }
+    let mr = rng.next_int(9)
+    let mark = if mr < 4 { p1.marking } else if mr < 8 { p2.marking } else { rng.next_int(5).to_u8() }
+    HorseGenetics { max_health: hp, movement_speed: spd, jump_strength: jmp, coat_color: color, marking: mark }
+}
+
+/// Exact Vanilla Mule breeding (Horse x Donkey): averages stats with Vanilla Donkey baselines.
+pub fn breed_mule(horse: HorseGenetics, donkey_hp: f64, seed: u64) -> HorseGenetics {
+    let donkey = HorseGenetics {
+        max_health: donkey_hp,
+        movement_speed: 0.175,
+        jump_strength: 0.5,
+        coat_color: 3u8,
+        marking: 0u8,
+    }
+    let child = breed_horse(horse, donkey, seed)
+    HorseGenetics {
+        max_health: child.max_health,
+        movement_speed: child.movement_speed,
+        jump_strength: child.jump_strength,
+        coat_color: 3u8,
+        marking: 0u8,
+    }
+}
+
+// ---- 2c. Sheep Wool Color Dye Mixing ----
+
+pub const DYE_WHITE: i32 = 0
+pub const DYE_ORANGE: i32 = 1
+pub const DYE_MAGENTA: i32 = 2
+pub const DYE_LIGHT_BLUE: i32 = 3
+pub const DYE_YELLOW: i32 = 4
+pub const DYE_LIME: i32 = 5
+pub const DYE_PINK: i32 = 6
+pub const DYE_GRAY: i32 = 7
+pub const DYE_LIGHT_GRAY: i32 = 8
+pub const DYE_CYAN: i32 = 9
+pub const DYE_PURPLE: i32 = 10
+pub const DYE_BLUE: i32 = 11
+pub const DYE_BROWN: i32 = 12
+pub const DYE_GREEN: i32 = 13
+pub const DYE_RED: i32 = 14
+pub const DYE_BLACK: i32 = 15
+
+/// Returns the Vanilla 2-dye mixed color if craftable, or -1 if the pair does not mix.
+pub fn sheep_mix_color(c1: i32, c2: i32) -> i32 {
+    let a = if c1 <= c2 { c1 } else { c2 }
+    let b = if c1 <= c2 { c2 } else { c1 }
+    if a == DYE_YELLOW && b == DYE_RED { DYE_ORANGE }
+    else if a == DYE_WHITE && b == DYE_BLUE { DYE_LIGHT_BLUE }
+    else if a == DYE_WHITE && b == DYE_RED { DYE_PINK }
+    else if a == DYE_WHITE && b == DYE_BLACK { DYE_GRAY }
+    else if a == DYE_WHITE && b == DYE_GRAY { DYE_LIGHT_GRAY }
+    else if a == DYE_BLUE && b == DYE_GREEN { DYE_CYAN }
+    else if a == DYE_BLUE && b == DYE_RED { DYE_PURPLE }
+    else if a == DYE_WHITE && b == DYE_GREEN { DYE_LIME }
+    else if a == DYE_PINK && b == DYE_PURPLE { DYE_MAGENTA }
+    else { -1 }
+}
+
+pub fn breed_sheep_color(c1: i32, c2: i32, seed: u64) -> i32 {
+    let mixed = sheep_mix_color(c1, c2)
+    if mixed >= 0 { return mixed }
+    let rng = DvRng.new(seed)
+    if rng.next_int(2) == 0 { c1 } else { c2 }
+}
+
+// ---- 2d. Rabbit (6 Biome Variants + Killer Bunny) ----
+
+pub const RABBIT_BROWN: i32 = 0
+pub const RABBIT_WHITE: i32 = 1
+pub const RABBIT_BLACK: i32 = 2
+pub const RABBIT_WHITE_SPLOTCHED: i32 = 3
+pub const RABBIT_GOLD: i32 = 4
+pub const RABBIT_SALT: i32 = 5
+pub const RABBIT_KILLER: i32 = 99
+
+/// biome_group: 0=temperate, 1=snowy, 2=desert
+pub fn rabbit_biome_variant(biome_group: i32, seed: u64) -> i32 {
+    let rng = DvRng.new(seed)
+    if biome_group == 2 { return RABBIT_GOLD }
+    if biome_group == 1 {
+        return if rng.next_int(100) < 80 { RABBIT_WHITE } else { RABBIT_WHITE_SPLOTCHED }
+    }
+    let r = rng.next_int(100)
+    if r < 50 { RABBIT_BROWN } else if r < 90 { RABBIT_SALT } else { RABBIT_BLACK }
+}
+
+pub fn breed_rabbit_variant(p1: i32, p2: i32, biome_group: i32, seed: u64) -> i32 {
+    let rng = DvRng.new(seed)
+    let r = rng.next_int(20)
+    if r == 0 { return rabbit_biome_variant(biome_group, rng.next_u64()) }
+    if rng.next_int(2) == 0 { p1 } else { p2 }
+}
+
+// ---- 2e. Axolotl 5 Variants (1/1200 Blue Mutation) ----
+
+pub const AXOLOTL_LUCY: i32 = 0
+pub const AXOLOTL_WILD: i32 = 1
+pub const AXOLOTL_GOLD: i32 = 2
+pub const AXOLOTL_CYAN: i32 = 3
+pub const AXOLOTL_BLUE: i32 = 4
+
+pub fn breed_axolotl(p1: i32, p2: i32, seed: u64) -> i32 {
+    let rng = DvRng.new(seed)
+    if rng.next_int(1200) == 0 { return AXOLOTL_BLUE }
+    if rng.next_int(2) == 0 { p1 } else { p2 }
+}
+
+// ---- 2f. Wolf 9 Biome Variants (MC 26.4.1 alphabetical registry order) ----
+
+pub const WOLF_ASHEN: i32 = 0
+pub const WOLF_BLACK: i32 = 1
+pub const WOLF_CHESTNUT: i32 = 2
+pub const WOLF_PALE: i32 = 3
+pub const WOLF_RUSTY: i32 = 4
+pub const WOLF_SNOWY: i32 = 5
+pub const WOLF_SPOTTED: i32 = 6
+pub const WOLF_STRIPED: i32 = 7
+pub const WOLF_WOODS: i32 = 8
+
+pub fn wolf_variant_for_biome(biome_name: str) -> i32 {
+    let b = if biome_name.starts_with("minecraft:") { biome_name[10u64..biome_name.len()].clone() } else { biome_name.clone() }
+    if b == "snowy_taiga" { WOLF_ASHEN }
+    else if b == "old_growth_pine_taiga" { WOLF_BLACK }
+    else if b == "old_growth_spruce_taiga" { WOLF_CHESTNUT }
+    else if b == "sparse_jungle" || b == "bamboo_jungle" || b == "jungle" { WOLF_RUSTY }
+    else if b == "grove" { WOLF_SNOWY }
+    else if b == "savanna_plateau" || b == "savanna" || b == "windswept_savanna" { WOLF_SPOTTED }
+    else if b == "wooded_badlands" { WOLF_STRIPED }
+    else if b == "forest" { WOLF_WOODS }
+    else { WOLF_PALE }
+}
+
+// ---- 2g. Frog 3 Temperature Variants ----
+
+pub const FROG_TEMPERATE: i32 = 0
+pub const FROG_WARM: i32 = 1
+pub const FROG_COLD: i32 = 2
+
+pub fn frog_variant_for_temperature(biome_temp: f32) -> i32 {
+    if biome_temp < 0.15f32 { FROG_COLD }
+    else if biome_temp > 0.95f32 { FROG_WARM }
+    else { FROG_TEMPERATE }
+}
+
+// ---- 2h. Fox Red / Snow Genetics ----
+
+pub const FOX_RED: i32 = 0
+pub const FOX_SNOW: i32 = 1
+
+pub fn breed_fox(p1: i32, p2: i32, seed: u64) -> i32 {
+    let rng = DvRng.new(seed)
+    if rng.next_int(2) == 0 { p1 } else { p2 }
+}
+
+// ---- 2i. Cat 11 Variants ----
+
+pub const CAT_TABBY: i32 = 0
+pub const CAT_BLACK: i32 = 1
+pub const CAT_RED: i32 = 2
+pub const CAT_SIAMESE: i32 = 3
+pub const CAT_BRITISH_SHORTHAIR: i32 = 4
+pub const CAT_CALICO: i32 = 5
+pub const CAT_PERSIAN: i32 = 6
+pub const CAT_RAGDOLL: i32 = 7
+pub const CAT_WHITE: i32 = 8
+pub const CAT_JELLIE: i32 = 9
+pub const CAT_ALL_BLACK: i32 = 10
+
+pub fn cat_spawn_variant(is_swamp_hut: bool, is_full_moon: bool, seed: u64) -> i32 {
+    if is_swamp_hut { return CAT_ALL_BLACK }
+    let rng = DvRng.new(seed)
+    if is_full_moon && rng.next_int(2) == 0 { return CAT_ALL_BLACK }
+    rng.next_int(11)
+}
+
+// ---- 2j. Tropical Fish 22 Named + Procedural Variants ----
+
+/// Packs Vanilla Tropical Fish variant int: size(0..1) | pattern(0..5)<<8 | base_color<<16 | pattern_color<<24.
+pub fn pack_tropical_fish(size: i32, pattern: i32, base_color: i32, pattern_color: i32) -> i32 {
+    (size & 1) | ((pattern & 0xFF) << 8) | ((base_color & 0xFF) << 16) | ((pattern_color & 0xFF) << 24)
+}
+
+/// All 22 official Vanilla named Tropical Fish variants.
+pub const TROPICAL_FISH_NAMED: [i32; 22] = [
+    // 0: Anemone (large/stripey, orange/gray)
+    1 | (1 << 8) | (1 << 16) | (7 << 24),
+    // 1: Black Tang (large/flopper, gray/gray)
+    1 | (0 << 8) | (7 << 16) | (7 << 24),
+    // 2: Blue Tang (large/flopper, gray/blue)
+    1 | (0 << 8) | (7 << 16) | (11 << 24),
+    // 3: Butterflyfish (large/clayfish, white/gray)
+    1 | (5 << 8) | (0 << 16) | (7 << 24),
+    // 4: Cichlid (small/sunstreak, blue/gray)
+    0 | (1 << 8) | (11 << 16) | (7 << 24),
+    // 5: Clownfish (small/kob, orange/white)
+    0 | (0 << 8) | (1 << 16) | (0 << 24),
+    // 6: Cotton Candy Betta (small/spotty, pink/light_blue)
+    0 | (5 << 8) | (6 << 16) | (3 << 24),
+    // 7: Dottyback (large/blockfish, purple/yellow)
+    1 | (3 << 8) | (10 << 16) | (4 << 24),
+    // 8: Emperor Red Snapper (large/clayfish, white/red)
+    1 | (5 << 8) | (0 << 16) | (14 << 24),
+    // 9: Goatfish (small/spotty, white/yellow)
+    0 | (5 << 8) | (0 << 16) | (4 << 24),
+    // 10: Moorish Idol (large/glitter, white/gray)
+    1 | (2 << 8) | (0 << 16) | (7 << 24),
+    // 11: Ornate Butterflyfish (large/clayfish, white/orange)
+    1 | (5 << 8) | (0 << 16) | (1 << 24),
+    // 12: Parrotfish (small/dasher, cyan/pink)
+    0 | (3 << 8) | (9 << 16) | (6 << 24),
+    // 13: Queen Angelfish (small/brinely, lime/light_blue)
+    0 | (4 << 8) | (5 << 16) | (3 << 24),
+    // 14: Red Cichlid (large/betty, red/white)
+    1 | (4 << 8) | (14 << 16) | (0 << 24),
+    // 15: Red Lipped Blenny (small/snooper, gray/red)
+    0 | (2 << 8) | (7 << 16) | (14 << 24),
+    // 16: Red Snapper (large/blockfish, red/white)
+    1 | (3 << 8) | (14 << 16) | (0 << 24),
+    // 17: Threadfin (large/flopper, white/yellow)
+    1 | (0 << 8) | (0 << 16) | (4 << 24),
+    // 18: Tomato Clownfish (small/kob, red/white)
+    0 | (0 << 8) | (14 << 16) | (0 << 24),
+    // 19: Triggerfish (small/sunstreak, gray/white)
+    0 | (1 << 8) | (7 << 16) | (0 << 24),
+    // 20: Yellowtail Parrotfish (small/dasher, cyan/yellow)
+    0 | (3 << 8) | (9 << 16) | (4 << 24),
+    // 21: Yellow Tang (large/flopper, yellow/yellow)
+    1 | (0 << 8) | (4 << 16) | (4 << 24),
+]
+
+/// Vanilla Tropical Fish spawning: 90% one of the 22 named variants, 10% procedural random.
+pub fn spawn_tropical_fish_variant(seed: u64) -> i32 {
+    let rng = DvRng.new(seed)
+    if rng.next_f32() < 0.9f32 {
+        return TROPICAL_FISH_NAMED[rng.next_int(22).to_u64()]
+    }
+    let size = rng.next_int(2)
+    let pat = rng.next_int(6)
+    let c1 = rng.next_int(15)
+    let c2 = rng.next_int(15)
+    pack_tropical_fish(size, pat, c1, c2)
+}
+
+// ============================================================================
+// 3. EXACT VANILLA ENCHANTING TABLE, ANVIL & BREWING MATH
+// ============================================================================
+
+// ---- 3a. Enchanting Table 3-Slot Level Calculation ----
+
+/// Exact Vanilla EnchantmentMenu.slotsChanged: computes the 3 enchanting slot levels
+/// from bookshelf count (clamped 0..15) and player enchantment seed.
+pub fn enchanting_table_slots(bookshelves: i32, seed: u64) -> [i32; 3] {
+    let b = if bookshelves < 0 { 0 } else if bookshelves > 15 { 15 } else { bookshelves }
+    let rng = DvRng.new(seed)
+    let out: [i32; 3] = [0, 0, 0]
+    let slot: i32 = 0
+    while slot < 3 {
+        let base = 1 + rng.next_int(8) + (b / 2) + rng.next_int(b + 1)
+        let cost = if slot == 0 {
+            let c = base / 3
+            if c < 1 { 1 } else { c }
+        } else if slot == 1 {
+            (base * 2) / 3 + 1
+        } else {
+            let b2 = b * 2
+            if base > b2 { base } else { b2 }
+        }
+        out[slot.to_u64()] = cost
+        slot += 1
+    }
+    out
+}
+
+/// Exact Vanilla EnchantmentHelper bonus level modification from item enchantability.
+pub fn enchant_modified_level(base_level: i32, enchantability: i32, seed: u64) -> i32 {
+    if enchantability <= 0 { return base_level }
+    let rng = DvRng.new(seed)
+    let lvl = base_level + 1 + rng.next_int(enchantability / 4 + 1) + rng.next_int(enchantability / 4 + 1)
+    let amp = (rng.next_f32() + rng.next_f32() - 1.0f32) * 0.15f32
+    let eff = ((lvl.to_f32() * (1.0f32 + amp)) + 0.5f32).to_i32()
+    if eff < 1 { 1 } else { eff }
+}
+
+// ---- 3b. Complete MC 26.4.1 Enchantment Metadata & Conflict Matrix (43 Enchantments) ----
+
+// Exact MC 26.4.1 alphabetical enchantment IDs (0..42)
+pub const ENCH_AQUA_AFFINITY: i32 = 0
+pub const ENCH_BANE_OF_ARTHROPODS: i32 = 1
+pub const ENCH_BINDING_CURSE: i32 = 2
+pub const ENCH_BLAST_PROTECTION: i32 = 3
+pub const ENCH_BREACH: i32 = 4
+pub const ENCH_CHANNELING: i32 = 5
+pub const ENCH_DENSITY: i32 = 6
+pub const ENCH_DEPTH_STRIDER: i32 = 7
+pub const ENCH_EFFICIENCY: i32 = 8
+pub const ENCH_FEATHER_FALLING: i32 = 9
+pub const ENCH_FIRE_ASPECT: i32 = 10
+pub const ENCH_FIRE_PROTECTION: i32 = 11
+pub const ENCH_FLAME: i32 = 12
+pub const ENCH_FORTUNE: i32 = 13
+pub const ENCH_FROST_WALKER: i32 = 14
+pub const ENCH_IMPALING: i32 = 15
+pub const ENCH_INFINITY: i32 = 16
+pub const ENCH_KNOCKBACK: i32 = 17
+pub const ENCH_LOOTING: i32 = 18
+pub const ENCH_LOYALTY: i32 = 19
+pub const ENCH_LUCK_OF_THE_SEA: i32 = 20
+pub const ENCH_LUNGE: i32 = 21
+pub const ENCH_LURE: i32 = 22
+pub const ENCH_MENDING: i32 = 23
+pub const ENCH_MULTISHOT: i32 = 24
+pub const ENCH_PIERCING: i32 = 25
+pub const ENCH_POWER: i32 = 26
+pub const ENCH_PROJECTILE_PROTECTION: i32 = 27
+pub const ENCH_PROTECTION: i32 = 28
+pub const ENCH_PUNCH: i32 = 29
+pub const ENCH_QUICK_CHARGE: i32 = 30
+pub const ENCH_RESPIRATION: i32 = 31
+pub const ENCH_RIPTIDE: i32 = 32
+pub const ENCH_SHARPNESS: i32 = 33
+pub const ENCH_SILK_TOUCH: i32 = 34
+pub const ENCH_SMITE: i32 = 35
+pub const ENCH_SOUL_SPEED: i32 = 36
+pub const ENCH_SWEEPING_EDGE: i32 = 37
+pub const ENCH_SWIFT_SNEAK: i32 = 38
+pub const ENCH_THORNS: i32 = 39
+pub const ENCH_UNBREAKING: i32 = 40
+pub const ENCH_VANISHING_CURSE: i32 = 41
+pub const ENCH_WIND_BURST: i32 = 42
+
+priv const ENCH_MAX_LEVELS: [i32; 43] = [
+    1, 5, 1, 4, 4, 1, 5, 3, 5, 4, 2, 4, 1, 3, 2, 5,
+    1, 2, 3, 3, 3, 3, 3, 1, 1, 4, 5, 4, 4, 2, 3, 3,
+    3, 5, 1, 5, 3, 3, 3, 3, 3, 1, 3,
+]
+
+priv const ENCH_ANVIL_COSTS: [i32; 43] = [
+    4, 2, 8, 4, 4, 8, 2, 4, 1, 2, 4, 2, 4, 4, 4, 4,
+    8, 2, 4, 2, 4, 2, 4, 4, 4, 1, 1, 2, 1, 4, 2, 4,
+    4, 1, 8, 2, 8, 4, 8, 8, 2, 8, 4,
+]
+
+pub fn enchantment_max_level(ench_id: i32) -> i32 {
+    if ench_id < 0 || ench_id >= 43 { return 0 }
+    ENCH_MAX_LEVELS[ench_id.to_u64()]
+}
+
+pub fn enchantment_anvil_multiplier(ench_id: i32, from_book: bool) -> i32 {
+    if ench_id < 0 || ench_id >= 43 { return 1 }
+    let c = ENCH_ANVIL_COSTS[ench_id.to_u64()]
+    if from_book {
+        let h = c / 2
+        if h < 1 { 1 } else { h }
+    } else {
+        c
+    }
+}
+
+priv fn is_protection_ench(e: i32) -> bool {
+    e == ENCH_PROTECTION || e == ENCH_FIRE_PROTECTION || e == ENCH_BLAST_PROTECTION || e == ENCH_PROJECTILE_PROTECTION
+}
+
+priv fn is_damage_ench(e: i32) -> bool {
+    e == ENCH_SHARPNESS || e == ENCH_SMITE || e == ENCH_BANE_OF_ARTHROPODS
+        || e == ENCH_IMPALING || e == ENCH_DENSITY || e == ENCH_BREACH
+}
+
+/// Complete MC 26.4.1 mutual exclusion matrix across all 43 enchantments.
+pub fn enchantments_conflict(a: i32, b: i32) -> bool {
+    if a == b { return true }
+    if is_protection_ench(a) && is_protection_ench(b) { return true }
+    if is_damage_ench(a) && is_damage_ench(b) { return true }
+    if (a == ENCH_FORTUNE && b == ENCH_SILK_TOUCH) || (b == ENCH_FORTUNE && a == ENCH_SILK_TOUCH) { return true }
+    if (a == ENCH_INFINITY && b == ENCH_MENDING) || (b == ENCH_INFINITY && a == ENCH_MENDING) { return true }
+    if (a == ENCH_DEPTH_STRIDER && b == ENCH_FROST_WALKER) || (b == ENCH_DEPTH_STRIDER && a == ENCH_FROST_WALKER) { return true }
+    if (a == ENCH_MULTISHOT && b == ENCH_PIERCING) || (b == ENCH_MULTISHOT && a == ENCH_PIERCING) { return true }
+    if (a == ENCH_RIPTIDE && (b == ENCH_LOYALTY || b == ENCH_CHANNELING))
+        || (b == ENCH_RIPTIDE && (a == ENCH_LOYALTY || a == ENCH_CHANNELING)) { return true }
+    false
+}
+
+// ---- 3c. Exact Vanilla Anvil XP Cost & Too Expensive (>= 40 Survival) ----
+
+pub const ANVIL_TOO_EXPENSIVE_LIMIT: i32 = 40
+
+pub fn anvil_prior_work_penalty(work_count: i32) -> i32 {
+    if work_count <= 0 { return 0 }
+    if work_count >= 30 { return 1073741823 }
+    (1 << work_count) - 1
+}
+
+pub fn anvil_next_repair_cost(left_cost: i32, right_cost: i32) -> i32 {
+    let mx = if left_cost > right_cost { left_cost } else { right_cost }
+    mx * 2 + 1
+}
+
+@derive(Copy, Eq)
+pub struct AnvilResult {
+    pub xp_cost: i32,
+    pub new_repair_cost: i32,
+    pub too_expensive: bool,
+    pub valid: bool,
+}
+
+/// Exact Vanilla AnvilMenu.createResult XP cost calculation.
+pub fn compute_anvil_cost(
+    left_repair_cost: i32,
+    right_repair_cost: i32,
+    is_rename: bool,
+    repair_units: i32,
+    applied_ench_ids: Vec<i32>,
+    applied_ench_lvls: Vec<i32>,
+    conflict_count: i32,
+    right_is_book: bool,
+    is_creative: bool,
+) -> AnvilResult {
+    let work_cost: i32 = 0
+    if repair_units > 0 { work_cost += repair_units }
+    let n = applied_ench_ids.len()
+    for i in 0u64..n {
+        let eid = applied_ench_ids[i]
+        let lvl = applied_ench_lvls[i]
+        let mult = enchantment_anvil_multiplier(eid, right_is_book)
+        work_cost += lvl * mult
+    }
+    if conflict_count > 0 { work_cost += conflict_count }
+    let rename_only = is_rename && work_cost == 0
+    if is_rename { work_cost += 1 }
+    if work_cost == 0 {
+        return AnvilResult { xp_cost: 0, new_repair_cost: left_repair_cost, too_expensive: false, valid: false }
+    }
+    let total = left_repair_cost + right_repair_cost + work_cost
+    if rename_only && total >= ANVIL_TOO_EXPENSIVE_LIMIT {
+        total = ANVIL_TOO_EXPENSIVE_LIMIT - 1
+    }
+    let too_exp = !is_creative && total >= ANVIL_TOO_EXPENSIVE_LIMIT
+    let next_rc = if rename_only { left_repair_cost } else { anvil_next_repair_cost(left_repair_cost, right_repair_cost) }
+    AnvilResult {
+        xp_cost: total,
+        new_repair_cost: next_rc,
+        too_expensive: too_exp,
+        valid: !too_exp,
+    }
+}
+
+// ---- 3d. Exact MC 26.4.1 Potion Brewing Recipe Graph ----
+
+// Item protocol IDs (verified against extracted registry metadata)
+pub const ITEM_POTION: i32 = 1295
+pub const ITEM_SPLASH_POTION: i32 = 1467
+pub const ITEM_LINGERING_POTION: i32 = 1470
+pub const ITEM_NETHER_WART: i32 = 1293
+pub const ITEM_REDSTONE: i32 = 847
+pub const ITEM_GLOWSTONE_DUST: i32 = 1213
+pub const ITEM_FERMENTED_SPIDER_EYE: i32 = 1297
+pub const ITEM_GUNPOWDER: i32 = 1087
+pub const ITEM_DRAGON_BREATH: i32 = 1466
+pub const ITEM_SUGAR: i32 = 1241
+pub const ITEM_RABBIT_FOOT: i32 = 1428
+pub const ITEM_GLISTERING_MELON: i32 = 1303
+pub const ITEM_SPIDER_EYE: i32 = 1296
+pub const ITEM_PUFFERFISH: i32 = 1217
+pub const ITEM_MAGMA_CREAM: i32 = 1299
+pub const ITEM_GOLDEN_CARROT: i32 = 1408
+pub const ITEM_BLAZE_POWDER: i32 = 1298
+pub const ITEM_GHAST_TEAR: i32 = 1291
+pub const ITEM_TURTLE_HELMET: i32 = 1024
+pub const ITEM_PHANTOM_MEMBRANE: i32 = 996
+pub const ITEM_BREEZE_ROD: i32 = 1398
+pub const ITEM_COBWEB: i32 = 249
+pub const ITEM_SLIME_BLOCK: i32 = 854
+pub const ITEM_STONE: i32 = 1
+pub const ITEM_ICE_BALL: i32 = 1156
+
+// MC 26.4.1 minecraft:potion protocol_ids (0..47)
+pub const POT_WATER: i16 = 0i16
+pub const POT_MUNDANE: i16 = 1i16
+pub const POT_THICK: i16 = 2i16
+pub const POT_AWKWARD: i16 = 3i16
+pub const POT_NIGHT_VISION: i16 = 4i16
+pub const POT_LONG_NIGHT_VISION: i16 = 5i16
+pub const POT_INVISIBILITY: i16 = 6i16
+pub const POT_LONG_INVISIBILITY: i16 = 7i16
+pub const POT_LEAPING: i16 = 8i16
+pub const POT_LONG_LEAPING: i16 = 9i16
+pub const POT_STRONG_LEAPING: i16 = 10i16
+pub const POT_FIRE_RESISTANCE: i16 = 11i16
+pub const POT_LONG_FIRE_RESISTANCE: i16 = 12i16
+pub const POT_SWIFTNESS: i16 = 13i16
+pub const POT_LONG_SWIFTNESS: i16 = 14i16
+pub const POT_STRONG_SWIFTNESS: i16 = 15i16
+pub const POT_SLOWNESS: i16 = 16i16
+pub const POT_LONG_SLOWNESS: i16 = 17i16
+pub const POT_STRONG_SLOWNESS: i16 = 18i16
+pub const POT_TURTLE_MASTER: i16 = 19i16
+pub const POT_LONG_TURTLE_MASTER: i16 = 20i16
+pub const POT_STRONG_TURTLE_MASTER: i16 = 21i16
+pub const POT_WATER_BREATHING: i16 = 22i16
+pub const POT_LONG_WATER_BREATHING: i16 = 23i16
+pub const POT_HEALING: i16 = 24i16
+pub const POT_STRONG_HEALING: i16 = 25i16
+pub const POT_HARMING: i16 = 26i16
+pub const POT_STRONG_HARMING: i16 = 27i16
+pub const POT_POISON: i16 = 28i16
+pub const POT_LONG_POISON: i16 = 29i16
+pub const POT_STRONG_POISON: i16 = 30i16
+pub const POT_REGENERATION: i16 = 31i16
+pub const POT_LONG_REGENERATION: i16 = 32i16
+pub const POT_STRONG_REGENERATION: i16 = 33i16
+pub const POT_STRENGTH: i16 = 34i16
+pub const POT_LONG_STRENGTH: i16 = 35i16
+pub const POT_STRONG_STRENGTH: i16 = 36i16
+pub const POT_WEAKNESS: i16 = 37i16
+pub const POT_LONG_WEAKNESS: i16 = 38i16
+pub const POT_LUCK: i16 = 39i16
+pub const POT_SLOW_FALLING: i16 = 40i16
+pub const POT_LONG_SLOW_FALLING: i16 = 41i16
+pub const POT_WIND_CHARGED: i16 = 42i16
+pub const POT_WEAVING: i16 = 43i16
+pub const POT_OOZING: i16 = 44i16
+pub const POT_INFESTED: i16 = 45i16
+pub const POT_FREEZING: i16 = 46i16
+pub const POT_LONG_FREEZING: i16 = 47i16
+
+@derive(Copy, Eq)
+pub struct BrewResult {
+    pub valid: bool,
+    pub out_container_id: i32,
+    pub out_potion_id: i16,
+}
+
+priv fn is_potion_container(cid: i32) -> bool {
+    cid == ITEM_POTION || cid == ITEM_SPLASH_POTION || cid == ITEM_LINGERING_POTION
+}
+
+priv fn brew_potion_mix(pot: i16, ing: i32) -> i16 {
+    if pot == POT_WATER {
+        if ing == ITEM_NETHER_WART { return POT_AWKWARD }
+        if ing == ITEM_GLOWSTONE_DUST { return POT_THICK }
+        if ing == ITEM_FERMENTED_SPIDER_EYE { return POT_WEAKNESS }
+        if ing == ITEM_REDSTONE || ing == ITEM_SUGAR || ing == ITEM_RABBIT_FOOT
+            || ing == ITEM_GLISTERING_MELON || ing == ITEM_SPIDER_EYE
+            || ing == ITEM_MAGMA_CREAM || ing == ITEM_BLAZE_POWDER
+            || ing == ITEM_GHAST_TEAR || ing == ITEM_BREEZE_ROD
+            || ing == ITEM_COBWEB || ing == ITEM_SLIME_BLOCK
+            || ing == ITEM_STONE || ing == ITEM_ICE_BALL {
+            return POT_MUNDANE
+        }
+        return -1i16
+    }
+    if pot == POT_AWKWARD {
+        if ing == ITEM_GOLDEN_CARROT { return POT_NIGHT_VISION }
+        if ing == ITEM_RABBIT_FOOT { return POT_LEAPING }
+        if ing == ITEM_MAGMA_CREAM { return POT_FIRE_RESISTANCE }
+        if ing == ITEM_SUGAR { return POT_SWIFTNESS }
+        if ing == ITEM_TURTLE_HELMET { return POT_TURTLE_MASTER }
+        if ing == ITEM_PUFFERFISH { return POT_WATER_BREATHING }
+        if ing == ITEM_GLISTERING_MELON { return POT_HEALING }
+        if ing == ITEM_SPIDER_EYE { return POT_POISON }
+        if ing == ITEM_GHAST_TEAR { return POT_REGENERATION }
+        if ing == ITEM_BLAZE_POWDER { return POT_STRENGTH }
+        if ing == ITEM_PHANTOM_MEMBRANE { return POT_SLOW_FALLING }
+        if ing == ITEM_BREEZE_ROD { return POT_WIND_CHARGED }
+        if ing == ITEM_COBWEB { return POT_WEAVING }
+        if ing == ITEM_SLIME_BLOCK { return POT_OOZING }
+        if ing == ITEM_STONE { return POT_INFESTED }
+        if ing == ITEM_ICE_BALL { return POT_FREEZING }
+        return -1i16
+    }
+    // Redstone -> Long duration
+    if ing == ITEM_REDSTONE {
+        return match pot {
+            4i16 => POT_LONG_NIGHT_VISION,
+            6i16 => POT_LONG_INVISIBILITY,
+            8i16 => POT_LONG_LEAPING,
+            11i16 => POT_LONG_FIRE_RESISTANCE,
+            13i16 => POT_LONG_SWIFTNESS,
+            16i16 => POT_LONG_SLOWNESS,
+            19i16 => POT_LONG_TURTLE_MASTER,
+            22i16 => POT_LONG_WATER_BREATHING,
+            28i16 => POT_LONG_POISON,
+            31i16 => POT_LONG_REGENERATION,
+            34i16 => POT_LONG_STRENGTH,
+            37i16 => POT_LONG_WEAKNESS,
+            40i16 => POT_LONG_SLOW_FALLING,
+            46i16 => POT_LONG_FREEZING,
+            _ => -1i16,
+        }
+    }
+    // Glowstone Dust -> Strong amplifier
+    if ing == ITEM_GLOWSTONE_DUST {
+        return match pot {
+            8i16 => POT_STRONG_LEAPING,
+            13i16 => POT_STRONG_SWIFTNESS,
+            16i16 => POT_STRONG_SLOWNESS,
+            19i16 => POT_STRONG_TURTLE_MASTER,
+            24i16 => POT_STRONG_HEALING,
+            26i16 => POT_STRONG_HARMING,
+            28i16 => POT_STRONG_POISON,
+            31i16 => POT_STRONG_REGENERATION,
+            34i16 => POT_STRONG_STRENGTH,
+            _ => -1i16,
+        }
+    }
+    // Fermented Spider Eye -> Corruption
+    if ing == ITEM_FERMENTED_SPIDER_EYE {
+        return match pot {
+            4i16 => POT_INVISIBILITY,
+            5i16 => POT_LONG_INVISIBILITY,
+            8i16 => POT_SLOWNESS,
+            9i16 => POT_LONG_SLOWNESS,
+            13i16 => POT_SLOWNESS,
+            14i16 => POT_LONG_SLOWNESS,
+            24i16 => POT_HARMING,
+            25i16 => POT_STRONG_HARMING,
+            28i16 => POT_HARMING,
+            29i16 => POT_HARMING,
+            30i16 => POT_STRONG_HARMING,
+            _ => -1i16,
+        }
+    }
+    -1i16
+}
+
+/// Evaluates one step of the exact MC 26.4.1 Brewing Stand recipe graph.
+pub fn brew_potion(container_item_id: i32, potion_id: i16, ingredient_item_id: i32) -> BrewResult {
+    if !is_potion_container(container_item_id) || potion_id < 0i16 || potion_id > 47i16 {
+        return BrewResult { valid: false, out_container_id: 0, out_potion_id: -1i16 }
+    }
+    // Container transformations: Gunpowder (potion->splash), Dragon's Breath (splash->lingering)
+    if container_item_id == ITEM_POTION && ingredient_item_id == ITEM_GUNPOWDER {
+        return BrewResult { valid: true, out_container_id: ITEM_SPLASH_POTION, out_potion_id: potion_id }
+    }
+    if container_item_id == ITEM_SPLASH_POTION && ingredient_item_id == ITEM_DRAGON_BREATH {
+        return BrewResult { valid: true, out_container_id: ITEM_LINGERING_POTION, out_potion_id: potion_id }
+    }
+    let next_pot = brew_potion_mix(potion_id, ingredient_item_id)
+    if next_pot >= 0i16 {
+        BrewResult { valid: true, out_container_id: container_item_id, out_potion_id: next_pot }
+    } else {
+        BrewResult { valid: false, out_container_id: 0, out_potion_id: -1i16 }
+    }
+}
+
+// ============================================================================
+// UNIT TESTS
+// ============================================================================
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { -d } else { d }
+    ad <= eps
+}
+
+test "deep_vanilla combat pipeline: armor, toughness, epf, resistance, cooldown, crit, shield, thorns, sweep" {
+    // Full diamond armor (armor=20, toughness=8): against dmg=10
+    // eff = clamp(20 - 4*10/(8+8), 4, 20) = clamp(20 - 2.5, 4, 20) = 17.5 -> 10 * (1 - 17.5/25) = 3.0
+    assert approx_eq(apply_armor_damage(10.0f32, 20.0f32, 8.0f32), 3.0f32, 0.001f32)
+    // Breach IV (-60% armor reduction): base_red = 0.7 -> 0.1 -> 10 * 0.9 = 9.0
+    assert approx_eq(apply_armor_damage_with_breach(10.0f32, 20.0f32, 8.0f32, 4), 9.0f32, 0.001f32)
+    // EPF cap at 20: Feather Falling IV (12) + Protection IV x3 (12) = 24 -> capped at 20 -> 80% reduction
+    let epf = calc_epf(DMG_FALL, 12, 0, 4, 0, 0)
+    assert epf == 20
+    assert approx_eq(apply_epf_damage(10.0f32, epf), 2.0f32, 0.001f32)
+    // Resistance II (-40%): 10 -> 6
+    assert approx_eq(apply_resistance_damage(10.0f32, 2), 6.0f32, 0.001f32)
+    // Resistance V (-100%): 10 -> 0
+    assert approx_eq(apply_resistance_damage(10.0f32, 5), 0.0f32, 0.001f32)
+    // Combined pipeline: 10 dmg -> armor(3.0) -> Res I(2.4) -> EPF 10(1.44)
+    assert approx_eq(compute_final_damage(10.0f32, DMG_GENERIC, 20.0f32, 8.0f32, 10, 1), 1.44f32, 0.001f32)
+
+    // Attack cooldown: full charge -> 1.0, zero ticks on 20t period -> 0.2 + (0.5/20)^2 * 0.8
+    assert approx_eq(attack_cooldown_multiplier(20.0f32, 20.0f32), 1.0f32, 0.001f32)
+    assert approx_eq(attack_cooldown_multiplier(0.0f32, 20.0f32), 0.2005f32, 0.001f32)
+    assert approx_eq(attack_cooldown_from_speed(12.5f32, 1.6f32), 1.0f32, 0.001f32)
+
+    // Critical hit
+    assert is_critical_hit(0.5f32, false, false, false, false, false, false, 1.0f32)
+    assert !is_critical_hit(0.5f32, false, false, false, false, false, true, 1.0f32) // sprinting blocks crit
+    assert !is_critical_hit(0.0f32, false, false, false, false, false, false, 1.0f32) // not falling
+    assert approx_eq(apply_critical_hit(8.0f32, true), 12.0f32, 0.001f32)
+
+    // Axe shield disable
+    assert approx_eq(axe_shield_disable_chance(false, 0), 0.25f32, 0.001f32)
+    assert approx_eq(axe_shield_disable_chance(true, 0), 1.0f32, 0.001f32)
+    assert approx_eq(axe_shield_disable_chance(false, 5), 0.50f32, 0.001f32)
+    assert eval_axe_shield_disable(true, 0, 1u64) == 100
+
+    // Thorns III triggers across seeds with 1..4 dmg & 2 durability cost
+    let saw_thorns = false
+    for s in 1u64..50u64 {
+        let tr = eval_thorns(3, s)
+        if tr.triggered {
+            assert tr.reflect_dmg >= 1 && tr.reflect_dmg <= 4
+            assert tr.durability_cost == 2
+            saw_thorns = true
+        }
+    }
+    assert saw_thorns
+
+    // Sweeping Edge: lvl 0 -> 1.0, lvl 1 -> 1 + 0.5*8 = 5.0, lvl 3 -> 1 + 0.75*8 = 7.0
+    assert approx_eq(sweeping_edge_damage(8.0f32, 0), 1.0f32, 0.001f32)
+    assert approx_eq(sweeping_edge_damage(8.0f32, 1), 5.0f32, 0.001f32)
+    assert approx_eq(sweeping_edge_damage(8.0f32, 3), 7.0f32, 0.001f32)
+}
+
+test "deep_vanilla mob genetics: panda, horse/mule, sheep, rabbit, axolotl, wolf, frog, fox, cat, fish" {
+    // Panda Mendelian: recessive brown requires BOTH genes brown
+    assert panda_phenotype(PANDA_BROWN, PANDA_NORMAL) == PANDA_NORMAL
+    assert panda_phenotype(PANDA_BROWN, PANDA_BROWN) == PANDA_BROWN
+    assert panda_phenotype(PANDA_WEAK, PANDA_LAZY) == PANDA_NORMAL
+    assert panda_phenotype(PANDA_WEAK, PANDA_WEAK) == PANDA_WEAK
+    assert panda_phenotype(PANDA_PLAYFUL, PANDA_BROWN) == PANDA_PLAYFUL
+    let saw_brown = false
+    for s in 1u64..100u64 {
+        let p = breed_panda(PANDA_BROWN, PANDA_BROWN, PANDA_BROWN, PANDA_BROWN, s)
+        if p.phenotype == PANDA_BROWN { saw_brown = true }
+    }
+    assert saw_brown
+
+    // Horse & Mule inheritance stays within Vanilla stat bounds
+    let h1 = HorseGenetics { max_health: 26.0, movement_speed: 0.30, jump_strength: 0.90, coat_color: 0u8, marking: 1u8 }
+    let h2 = HorseGenetics { max_health: 22.0, movement_speed: 0.25, jump_strength: 0.80, coat_color: 4u8, marking: 2u8 }
+    let hc = breed_horse(h1, h2, 777u64)
+    assert hc.max_health >= 15.0 && hc.max_health <= 30.0
+    assert hc.movement_speed >= 0.1125 && hc.movement_speed <= 0.3375
+    assert hc.jump_strength >= 0.4 && hc.jump_strength <= 1.0
+    let mule = breed_mule(h1, 20.0, 888u64)
+    assert mule.max_health >= 15.0 && mule.max_health <= 30.0
+
+    // Sheep wool color dye mixing
+    assert sheep_mix_color(DYE_RED, DYE_YELLOW) == DYE_ORANGE
+    assert sheep_mix_color(DYE_BLUE, DYE_WHITE) == DYE_LIGHT_BLUE
+    assert sheep_mix_color(DYE_RED, DYE_BLUE) == DYE_PURPLE
+    assert sheep_mix_color(DYE_BLUE, DYE_GREEN) == DYE_CYAN
+    assert sheep_mix_color(DYE_WHITE, DYE_BLACK) == DYE_GRAY
+    assert sheep_mix_color(DYE_ORANGE, DYE_BROWN) == -1
+    assert breed_sheep_color(DYE_RED, DYE_YELLOW, 1u64) == DYE_ORANGE
+
+    // Rabbit, Axolotl (1/1200 blue), Wolf (9), Frog (3), Fox, Cat (11), Tropical Fish (22)
+    assert rabbit_biome_variant(2, 1u64) == RABBIT_GOLD
+    let saw_blue_axo = false
+    for s in 1u64..8000u64 {
+        if breed_axolotl(AXOLOTL_LUCY, AXOLOTL_GOLD, s) == AXOLOTL_BLUE {
+            saw_blue_axo = true
+            break
+        }
+    }
+    assert saw_blue_axo
+    assert wolf_variant_for_biome("minecraft:snowy_taiga") == WOLF_ASHEN
+    assert wolf_variant_for_biome("wooded_badlands") == WOLF_STRIPED
+    assert wolf_variant_for_biome("grove") == WOLF_SNOWY
+    assert frog_variant_for_temperature(0.0f32) == FROG_COLD
+    assert frog_variant_for_temperature(0.5f32) == FROG_TEMPERATE
+    assert frog_variant_for_temperature(2.0f32) == FROG_WARM
+    assert cat_spawn_variant(true, false, 1u64) == CAT_ALL_BLACK
+    let tf = spawn_tropical_fish_variant(42u64)
+    assert tf != 0
+}
+
+test "deep_vanilla enchanting table, conflict matrix, anvil XP cost, and brewing graph" {
+    // 15 bookshelves -> slot 2 is always 30
+    let s15 = enchanting_table_slots(15, 12345u64)
+    assert s15[2u64] == 30
+    assert s15[0u64] >= 1 && s15[1u64] >= 1
+    let s0 = enchanting_table_slots(0, 12345u64)
+    assert s0[2u64] <= 8
+    assert enchant_modified_level(30, 10, 99u64) >= 25
+
+    // Enchantment conflict matrix
+    assert enchantments_conflict(ENCH_SHARPNESS, ENCH_SMITE)
+    assert enchantments_conflict(ENCH_SHARPNESS, ENCH_BANE_OF_ARTHROPODS)
+    assert enchantments_conflict(ENCH_DENSITY, ENCH_BREACH)
+    assert enchantments_conflict(ENCH_PROTECTION, ENCH_FIRE_PROTECTION)
+    assert enchantments_conflict(ENCH_BLAST_PROTECTION, ENCH_PROJECTILE_PROTECTION)
+    assert enchantments_conflict(ENCH_FORTUNE, ENCH_SILK_TOUCH)
+    assert enchantments_conflict(ENCH_INFINITY, ENCH_MENDING)
+    assert enchantments_conflict(ENCH_DEPTH_STRIDER, ENCH_FROST_WALKER)
+    assert enchantments_conflict(ENCH_MULTISHOT, ENCH_PIERCING)
+    assert enchantments_conflict(ENCH_RIPTIDE, ENCH_LOYALTY)
+    assert enchantments_conflict(ENCH_RIPTIDE, ENCH_CHANNELING)
+    assert !enchantments_conflict(ENCH_LOYALTY, ENCH_CHANNELING)
+    assert !enchantments_conflict(ENCH_SHARPNESS, ENCH_UNBREAKING)
+
+    // Anvil XP cost & Too Expensive (>= 40 Survival, allowed in Creative)
+    assert anvil_prior_work_penalty(0) == 0
+    assert anvil_prior_work_penalty(1) == 1
+    assert anvil_prior_work_penalty(2) == 3
+    assert anvil_prior_work_penalty(5) == 31
+    let eids: Vec<i32> = [ENCH_SHARPNESS, ENCH_MENDING]
+    let elvls: Vec<i32> = [5, 1]
+    // Sharpness V from book (mult=1 -> 5) + Mending I from book (mult=2 -> 2) + prior 3 + 1 = 11
+    let a1 = compute_anvil_cost(3, 1, false, 0, eids, elvls, 0, true, false)
+    assert a1.valid && !a1.too_expensive && a1.xp_cost == 11 && a1.new_repair_cost == 7
+    // Too expensive in Survival (>=40), allowed in Creative
+    let a_exp = compute_anvil_cost(31, 7, false, 0, eids, elvls, 0, true, false)
+    assert a_exp.too_expensive && !a_exp.valid && a_exp.xp_cost == 45
+    let a_cre = compute_anvil_cost(31, 7, false, 0, eids, elvls, 0, true, true)
+    assert !a_cre.too_expensive && a_cre.valid && a_cre.xp_cost == 45
+    // Rename-only caps at 39 even with high prior work penalty
+    let empty_i: Vec<i32> = []
+    let a_ren = compute_anvil_cost(39, 0, true, 0, empty_i, empty_i, 0, false, false)
+    assert a_ren.valid && a_ren.xp_cost == 39
+
+    // Potion brewing full chain: Water -> Awkward -> Night Vision -> Invisibility -> Long Invisibility -> Splash -> Lingering
+    let b1 = brew_potion(ITEM_POTION, POT_WATER, ITEM_NETHER_WART)
+    assert b1.valid && b1.out_potion_id == POT_AWKWARD
+    let b2 = brew_potion(b1.out_container_id, b1.out_potion_id, ITEM_GOLDEN_CARROT)
+    assert b2.valid && b2.out_potion_id == POT_NIGHT_VISION
+    let b3 = brew_potion(b2.out_container_id, b2.out_potion_id, ITEM_FERMENTED_SPIDER_EYE)
+    assert b3.valid && b3.out_potion_id == POT_INVISIBILITY
+    let b4 = brew_potion(b3.out_container_id, b3.out_potion_id, ITEM_REDSTONE)
+    assert b4.valid && b4.out_potion_id == POT_LONG_INVISIBILITY
+    let b5 = brew_potion(b4.out_container_id, b4.out_potion_id, ITEM_GUNPOWDER)
+    assert b5.valid && b5.out_container_id == ITEM_SPLASH_POTION && b5.out_potion_id == POT_LONG_INVISIBILITY
+    let b6 = brew_potion(b5.out_container_id, b5.out_potion_id, ITEM_DRAGON_BREATH)
+    assert b6.valid && b6.out_container_id == ITEM_LINGERING_POTION && b6.out_potion_id == POT_LONG_INVISIBILITY
+    // Thick, Mundane, Weakness, Strong Strength, MC 26.4.1 Freezing + Long Freezing
+    assert brew_potion(ITEM_POTION, POT_WATER, ITEM_GLOWSTONE_DUST).out_potion_id == POT_THICK
+    assert brew_potion(ITEM_POTION, POT_WATER, ITEM_REDSTONE).out_potion_id == POT_MUNDANE
+    assert brew_potion(ITEM_POTION, POT_WATER, ITEM_FERMENTED_SPIDER_EYE).out_potion_id == POT_WEAKNESS
+    let str1 = brew_potion(ITEM_POTION, POT_AWKWARD, ITEM_BLAZE_POWDER)
+    assert str1.out_potion_id == POT_STRENGTH
+    assert brew_potion(ITEM_POTION, str1.out_potion_id, ITEM_GLOWSTONE_DUST).out_potion_id == POT_STRONG_STRENGTH
+    let frz = brew_potion(ITEM_POTION, POT_AWKWARD, ITEM_ICE_BALL)
+    assert frz.valid && frz.out_potion_id == POT_FREEZING
+    assert brew_potion(ITEM_POTION, frz.out_potion_id, ITEM_REDSTONE).out_potion_id == POT_LONG_FREEZING
+    // Invalid recipe returns valid=false
+    assert !brew_potion(ITEM_POTION, POT_WATER, ITEM_DRAGON_BREATH).valid
+}

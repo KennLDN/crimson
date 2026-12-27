@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.wg_materials
+
+pub const STATE_AIR: u16 = 0u16
+pub const STATE_SOLID: u16 = 65535u16
+pub const STATE_BEDROCK: u16 = 88u16
+pub const STATE_WATER: u16 = 89u16
+pub const STATE_LAVA: u16 = 105u16
+pub const STATE_DIRT: u16 = 10u16
+pub const STATE_PACKED_ICE: u16 = 15174u16
+pub const STATE_SNOW_BLOCK: u16 = 8598u16
+priv const WAY_BELOW_MIN_Y: i32 = -32512
+priv const WATER_HEIGHT_NONE: i32 = -2147483648
+
+priv fn ceil_f64(v: f64) -> f64 {
+    let fl = crimson.wg_noise.floor_f64(v).to_f64()
+    if v > fl { fl + 1.0 } else { fl }
+}
+
+priv fn is_uncarvable(state: u16) -> bool {
+    state == STATE_BEDROCK
+}
+
+priv fn get_ceiling_below_index(col_blocks: Vec<u16>, index_y: i32) -> i32 {
+    let probe = index_y - 1
+    while probe >= 0 {
+        if col_blocks[probe.to_u64()] != STATE_SOLID {
+            return probe + 1
+        }
+        probe -= 1
+    }
+    WAY_BELOW_MIN_Y
+}
+
+priv fn extend_eroded_badlands(ms: crimson.wg_surface_rules.OverworldMatState, mut col_blocks: Vec<u16>, mut top_index_y: i32, bx: i32, bz: i32) {
+    let surf_v = ms.badlands_surface.get(bx.to_f64(), 0.0, bz.to_f64()).to_f64() * 8.25
+    let abs_surf = if surf_v < 0.0 { -surf_v } else { surf_v }
+    let pil_v = (ms.badlands_pillar.get(bx.to_f64() * 0.2, 0.0, bz.to_f64() * 0.2) * 15.0f32).to_f64()
+    let pillar_buf = if abs_surf < pil_v { abs_surf } else { pil_v }
+    if pillar_buf <= 0.0 { return }
+    let rf_raw = ms.badlands_pillar_roof.get(bx.to_f64() * 0.75, 0.0, bz.to_f64() * 0.75).to_f64() * 1.5
+    let pillar_floor = if rf_raw < 0.0 { -rf_raw } else { rf_raw }
+    let a = pillar_buf * pillar_buf * 2.5
+    let b = ceil_f64(pillar_floor * 50.0) + 24.0
+    let ext_top = 64.0 + (if a < b { a } else { b })
+    let fl_top = crimson.wg_noise.floor_f64(ext_top)
+    let start_y = if fl_top < 319 { fl_top } else { 319 }
+    let top_block_y = -64 + top_index_y
+    if top_block_y + 1 > start_y { return }
+    let y = start_y
+    while y >= -64 {
+        let blk = col_blocks[(y + 64).to_u64()]
+        if blk == STATE_SOLID { break }
+        if blk == STATE_WATER { return }
+        y -= 1
+    }
+    let y2 = start_y
+    while y2 >= -64 {
+        let iy = y2 + 64
+        if col_blocks[iy.to_u64()] != STATE_AIR { break }
+        col_blocks[iy.to_u64()] = STATE_SOLID
+        if iy > top_index_y { top_index_y = iy }
+        y2 -= 1
+    }
+}
+
+priv fn extend_frozen_ocean(
+    ms: crimson.wg_surface_rules.OverworldMatState,
+    bt: crimson.wg_biomes.BiomeTables,
+    min_surf_level: i32,
+    surface_biome: u16,
+    mut chunk_blocks: Vec<u16>,
+    carved_mask: Vec<u8>,
+    has_carving: bool,
+    carve_min_y: i32,
+    carve_sy: i32,
+    lx: i32, lz: i32, bx: i32, bz: i32,
+    initial_height: i32,
+) {
+    let surf_v = ms.iceberg_surface.get(bx.to_f64(), 0.0, bz.to_f64()).to_f64() * 8.25
+    let abs_surf = if surf_v < 0.0 { -surf_v } else { surf_v }
+    let pil_v = (ms.iceberg_pillar.get(bx.to_f64() * 1.28, 0.0, bz.to_f64() * 1.28) * 15.0f32).to_f64()
+    let iceberg = if abs_surf < pil_v { abs_surf } else { pil_v }
+    if iceberg <= 1.8 { return }
+    let rf_raw = ms.iceberg_pillar_roof.get(bx.to_f64() * 1.17, 0.0, bz.to_f64() * 1.17).to_f64() * 1.5
+    let iceberg_roof = if rf_raw < 0.0 { -rf_raw } else { rf_raw }
+    let a = iceberg * iceberg * 1.2
+    let b = ceil_f64(iceberg_roof * 40.0) + 14.0
+    let top = if a < b { a } else { b }
+    if crimson.wg_biomes.should_melt_iceberg_slightly(bt, surface_biome, bx, 63, bz) {
+        top -= 2.0
+    }
+    if top <= 2.0 { return }
+    let ext_bot = 63.0 - top - 7.0
+    top += 63.0
+    let ext_top_i = top.to_i32()
+    let ext_bot_i = ext_bot.to_i32()
+    let r = ms.noise_random.at(bx, 0, bz)
+    let max_snow_depth = 2 + r.bounded(4).to_i32()
+    let min_snow_height = 63 + 18 + r.bounded(10).to_i32()
+    let snow_depth: i32 = 0
+    let start_y = if initial_height > ext_top_i + 1 { initial_height } else { ext_top_i + 1 }
+    let col_base = ((lx * 16 + lz) * 384).to_u64()
+    let y = start_y
+    while y >= min_surf_level {
+        let cur = if y >= -64 && y <= 319 { chunk_blocks[col_base + (y + 64).to_u64()] } else { STATE_AIR }
+        let cond1 = (cur == STATE_AIR) && (y < ext_top_i) && (r.next_double() > 0.01)
+        let cond2 = (!cond1) && (cur == STATE_WATER) && (y > ext_bot_i) && (y < 63) && (r.next_double() > 0.15)
+        if cond1 || cond2 {
+            if y >= -64 && y <= 319 {
+                let is_carved = if has_carving && y >= carve_min_y && y < carve_min_y + carve_sy {
+                    carved_mask[(((lx * 16 + lz) * carve_sy) + (y - carve_min_y)).to_u64()] != 0u8
+                } else { false }
+                if !is_carved {
+                    if snow_depth <= max_snow_depth && y > min_snow_height {
+                        chunk_blocks[col_base + (y + 64).to_u64()] = STATE_SNOW_BLOCK
+                        snow_depth += 1
+                    } else {
+                        chunk_blocks[col_base + (y + 64).to_u64()] = STATE_PACKED_ICE
+                    }
+                }
+            }
+        }
+        y -= 1
+    }
+}
+
+pub fn build_overworld_chunk(
+    ds: crimson.wg_density.OverworldState,
+    mut dc: crimson.wg_density.OverworldCache,
+    ms: crimson.wg_surface_rules.OverworldMatState,
+    bt: crimson.wg_biomes.BiomeTables,
+    seed: u64,
+    cx: i32, cz: i32,
+    fd_buf: Vec<f32>,
+    chunk_biomes: Vec<u16>,
+    carved_mask: Vec<u8>,
+    has_carving: bool,
+    carve_min_y: i32,
+    carve_sy: i32,
+    mut out_blocks: Vec<u16>,
+) {
+    let min_x = cx << 4
+    let min_z = cz << 4
+    let total = 98304u64
+    while out_blocks.len() < total { out_blocks.push(STATE_AIR) }
+    for i in 0..total { out_blocks[i] = STATE_AIR }
+
+    let vol = crimson.wg_noise.DensityVolume { sx: 16, sy: 384, sz: 16, min_x: min_x, min_y: -64, min_z: min_z, step_x: 1, step_y: 1, step_z: 1 }
+    let aq = crimson.wg_aquifer.OverworldAquifer.new(ds, mut dc, vol)
+
+    // 1. Find column maximum solid/fluid Y
+    let col_max_y: [i32; 256] = [-1; 256]
+    let chunk_max_idx: i32 = -1
+    let lz0: i32 = 0
+    while lz0 < 16 {
+        let bz = min_z + lz0
+        let lx0: i32 = 0
+        while lx0 < 16 {
+            let bx = min_x + lx0
+            let base = (lx0 * 16 + lz0) * 384
+            let iy: i32 = 383
+            let found: i32 = -1
+            let skip_aq_y = aq.skip_above_y
+            while iy >= 0 {
+                let d = fd_buf[(base + iy).to_u64()]
+                if d > 0.0f32 {
+                    found = iy
+                    break
+                }
+                let by_f = -64 + iy
+                if by_f > skip_aq_y {
+                    if by_f < 63 {
+                        found = iy
+                        break
+                    }
+                    iy -= 1
+                    continue
+                }
+                let st = aq.compute_substance(ds, mut dc, bx, by_f, bz, d.to_f64())
+                if st != STATE_AIR {
+                    found = iy
+                    break
+                }
+                iy -= 1
+            }
+            col_max_y[(lx0 + lz0 * 16).to_u64()] = found
+            if found > chunk_max_idx { chunk_max_idx = found }
+            lx0 += 1
+        }
+        lz0 += 1
+    }
+
+    // 2. Prefill ore vein densities strictly over their active Y ranges:
+    //    copper: y in [0, 50), iron: y in [-60, -8); ore_richness is evaluated lazily on <0.2% hits.
+    let max_by = -64 + chunk_max_idx
+    let ore_copper_sy = if max_by >= 0 {
+        let s_c = max_by + 1
+        if s_c > 50 { 50 } else { s_c }
+    } else { 0 }
+    let ore_iron_sy = if max_by >= -60 {
+        let s_i = max_by + 61
+        if s_i > 52 { 52 } else { s_i }
+    } else { 0 }
+    let ore_copper_buf: Vec<f32> = Vec.new()
+    let ore_iron_buf: Vec<f32> = Vec.new()
+    if ore_copper_sy > 0 {
+        let cvol = crimson.wg_noise.DensityVolume { sx: 16, sy: ore_copper_sy, sz: 16, min_x: min_x, min_y: 0, min_z: min_z, step_x: 1, step_y: 1, step_z: 1 }
+        crimson.wg_density.overworld_ore_copper_density_vol(ds, mut dc, mut ore_copper_buf, cvol)
+    }
+    if ore_iron_sy > 0 {
+        let ivol = crimson.wg_noise.DensityVolume { sx: 16, sy: ore_iron_sy, sz: 16, min_x: min_x, min_y: -60, min_z: min_z, step_x: 1, step_y: 1, step_z: 1 }
+        crimson.wg_density.overworld_ore_iron_density_vol(ds, mut dc, mut ore_iron_buf, ivol)
+    }
+
+    let ctx = crimson.wg_surface_rules.OverworldMatCtx.new(ore_copper_sy, ore_iron_sy, move ore_copper_buf, move ore_iron_buf)
+
+    let col_blocks: Vec<u16> = Vec.new()
+    for _ in 0..384u64 { col_blocks.push(STATE_AIR) }
+
+    // 3. Fill chunk columns (lx outer, lz inner)
+    let lx: i32 = 0
+    while lx < 16 {
+        let bx = min_x + lx
+        let lz: i32 = 0
+        while lz < 16 {
+            let bz = min_z + lz
+            let top_idx = col_max_y[(lx + lz * 16).to_u64()]
+            let xp = if lx + 1 < 16 { lx + 1 } else { 15 }
+            let xm = if lx - 1 > 0 { lx - 1 } else { 0 }
+            let zp = if lz + 1 < 16 { lz + 1 } else { 15 }
+            let zm = if lz - 1 > 0 { lz - 1 } else { 0 }
+            let gx = col_max_y[(xp + lz * 16).to_u64()] - col_max_y[(xm + lz * 16).to_u64()]
+            let gz = col_max_y[(lx + zp * 16).to_u64()] - col_max_y[(lx + zm * 16).to_u64()]
+
+            let col_base = (lx * 16 + lz) * 384
+            let skip_aq_y2 = aq.skip_above_y
+            let iy0: i32 = 0
+            while iy0 <= top_idx {
+                let d = fd_buf[(col_base + iy0).to_u64()]
+                if d > 0.0f32 {
+                    col_blocks[iy0.to_u64()] = STATE_SOLID
+                } else {
+                    let by0 = -64 + iy0
+                    if by0 > skip_aq_y2 {
+                        col_blocks[iy0.to_u64()] = if by0 < -54 { STATE_LAVA } else if by0 < 63 { STATE_WATER } else { STATE_AIR }
+                    } else {
+                        col_blocks[iy0.to_u64()] = aq.compute_substance(ds, mut dc, bx, by0, bz, d.to_f64())
+                    }
+                }
+                iy0 += 1
+            }
+
+            let initial_height = (-64 + top_idx) + 1
+            let sb_iy = crimson.wg_noise.clamp_i32(initial_height + 64, 0, 383)
+            let surface_biome = chunk_biomes[(col_base + sb_iy).to_u64()]
+            if surface_biome == crimson.wg_biomes.BIOME_ERODED_BADLANDS {
+                let iz_eb = (top_idx + 1).to_u64()
+                while iz_eb < 384u64 { col_blocks[iz_eb] = STATE_AIR; iz_eb += 1u64 }
+                extend_eroded_badlands(ms, mut col_blocks, mut top_idx, bx, bz)
+            }
+
+            // Update column context
+            ctx.bx = bx; ctx.bz = bz; ctx.lx = lx; ctx.lz = lz
+            ctx.grad_x = gx; ctx.grad_z = gz
+            let sn = ms.surface_noise.get(bx.to_f64(), 0.0, bz.to_f64()).to_f64()
+            let sr = ms.noise_random.at(bx, 0, bz)
+            ctx.surface_depth = (sn * 2.75 + 3.0 + sr.next_double() * 0.25).to_i32()
+            crimson.wg_surface_rules.overworld_reset_col(mut ctx)
+
+            // Walk column top-down
+            let solid_above: i32 = 0
+            let fluid_height: i32 = WATER_HEIGHT_NONE
+            let next_ceil: i32 = 2147483647
+            let carved_top = false
+            let y = top_idx
+            while y >= 0 {
+                let by = -64 + y
+                let carved = if has_carving && by >= carve_min_y && by < carve_min_y + carve_sy {
+                    carved_mask[(((lx * 16 + lz) * carve_sy) + (by - carve_min_y)).to_u64()] != 0u8
+                } else { false }
+                let nb = col_blocks[y.to_u64()]
+                if nb == STATE_AIR {
+                    solid_above = 0
+                    fluid_height = WATER_HEIGHT_NONE
+                    carved_top = carved_top && carved
+                } else if nb != STATE_SOLID {
+                    if fluid_height == WATER_HEIGHT_NONE { fluid_height = by + 1 }
+                    out_blocks[(col_base + y).to_u64()] = nb
+                    carved_top = carved_top && carved
+                } else {
+                    if y <= next_ceil { next_ceil = get_ceiling_below_index(col_blocks, y) }
+                    solid_above += 1
+                    let solid_below = y - next_ceil + 1
+                    ctx.by = by
+                    ctx.water_height = fluid_height
+                    ctx.stone_above = solid_above
+                    ctx.stone_below = solid_below
+                    ctx.biome = chunk_biomes[(col_base + y).to_u64()]
+                    crimson.wg_surface_rules.overworld_reset_pos(mut ctx)
+
+                    let blk = crimson.wg_surface_rules.eval_overworld_rule(ds, mut dc, ms, bt, mut ctx, min_x, min_z)
+                    let skip_place = false
+                    if carved && (blk < 0 || !is_uncarvable(blk.to_u16())) {
+                        let aq_blk = aq.compute_substance(ds, mut dc, bx, by, bz, 0.0)
+                        if aq_blk == STATE_AIR {
+                            if solid_above == 1 { carved_top = true }
+                            skip_place = true
+                        } else if aq_blk != STATE_SOLID {
+                            if solid_above == 1 { carved_top = true }
+                            out_blocks[(col_base + y).to_u64()] = aq_blk
+                            skip_place = true
+                        }
+                    }
+                    if !skip_place {
+                        if carved_top {
+                            if blk == STATE_DIRT.to_i32() {
+                                ctx.stone_above = 1
+                                crimson.wg_surface_rules.overworld_reset_pos(mut ctx)
+                                blk = crimson.wg_surface_rules.eval_overworld_rule(ds, mut dc, ms, bt, mut ctx, min_x, min_z)
+                            }
+                            carved_top = false
+                        }
+                        if blk >= 0 {
+                            out_blocks[(col_base + y).to_u64()] = blk.to_u16()
+                        }
+                    }
+                }
+                y -= 1
+            }
+
+            if surface_biome == crimson.wg_biomes.BIOME_FROZEN_OCEAN || surface_biome == crimson.wg_biomes.BIOME_DEEP_FROZEN_OCEAN {
+                let msl = crimson.wg_surface_rules.overworld_get_min_surf(ds, mut dc, mut ctx, min_x, min_z)
+                extend_frozen_ocean(ms, bt, msl, surface_biome, mut out_blocks, carved_mask, has_carving, carve_min_y, carve_sy, lx, lz, bx, bz, initial_height)
+            }
+            lz += 1
+        }
+        lx += 1
+    }
+}
+
+pub fn build_nether_chunk(
+    ms: crimson.wg_surface_rules.NetherMatState,
+    bt: crimson.wg_biomes.BiomeTables,
+    cx: i32, cz: i32,
+    fd_buf: Vec<f32>,
+    chunk_biomes: Vec<u16>,
+    carved_mask: Vec<u8>,
+    has_carving: bool,
+    carve_min_y: i32,
+    carve_sy: i32,
+    mut out_blocks: Vec<u16>,
+) {
+    let min_x = cx << 4
+    let min_z = cz << 4
+    let total = 32768u64
+    while out_blocks.len() < total { out_blocks.push(STATE_AIR) }
+    for i in 0..total { out_blocks[i] = STATE_AIR }
+
+    let col_max_y: [i32; 256] = [-1; 256]
+    let lz0: i32 = 0
+    while lz0 < 16 {
+        let lx0: i32 = 0
+        while lx0 < 16 {
+            let base = (lx0 * 16 + lz0) * 128
+            let iy: i32 = 127
+            let found: i32 = -1
+            while iy >= 0 {
+                let st = crimson.wg_aquifer.compute_substance_nether(iy, fd_buf[(base + iy).to_u64()].to_f64())
+                if st != STATE_AIR { found = iy; break }
+                iy -= 1
+            }
+            col_max_y[(lx0 + lz0 * 16).to_u64()] = found
+            lx0 += 1
+        }
+        lz0 += 1
+    }
+
+    let ctx = crimson.wg_surface_rules.NetherMatCtx.new()
+
+    let col_blocks: Vec<u16> = Vec.new()
+    for _ in 0..128u64 { col_blocks.push(STATE_AIR) }
+
+    let lx: i32 = 0
+    while lx < 16 {
+        let bx = min_x + lx
+        let lz: i32 = 0
+        while lz < 16 {
+            let bz = min_z + lz
+            let top_idx = col_max_y[(lx + lz * 16).to_u64()]
+            for i in 0..128u64 { col_blocks[i] = STATE_AIR }
+            let xp = if lx + 1 < 16 { lx + 1 } else { 15 }
+            let xm = if lx - 1 > 0 { lx - 1 } else { 0 }
+            let zp = if lz + 1 < 16 { lz + 1 } else { 15 }
+            let zm = if lz - 1 > 0 { lz - 1 } else { 0 }
+            let gx = col_max_y[(xp + lz * 16).to_u64()] - col_max_y[(xm + lz * 16).to_u64()]
+            let gz = col_max_y[(lx + zp * 16).to_u64()] - col_max_y[(lx + zm * 16).to_u64()]
+
+            let col_base = (lx * 16 + lz) * 128
+            let iy0: i32 = 0
+            while iy0 <= top_idx {
+                let st = crimson.wg_aquifer.compute_substance_nether(iy0, fd_buf[(col_base + iy0).to_u64()].to_f64())
+                if st != STATE_AIR { col_blocks[iy0.to_u64()] = st }
+                iy0 += 1
+            }
+
+            ctx.bx = bx; ctx.bz = bz; ctx.lx = lx; ctx.lz = lz
+            ctx.grad_x = gx; ctx.grad_z = gz
+            let sn = ms.surface_noise.get(bx.to_f64(), 0.0, bz.to_f64()).to_f64()
+            let sr = ms.noise_random.at(bx, 0, bz)
+            ctx.surface_depth = (sn * 2.75 + 3.0 + sr.next_double() * 0.25).to_i32()
+            crimson.wg_surface_rules.nether_reset_col(mut ctx)
+
+            let solid_above: i32 = 0
+            let fluid_height: i32 = WATER_HEIGHT_NONE
+            let next_ceil: i32 = 2147483647
+            let carved_top = false
+            let y = top_idx
+            while y >= 0 {
+                let by = y
+                let carved = if has_carving && by >= carve_min_y && by < carve_min_y + carve_sy {
+                    carved_mask[(((lx * 16 + lz) * carve_sy) + (by - carve_min_y)).to_u64()] != 0u8
+                } else { false }
+                let nb = col_blocks[y.to_u64()]
+                if nb == STATE_AIR {
+                    solid_above = 0
+                    fluid_height = WATER_HEIGHT_NONE
+                    carved_top = carved_top && carved
+                } else if nb != STATE_SOLID {
+                    if fluid_height == WATER_HEIGHT_NONE { fluid_height = by + 1 }
+                    out_blocks[(col_base + y).to_u64()] = nb
+                    carved_top = carved_top && carved
+                } else {
+                    if y <= next_ceil { next_ceil = get_ceiling_below_index(col_blocks, y) }
+                    solid_above += 1
+                    let solid_below = y - next_ceil + 1
+                    ctx.by = by
+                    ctx.water_height = fluid_height
+                    ctx.stone_above = solid_above
+                    ctx.stone_below = solid_below
+                    ctx.biome = chunk_biomes[(col_base + y).to_u64()]
+
+                    let blk = crimson.wg_surface_rules.eval_nether_rule(ms, bt, mut ctx)
+                    let skip_place = false
+                    if carved && (blk < 0 || !is_uncarvable(blk.to_u16())) {
+                        let aq_blk = crimson.wg_aquifer.compute_substance_nether(by, 0.0)
+                        if aq_blk == STATE_AIR {
+                            if solid_above == 1 { carved_top = true }
+                            skip_place = true
+                        } else if aq_blk != STATE_SOLID {
+                            if solid_above == 1 { carved_top = true }
+                            out_blocks[(col_base + y).to_u64()] = aq_blk
+                            skip_place = true
+                        }
+                    }
+                    if !skip_place {
+                        if carved_top {
+                            if blk == STATE_DIRT.to_i32() {
+                                ctx.stone_above = 1
+                                blk = crimson.wg_surface_rules.eval_nether_rule(ms, bt, mut ctx)
+                            }
+                            carved_top = false
+                        }
+                        if blk >= 0 {
+                            out_blocks[(col_base + y).to_u64()] = blk.to_u16()
+                        }
+                    }
+                }
+                y -= 1
+            }
+            lz += 1
+        }
+        lx += 1
+    }
+}
+
+pub fn build_end_chunk(
+    fd_buf: Vec<f32>,
+    mut out_blocks: Vec<u16>,
+) {
+    let end_stone = 11624u16
+    let total = 32768u64
+    while out_blocks.len() < total { out_blocks.push(STATE_AIR) }
+    for i in 0..total {
+        out_blocks[i] = if fd_buf[i] > 0.0f32 { end_stone } else { STATE_AIR }
+    }
+}

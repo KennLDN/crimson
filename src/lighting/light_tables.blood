@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Protocol 779 runtime lighting table loader (data/tables/light_tables.bin, outside git).
+namespace crimson_lighting.tables
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+pub const STATE_COUNT: u64 = 37840u64
+
+// Direction ordinals matching Vanilla protocol specification:
+pub const DIR_DOWN: u64 = 0u64
+pub const DIR_UP: u64 = 1u64
+pub const DIR_NORTH: u64 = 2u64
+pub const DIR_SOUTH: u64 = 3u64
+pub const DIR_WEST: u64 = 4u64
+pub const DIR_EAST: u64 = 5u64
+
+pub const STATE_AIR: u16 = 0u16
+pub const STATE_BEDROCK: u16 = 88u16
+pub const STATE_VOID_AIR: u16 = 19478u16
+
+// Packed u16 per block state:
+//   bits  0..3 : lightEmission (0..15)
+//   bits  4..7 : lightDampening (0..15); propagatesSkylightDown == (dampening == 0)
+//   bits  8..13: face shape tuple ID (0..n_tuples-1); 0 iff isEmptyShape
+//   bit  14    : isAir (air, cave_air, void_air)
+
+@inline
+@overflow(wrap)
+priv fn rd_u16(b: Vec<u8>, o: u64) -> u16 {
+    b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16)
+}
+
+@inline
+@overflow(wrap)
+priv fn rd_u32(b: Vec<u8>, o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32) | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn rd_u64(b: Vec<u8>, o: u64) -> u64 {
+    rd_u32(b, o).to_u64() | (rd_u32(b, o + 4u64).to_u64() << 32u64)
+}
+
+pub struct LightTables {
+    pub states: Vec<u16>,
+    pub occludes_mask: Vec<u64>,
+    pub tuple_faces: Vec<u8>,
+}
+
+@overflow(wrap)
+pub fn LightTables.new() -> LightTables needs { std.sys.Fs } {
+    let raw = read_table_bin("light_tables.bin")
+    let n_states = rd_u32(raw, 4u64).to_u64()
+    let n_shapes = rd_u32(raw, 8u64).to_u64()
+    let n_tuples = rd_u32(raw, 12u64).to_u64()
+    let off: u64 = 16u64
+
+    let occludes_mask: Vec<u64> = Vec.with_capacity(n_shapes)
+    let i: u64 = 0u64
+    while i < n_shapes {
+        occludes_mask.push(rd_u64(raw, off))
+        off = off + 8u64
+        i = i + 1u64
+    }
+    let tf_len = n_tuples * 6u64
+    let tuple_faces: Vec<u8> = Vec.with_capacity(tf_len)
+    i = 0u64
+    while i < tf_len {
+        tuple_faces.push(raw[off])
+        off = off + 1u64
+        i = i + 1u64
+    }
+    let states: Vec<u16> = Vec.with_capacity(n_states)
+    i = 0u64
+    while i < n_states {
+        states.push(rd_u16(raw, off))
+        off = off + 2u64
+        i = i + 1u64
+    }
+    LightTables { states, occludes_mask, tuple_faces }
+}
+
+@inline
+pub fn LightTables.props(t: LightTables, state: u16) -> u16 {
+    let idx = state.to_u64()
+    if idx < t.states.len() { t.states[idx] } else { 0u16 }
+}
+
+@inline
+pub fn prop_emission(p: u16) -> u8 {
+    (p & 15u16).to_u8()
+}
+
+@inline
+pub fn prop_dampening(p: u16) -> u8 {
+    ((p >> 4u16) & 15u16).to_u8()
+}
+
+@inline
+pub fn prop_opacity(p: u16) -> u8 {
+    let d = ((p >> 4u16) & 15u16).to_u8()
+    if d == 0u8 { 1u8 } else { d }
+}
+
+@inline
+pub fn prop_propagates_sky(p: u16) -> bool {
+    ((p >> 4u16) & 15u16) == 0u16
+}
+
+@inline
+pub fn prop_tuple(p: u16) -> u64 {
+    ((p >> 8u16) & 63u16).to_u64()
+}
+
+@inline
+pub fn prop_is_empty_shape(p: u16) -> bool {
+    ((p >> 8u16) & 63u16) == 0u16
+}
+
+@inline
+pub fn prop_use_shape(p: u16) -> bool {
+    ((p >> 8u16) & 63u16) != 0u16
+}
+
+@inline
+pub fn prop_is_air(p: u16) -> bool {
+    (p & 0x4000u16) != 0u16
+}
+
+@inline
+pub fn has_different_light_props(old_p: u16, new_p: u16) -> bool {
+    if old_p == new_p {
+        return prop_use_shape(old_p)
+    }
+    prop_dampening(new_p) != prop_dampening(old_p)
+        || prop_emission(new_p) != prop_emission(old_p)
+        || prop_use_shape(new_p)
+        || prop_use_shape(old_p)
+}
+
+@inline
+@overflow(wrap)
+pub fn shape_occludes(t: LightTables, from_p: u16, to_p: u16, dir: u64) -> bool {
+    let ft = prop_tuple(from_p)
+    let tt = prop_tuple(to_p)
+    if ft == 0u64 && tt == 0u64 {
+        return false
+    }
+    let sa = t.tuple_faces[ft * 6u64 + dir].to_u64()
+    let sb = t.tuple_faces[tt * 6u64 + (dir ^ 1u64)].to_u64()
+    ((t.occludes_mask[sa] >> sb) & 1u64) != 0u64
+}
+
+@inline
+pub fn sky_edge_occluded(t: LightTables, top_p: u16, bottom_p: u16) -> bool {
+    if prop_dampening(bottom_p) != 0u8 {
+        return true
+    }
+    shape_occludes(t, top_p, bottom_p, DIR_DOWN)
+}
+
+test "tables sanity" {
+    provide { std.sys.Host } {
+    let t = LightTables.new()
+    assert t.states.len() == STATE_COUNT
+    let p_air = t.props(STATE_AIR)
+    assert prop_emission(p_air) == 0u8 && prop_dampening(p_air) == 0u8 && prop_is_air(p_air) && prop_is_empty_shape(p_air)
+    let p_stone = t.props(1u16)
+    assert prop_emission(p_stone) == 0u8 && prop_dampening(p_stone) == 15u8 && !prop_is_air(p_stone) && prop_is_empty_shape(p_stone)
+    let p_torch = t.props(4926u16)
+    assert prop_emission(p_torch) == 14u8 && prop_dampening(p_torch) == 0u8
+    let p_bot = t.props(16005u16)
+    let p_top = t.props(16003u16)
+    assert prop_use_shape(p_bot) && prop_use_shape(p_top)
+    assert sky_edge_occluded(t, p_bot, p_top)
+    assert !sky_edge_occluded(t, p_top, p_bot)
+    assert sky_edge_occluded(t, p_air, p_top)
+    assert !sky_edge_occluded(t, p_air, p_bot)
+    }
+}

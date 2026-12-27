@@ -1,0 +1,3096 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.packets
+
+pub const DAMAGE_DRAGON_BREATH: i32 = 5
+pub const DAMAGE_FALL: i32 = 10
+pub const DAMAGE_GENERIC: i32 = 18
+pub const DAMAGE_MAGIC: i32 = 27
+pub const DAMAGE_SONIC_BOOM: i32 = 36
+pub const DAMAGE_MOB_ATTACK: i32 = 28
+pub const DAMAGE_OUT_OF_WORLD: i32 = 32
+pub const DAMAGE_PLAYER_ATTACK: i32 = 34
+pub const DAMAGE_STARVE: i32 = 40
+
+pub const MENU_GENERIC_9X3: i32 = 2
+pub const MENU_GENERIC_9X6: i32 = 5
+pub const MENU_GENERIC_3X3: i32 = 6
+pub const MENU_CRAFTER_3X3: i32 = 7
+pub const MENU_ANVIL: i32 = 9
+pub const MENU_BEACON: i32 = 10
+pub const MENU_BLAST_FURNACE: i32 = 11
+pub const MENU_BREWING_STAND: i32 = 12
+pub const MENU_CRAFTING: i32 = 13
+pub const MENU_ENCHANTMENT: i32 = 14
+pub const MENU_FURNACE: i32 = 15
+pub const MENU_GRINDSTONE: i32 = 16
+pub const MENU_HOPPER: i32 = 17
+pub const MENU_LECTERN: i32 = 18
+pub const MENU_LOOM: i32 = 19
+pub const MENU_MERCHANT: i32 = 20
+pub const MENU_SHULKER_BOX: i32 = 21
+pub const MENU_SMITHING: i32 = 22
+pub const MENU_SMOKER: i32 = 23
+pub const MENU_CARTOGRAPHY_TABLE: i32 = 24
+pub const MENU_STONECUTTER: i32 = 25
+
+/// Reusable zero-alloc packet encoder scratch (body + zlib deflate scratch).
+pub struct PacketTx {
+    pub body: std.bytes.Bytes,
+    pub cs: std.compress.deflate.CompressScratch,
+    pub cbuf: Vec<u8>,
+    pub nested_pool: Vec<Vec<crimson.survival.ItemStack>>,
+    pub nested_is_bundle: Vec<bool>,
+}
+
+pub fn PacketTx.new() -> PacketTx {
+    PacketTx {
+        body: std.bytes.Bytes.with_capacity(8192),
+        cs: std.compress.deflate.CompressScratch.new(),
+        cbuf: Vec.with_capacity(4096),
+        nested_pool: [],
+        nested_is_bundle: [],
+    }
+}
+
+pub fn PacketTx.alloc_nested(mut tx: PacketTx, move items: Vec<crimson.survival.ItemStack>, is_bundle: bool) -> u32 {
+    tx.nested_pool.push(move items)
+    tx.nested_is_bundle.push(is_bundle)
+    tx.nested_pool.len().to_u32()
+}
+
+pub fn PacketTx.get_nested_clone(tx: PacketTx, nid: u32) -> Vec<crimson.survival.ItemStack> {
+    let out: Vec<crimson.survival.ItemStack> = []
+    if nid == 0u32 { return out }
+    let idx = (nid - 1u32).to_u64()
+    if idx >= tx.nested_pool.len() { return out }
+    let src = tx.nested_pool[idx]
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn PacketTx.is_nested_bundle(tx: PacketTx, nid: u32) -> bool {
+    if nid == 0u32 { return false }
+    let idx = (nid - 1u32).to_u64()
+    if idx >= tx.nested_is_bundle.len() { return false }
+    tx.nested_is_bundle[idx]
+}
+
+pub fn PacketTx.emit(mut tx: PacketTx, mut out: std.bytes.Bytes, threshold: i32) {
+    crimson.proto.frame_packet(mut out, tx.body, threshold, mut tx.cs, mut tx.cbuf)
+}
+
+// ---- Shared wire helpers ----
+
+priv fn split_kv_str(s: str, default_k: str) -> (str, str) {
+    let n = s.len()
+    let eq: i64 = for i in 0..n {
+        if s.byte(i) == 61u8 { break i.to_i64() }
+    } else { -1i64 }
+    if eq <= 0i64 || (eq + 1i64).to_u64() >= n {
+        return (default_k.clone(), s.clone())
+    }
+    let kb = std.bytes.Bytes.with_capacity(eq.to_u64())
+    for i in 0..eq.to_u64() { kb.push_byte(s.byte(i)) }
+    let vb = std.bytes.Bytes.with_capacity(n - eq.to_u64() - 1u64)
+    for i in (eq.to_u64() + 1u64)..n { vb.push_byte(s.byte(i)) }
+    let ks = std.text.from_utf8_slice(kb.view_of()) ?? default_k.clone()
+    let vs = std.text.from_utf8_slice(vb.view_of()) ?? ""
+    (ks, vs)
+}
+
+priv fn push_block_predicate_entry(mut out: std.bytes.Bytes, block_id: i16) {
+    // Optional<HolderSet<Block>> present: HolderSet direct list of 1 id -> VarInt(1+1=2), VarInt(block_id)
+    crimson.proto.push_bool(mut out, true)
+    crimson.proto.push_varint(mut out, 2)
+    crimson.proto.push_varint(mut out, block_id.to_i32())
+    // Optional<StatePropertiesPredicate> absent, Optional<NbtPredicate> absent
+    crimson.proto.push_bool(mut out, false)
+    crimson.proto.push_bool(mut out, false)
+    // DataComponentMatchers: exact (List len 0) + partial (Map len 0)
+    crimson.proto.push_varint(mut out, 0)
+    crimson.proto.push_varint(mut out, 0)
+}
+
+priv fn push_sign_text(mut out: std.bytes.Bytes, line0: str, color: u8, glowing: bool) {
+    // SignText.STREAM_CODEC: fixedSizeList(4) TextComponent (NO count prefix!), Opt<fixedSizeList(4)>, DyeColor, bool
+    push_nbt_text(mut out, line0)
+    push_nbt_text(mut out, "")
+    push_nbt_text(mut out, "")
+    push_nbt_text(mut out, "")
+    crimson.proto.push_bool(mut out, false)
+    crimson.proto.push_varint(mut out, color.to_i32())
+    crimson.proto.push_bool(mut out, glowing)
+}
+
+pub fn push_slot(mut out: std.bytes.Bytes, st: crimson.survival.ItemStack) {
+    let empty_p: Vec<Vec<crimson.survival.ItemStack>> = []
+    let empty_b: Vec<bool> = []
+    push_slot_with_pool(mut out, st, empty_p, empty_b, 0)
+}
+
+pub fn push_slot_with_pool(mut out: std.bytes.Bytes, st: crimson.survival.ItemStack, pool: [Vec<crimson.survival.ItemStack>], is_b: [bool], depth: i32) {
+    if st.is_empty() {
+        crimson.proto.push_varint(mut out, 0)
+    } else {
+        crimson.proto.push_varint(mut out, st.count.to_i32())
+        crimson.proto.push_varint(mut out, st.item_id)
+        push_slot_components_patch(mut out, st, pool, is_b, depth)
+    }
+}
+
+priv fn push_item_template(mut out: std.bytes.Bytes, st: crimson.survival.ItemStack, pool: [Vec<crimson.survival.ItemStack>], is_b: [bool], depth: i32) {
+    crimson.proto.push_varint(mut out, st.item_id)
+    crimson.proto.push_varint(mut out, st.count.to_i32())
+    push_slot_components_patch(mut out, st, pool, is_b, depth)
+}
+
+priv fn push_slot_components_patch(mut out: std.bytes.Bytes, st: crimson.survival.ItemStack, pool: [Vec<crimson.survival.ItemStack>], is_b: [bool], depth: i32) {
+    if true {
+        let has_np = depth < 3 && st.nested_id > 0u32 && (st.nested_id - 1u32).to_u64() < pool.len() && (st.nested_id - 1u32).to_u64() < is_b.len()
+        let np_idx: u64 = if has_np { (st.nested_id - 1u32).to_u64() } else { 0u64 }
+        let use_nested_b = has_np && is_b[np_idx] && pool[np_idx].len() > 0u64
+        let use_nested_c = has_np && !is_b[np_idx]
+        let nested_clast: i32 = -1
+        if use_nested_c {
+            let ns = pool[np_idx]
+            for nsi in 0u64..ns.len() {
+                if !ns[nsi].is_empty() { nested_clast = nsi.to_i32() }
+            }
+        }
+        let has_trim = st.trim_material > 0u8 && st.trim_pattern > 0u8
+        let has_weapon = st.weapon_dmg > 0u8 || st.weapon_dis_blk_ds > 0u8
+        let has_potion = st.potion_id >= 0i16 || st.pot_custom_color >= 0 || st.pot_eff_id >= 0i8
+        let has_pot_sherds = st.pot_sherds[0] > 0i16 || st.pot_sherds[1] > 0i16 || st.pot_sherds[2] > 0i16 || st.pot_sherds[3] > 0i16
+        let has_fireworks = st.firework_flight > 0u8 || st.fw_exps_cnt > 0u8
+        let has_pierce = (st.pierce_flags & 0x80u8) != 0u8
+        let n_add: i32 = 0
+        if st.custom_data_len > 0u8 { n_add += 1 }
+        if st.max_stack_size > 0u8 { n_add += 1 }
+        if st.max_damage > 0 { n_add += 1 }
+        if st.damage > 0 { n_add += 1 }
+        if st.unbreakable { n_add += 1 }
+        if st.use_eff_speed_x100 >= 0i16 { n_add += 1 }
+        if st.name_len > 0u8 { n_add += 1 }
+        if st.min_atk_chg_x100 >= 0i16 { n_add += 1 }
+        if st.damage_type_id >= 0i16 { n_add += 1 }
+        if st.item_name_len > 0u8 { n_add += 1 }
+        if st.item_model_len > 0u8 { n_add += 1 }
+        if st.lore_len > 0u8 { n_add += 1 }
+        if st.rarity >= 0i8 { n_add += 1 }
+        if st.ench_count > 0u8 { n_add += 1 }
+        if st.can_place_block_id >= 0i16 { n_add += 1 }
+        if st.can_break_block_id >= 0i16 { n_add += 1 }
+        if st.attr_id >= 0i8 { n_add += 1 }
+        if st.custom_model_data != 0 { n_add += 1 }
+        if st.hide_tooltip { n_add += 1 }
+        if st.repair_cost > 0 { n_add += 1 }
+        if st.creative_slot_lock { n_add += 1 }
+        if st.glint_override >= 0i8 { n_add += 1 }
+        if st.intangible_proj { n_add += 1 }
+        if st.food_nutrition >= 0i8 { n_add += 1 }
+        if st.consume_ds > 0u16 { n_add += 1 }
+        if st.use_rem_item_id > 0i16 { n_add += 1 }
+        if st.cooldown_ds > 0u16 { n_add += 1 }
+        if st.dmg_resist_id >= 0i16 { n_add += 1 }
+        if st.tool_speed_x10 > 0u16 { n_add += 1 }
+        if has_weapon { n_add += 1 }
+        if st.atk_range_max_x10 >= 0i16 { n_add += 1 }
+        if st.enchantable > 0u8 { n_add += 1 }
+        if st.equip_slot >= 0i8 { n_add += 1 }
+        if st.repairable_item_id >= 0i16 { n_add += 1 }
+        if st.glider { n_add += 1 }
+        if st.tooltip_style_len > 0u8 { n_add += 1 }
+        if st.death_prot { n_add += 1 }
+        if st.blocks_atk_delay_ds >= 0i16 { n_add += 1 }
+        if has_pierce { n_add += 1 }
+        if st.kinetic_delay >= 0i16 { n_add += 1 }
+        if st.atk_anim_type >= 0i8 { n_add += 1 }
+        if st.int_anim_type >= 0i8 { n_add += 1 }
+        if st.extra_trade_cost > 0i16 { n_add += 1 }
+        if st.block_transformer_id >= 0i16 { n_add += 1 }
+        if st.villager_food_nutr >= 0i16 { n_add += 1 }
+        if st.dispense_beh_len > 0u8 { n_add += 1 }
+        if st.dye_color >= 0i8 { n_add += 1 }
+        if st.dyed_color >= 0 { n_add += 1 }
+        if st.map_id >= 0 { n_add += 1 }
+        if st.map_dec_len > 0u8 { n_add += 1 }
+        if st.map_post_proc >= 0i8 { n_add += 1 }
+        if st.charged_item_id > 0i16 { n_add += 1 }
+        if use_nested_b || crimson.survival.ItemStack.bundle_count(st) > 0u8 { n_add += 1 }
+        if has_potion { n_add += 1 }
+        if st.pot_dur_scale_x100 > 0i16 { n_add += 1 }
+        if st.stew_eff_id >= 0i8 { n_add += 1 }
+        if st.book_len > 0u8 { n_add += 1 }
+        if has_trim { n_add += 1 }
+        if st.debug_stick_len > 0u8 { n_add += 1 }
+        if st.ent_data_type >= 0i16 { n_add += 1 }
+        if st.bucket_ent_var >= 0 { n_add += 1 }
+        if st.be_data_type >= 0i16 { n_add += 1 }
+        if st.instrument_id > 0u8 { n_add += 1 }
+        if st.prov_trim_mat > 0u8 { n_add += 1 }
+        if st.ominous_amp >= 0i8 { n_add += 1 }
+        if st.jukebox_song > 0u8 { n_add += 1 }
+        if st.prov_banner_pat >= 0i16 { n_add += 1 }
+        if st.recipe_len > 0u8 { n_add += 1 }
+        if st.has_lodestone { n_add += 1 }
+        if st.fw_exp_shape >= 0i8 { n_add += 1 }
+        if has_fireworks { n_add += 1 }
+        if st.profile_len > 0u8 { n_add += 1 }
+        if st.nb_sound_len > 0u8 { n_add += 1 }
+        if st.banner_pattern > 0u8 { n_add += 1 }
+        if st.base_color >= 0i8 { n_add += 1 }
+        if has_pot_sherds { n_add += 1 }
+        if (use_nested_c && nested_clast >= 0) || crimson.survival.ItemStack.cont_has_any(st) { n_add += 1 }
+        if st.bstate_len > 0u8 { n_add += 1 }
+        if st.bees_count > 0u8 { n_add += 1 }
+        if st.sulfur_item_id > 0i16 { n_add += 1 }
+        if st.lock_len > 0u8 { n_add += 1 }
+        if st.loot_table_len > 0u8 { n_add += 1 }
+        if st.break_sound_id >= 0i16 { n_add += 1 }
+        if st.compost_layers >= 0i16 { n_add += 1 }
+        if st.cook_fuel_ticks >= 0i16 { n_add += 1 }
+        if st.brew_fuel_uses >= 0i16 { n_add += 1 }
+        if st.mob_vis_ent_id >= 0i16 { n_add += 1 }
+        if st.variant_comp_id >= 89u8 && st.variant_comp_id <= 117u8 { n_add += 1 }
+        if st.prov_pottery_pat >= 0i16 { n_add += 1 }
+        if st.sign_front_len > 0u8 { n_add += 1 }
+        if st.sign_back_len > 0u8 { n_add += 1 }
+        if st.waxed { n_add += 1 }
+        if st.cushion_color >= 0i8 { n_add += 1 }
+        crimson.proto.push_varint(mut out, n_add)
+        crimson.proto.push_varint(mut out, 0) // removed_count
+
+        if st.custom_data_len > 0u8 {
+            crimson.proto.push_varint(mut out, 0) // minecraft:custom_data (nameless CompoundTag)
+            let (ck, cv) = split_kv_str(crimson.survival.ItemStack.custom_data_str(st), "data")
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            crimson.nbt.put_string(mut out, ck, cv)
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.max_stack_size > 0u8 {
+            crimson.proto.push_varint(mut out, 1) // minecraft:max_stack_size
+            crimson.proto.push_varint(mut out, st.max_stack_size.to_i32())
+        }
+        if st.max_damage > 0 {
+            crimson.proto.push_varint(mut out, 2) // minecraft:max_damage
+            crimson.proto.push_varint(mut out, st.max_damage)
+        }
+        if st.damage > 0 {
+            crimson.proto.push_varint(mut out, 3) // minecraft:damage
+            crimson.proto.push_varint(mut out, st.damage)
+        }
+        if st.unbreakable {
+            crimson.proto.push_varint(mut out, 4) // minecraft:unbreakable (Unit = 0 bytes)
+        }
+        if st.use_eff_speed_x100 >= 0i16 {
+            crimson.proto.push_varint(mut out, 5) // minecraft:use_effects (UseEffects)
+            crimson.proto.push_bool(mut out, (st.use_eff_flags & 1u8) != 0u8)
+            crimson.proto.push_bool(mut out, (st.use_eff_flags & 2u8) != 0u8)
+            crimson.proto.push_f32_be(mut out, st.use_eff_speed_x100.to_f32() / 100.0f32)
+        }
+        if st.name_len > 0u8 {
+            crimson.proto.push_varint(mut out, 6) // minecraft:custom_name (NBT TAG_STRING)
+            out.push_byte(crimson.nbt.TAG_STRING)
+            let nl = st.name_len.to_u64()
+            crimson.proto.push_i16_be(mut out, st.name_len.to_i16())
+            for ni in 0..nl { if ni < 32u64 { out.push_byte(st.name_buf[ni]) } }
+        }
+        if st.min_atk_chg_x100 >= 0i16 {
+            crimson.proto.push_varint(mut out, 7) // minecraft:minimum_attack_charge
+            crimson.proto.push_f32_be(mut out, st.min_atk_chg_x100.to_f32() / 100.0f32)
+        }
+        if st.damage_type_id >= 0i16 {
+            crimson.proto.push_varint(mut out, 8) // minecraft:damage_type (Holder<DamageType> 0-based)
+            crimson.proto.push_varint(mut out, st.damage_type_id.to_i32())
+        }
+        if st.item_name_len > 0u8 {
+            crimson.proto.push_varint(mut out, 9) // minecraft:item_name (NBT TAG_STRING)
+            out.push_byte(crimson.nbt.TAG_STRING)
+            let inl = st.item_name_len.to_u64()
+            crimson.proto.push_i16_be(mut out, st.item_name_len.to_i16())
+            for ni in 0..inl { if ni < 24u64 { out.push_byte(st.item_name_buf[ni]) } }
+        }
+        if st.item_model_len > 0u8 {
+            crimson.proto.push_varint(mut out, 10) // minecraft:item_model (Identifier)
+            crimson.proto.push_str(mut out, crimson.survival.ItemStack.item_model_str(st))
+        }
+        if st.lore_len > 0u8 {
+            crimson.proto.push_varint(mut out, 11) // minecraft:lore (List<TextComponent>, up to 4)
+            let lc = crimson.survival.ItemStack.lore_count(st)
+            crimson.proto.push_varint(mut out, lc.to_i32())
+            for li in 0..lc.to_u64() {
+                push_nbt_text(mut out, crimson.survival.ItemStack.lore_line(st, li.to_u8()))
+            }
+        }
+        if st.rarity >= 0i8 {
+            crimson.proto.push_varint(mut out, 12) // minecraft:rarity
+            crimson.proto.push_varint(mut out, st.rarity.to_i32())
+        }
+        if st.ench_count > 0u8 {
+            let cid_e = if st.is_stored_ench || st.item_id == 1420 { 46 } else { 13 }
+            crimson.proto.push_varint(mut out, cid_e)
+            let ec = if st.ench_count > 6u8 { 6u64 } else { st.ench_count.to_u64() }
+            crimson.proto.push_varint(mut out, ec.to_i32())
+            for ei in 0..ec {
+                crimson.proto.push_varint(mut out, st.ench_ids[ei].to_i32())
+                crimson.proto.push_varint(mut out, st.ench_lvls[ei].to_i32())
+            }
+        }
+        if st.can_place_block_id >= 0i16 {
+            crimson.proto.push_varint(mut out, 14) // minecraft:can_place_on (AdventureModePredicate, up to 4)
+            let cpc = crimson.survival.ItemStack.can_place_count(st)
+            crimson.proto.push_varint(mut out, cpc.to_i32())
+            for pi in 0..cpc.to_u64() {
+                push_block_predicate_entry(mut out, crimson.survival.ItemStack.can_place_at(st, pi.to_u8()))
+            }
+        }
+        if st.can_break_block_id >= 0i16 {
+            crimson.proto.push_varint(mut out, 15) // minecraft:can_break (AdventureModePredicate, up to 4)
+            let cbc = crimson.survival.ItemStack.can_break_count(st)
+            crimson.proto.push_varint(mut out, cbc.to_i32())
+            for bi in 0..cbc.to_u64() {
+                push_block_predicate_entry(mut out, crimson.survival.ItemStack.can_break_at(st, bi.to_u8()))
+            }
+        }
+        if st.attr_id >= 0i8 {
+            crimson.proto.push_varint(mut out, 16) // minecraft:attribute_modifiers (List<Entry>, up to 4)
+            let ac = crimson.survival.ItemStack.attr_count(st)
+            crimson.proto.push_varint(mut out, ac.to_i32())
+            for ai in 0..ac.to_u64() {
+                let (aid, aamt, aop, aslot) = crimson.survival.ItemStack.attr_at(st, ai.to_u8())
+                crimson.proto.push_varint(mut out, aid.to_i32()) // Attribute.STREAM_CODEC (holderRegistry 0-based)
+                let mid = if ai == 0u64 { "crimson:mod" } else { "crimson:mod_$ai" }
+                crimson.proto.push_str(mut out, mid)
+                crimson.proto.push_f64_be(mut out, aamt.to_f64() / 100.0)
+                crimson.proto.push_varint(mut out, aop.to_i32())   // Operation 0..2
+                crimson.proto.push_varint(mut out, aslot.to_i32()) // EquipmentSlotGroup 0..10
+                crimson.proto.push_varint(mut out, 0)              // Display.Type.DEFAULT (0 bytes)
+            }
+        }
+        if st.custom_model_data != 0 {
+            crimson.proto.push_varint(mut out, 17) // minecraft:custom_model_data
+            crimson.proto.push_varint(mut out, 1)
+            crimson.proto.push_f32_be(mut out, st.custom_model_data.to_f32())
+            crimson.proto.push_varint(mut out, 0)
+            crimson.proto.push_varint(mut out, 0)
+            crimson.proto.push_varint(mut out, 0)
+        }
+        if st.hide_tooltip {
+            crimson.proto.push_varint(mut out, 18) // minecraft:tooltip_display (MC 26.4.1: bool, bool, list<cid>)
+            crimson.proto.push_bool(mut out, true)
+            crimson.proto.push_bool(mut out, false)
+            crimson.proto.push_varint(mut out, 0)
+        }
+        if st.repair_cost > 0 {
+            crimson.proto.push_varint(mut out, 19) // minecraft:repair_cost
+            crimson.proto.push_varint(mut out, st.repair_cost)
+        }
+        if st.creative_slot_lock {
+            crimson.proto.push_varint(mut out, 20) // minecraft:creative_slot_lock (Unit)
+        }
+        if st.glint_override >= 0i8 {
+            crimson.proto.push_varint(mut out, 21) // minecraft:enchantment_glint_override
+            crimson.proto.push_bool(mut out, st.glint_override != 0i8)
+        }
+        if st.intangible_proj {
+            crimson.proto.push_varint(mut out, 22) // minecraft:intangible_projectile (fromCodecWithRegistries(Unit.CODEC) = empty CompoundTag)
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.food_nutrition >= 0i8 {
+            crimson.proto.push_varint(mut out, 23) // minecraft:food
+            crimson.proto.push_varint(mut out, st.food_nutrition.to_i32())
+            crimson.proto.push_f32_be(mut out, st.food_sat_x10.to_f32() / 10.0f32)
+            crimson.proto.push_bool(mut out, st.food_always_eat)
+        }
+        if st.consume_ds > 0u16 {
+            crimson.proto.push_varint(mut out, 24) // minecraft:consumable
+            crimson.proto.push_f32_be(mut out, st.consume_ds.to_f32() / 10.0f32)
+            crimson.proto.push_varint(mut out, st.consume_anim.to_i32())
+            crimson.proto.push_bool(mut out, false) // Optional<Holder<SoundEvent>> absent
+            crimson.proto.push_bool(mut out, st.consume_particles)
+            crimson.proto.push_varint(mut out, 0)   // List<ConsumeEffect> len 0
+        }
+        if st.use_rem_item_id > 0i16 {
+            crimson.proto.push_varint(mut out, 25) // minecraft:use_remainder (ItemStackTemplate)
+            crimson.proto.push_varint(mut out, st.use_rem_item_id.to_i32())
+            crimson.proto.push_varint(mut out, if st.use_rem_cnt > 0u8 { st.use_rem_cnt.to_i32() } else { 1 })
+            crimson.proto.push_varint(mut out, 0)
+            crimson.proto.push_varint(mut out, 0)
+        }
+        if st.cooldown_ds > 0u16 {
+            crimson.proto.push_varint(mut out, 26) // minecraft:use_cooldown
+            crimson.proto.push_f32_be(mut out, st.cooldown_ds.to_f32() / 10.0f32)
+            crimson.proto.push_bool(mut out, false) // no custom group
+        }
+        if st.dmg_resist_id >= 0i16 {
+            crimson.proto.push_varint(mut out, 27) // minecraft:damage_resistant (HolderSet<DamageType>)
+            crimson.proto.push_varint(mut out, 2)
+            crimson.proto.push_varint(mut out, st.dmg_resist_id.to_i32())
+        }
+        if st.tool_speed_x10 > 0u16 {
+            crimson.proto.push_varint(mut out, 28) // minecraft:tool
+            crimson.proto.push_varint(mut out, 0)  // List<Tool.Rule> len 0
+            crimson.proto.push_f32_be(mut out, st.tool_speed_x10.to_f32() / 10.0f32)
+            crimson.proto.push_varint(mut out, st.tool_dmg_per_blk.to_i32())
+            crimson.proto.push_bool(mut out, st.tool_creative_break)
+        }
+        if has_weapon {
+            crimson.proto.push_varint(mut out, 29) // minecraft:weapon
+            crimson.proto.push_varint(mut out, st.weapon_dmg.to_i32())
+            crimson.proto.push_f32_be(mut out, st.weapon_dis_blk_ds.to_f32() / 10.0f32)
+        }
+        if st.atk_range_max_x10 >= 0i16 {
+            crimson.proto.push_varint(mut out, 30) // minecraft:attack_range (AttackRange: 6x f32)
+            let min_r = st.atk_range_min_x10.to_f32() / 10.0f32
+            crimson.proto.push_f32_be(mut out, min_r)
+            crimson.proto.push_f32_be(mut out, st.atk_range_max_x10.to_f32() / 10.0f32)
+            crimson.proto.push_f32_be(mut out, min_r)
+            crimson.proto.push_f32_be(mut out, st.atk_range_cre_max_x10.to_f32() / 10.0f32)
+            crimson.proto.push_f32_be(mut out, st.atk_range_margin_x100.to_f32() / 100.0f32)
+            crimson.proto.push_f32_be(mut out, st.atk_range_mob_x100.to_f32() / 100.0f32)
+        }
+        if st.enchantable > 0u8 {
+            crimson.proto.push_varint(mut out, 31) // minecraft:enchantable
+            crimson.proto.push_varint(mut out, st.enchantable.to_i32())
+        }
+        if st.equip_slot >= 0i8 {
+            crimson.proto.push_varint(mut out, 32) // minecraft:equippable (Function11)
+            crimson.proto.push_varint(mut out, st.equip_slot.to_i32())
+            crimson.proto.push_bool(mut out, false) // Optional<Holder<SoundEvent>> equip_sound
+            crimson.proto.push_bool(mut out, false) // Optional<ResourceKey<EquipmentAsset>> asset_id
+            crimson.proto.push_bool(mut out, false) // Optional<Identifier> camera_overlay
+            crimson.proto.push_bool(mut out, false) // Optional<HolderSet<EntityType>> allowed_entities
+            crimson.proto.push_bool(mut out, (st.equip_flags & 1u8) != 0u8)  // dispensable
+            crimson.proto.push_bool(mut out, (st.equip_flags & 2u8) != 0u8)  // swappable
+            crimson.proto.push_bool(mut out, (st.equip_flags & 4u8) != 0u8)  // damage_on_hurt
+            crimson.proto.push_bool(mut out, (st.equip_flags & 8u8) != 0u8)  // equip_on_interact
+            crimson.proto.push_bool(mut out, (st.equip_flags & 16u8) != 0u8) // can_be_sheared
+            crimson.proto.push_bool(mut out, false) // Optional<Holder<SoundEvent>> shearing_sound
+        }
+        if st.repairable_item_id >= 0i16 {
+            crimson.proto.push_varint(mut out, 33) // minecraft:repairable (HolderSet<Item>)
+            crimson.proto.push_varint(mut out, 2)
+            crimson.proto.push_varint(mut out, st.repairable_item_id.to_i32())
+        }
+        if st.glider {
+            crimson.proto.push_varint(mut out, 34) // minecraft:glider (Unit)
+        }
+        if st.tooltip_style_len > 0u8 {
+            crimson.proto.push_varint(mut out, 35) // minecraft:tooltip_style (Identifier)
+            crimson.proto.push_str(mut out, crimson.survival.ItemStack.tooltip_style_str(st))
+        }
+        if st.death_prot {
+            crimson.proto.push_varint(mut out, 36) // minecraft:death_protection (List<ConsumeEffect>)
+            crimson.proto.push_varint(mut out, 1)
+            crimson.proto.push_varint(mut out, 2)  // minecraft:clear_all_effects (protocol_id=2, 0-byte payload)
+        }
+        if st.blocks_atk_delay_ds >= 0i16 {
+            crimson.proto.push_varint(mut out, 37) // minecraft:blocks_attacks (Function7)
+            crimson.proto.push_f32_be(mut out, st.blocks_atk_delay_ds.to_f32() / 10.0f32)
+            crimson.proto.push_f32_be(mut out, st.blocks_atk_dis_scale_x10.to_f32() / 10.0f32)
+            crimson.proto.push_varint(mut out, 1)
+            crimson.proto.push_f32_be(mut out, 90.0f32)
+            crimson.proto.push_bool(mut out, false)
+            crimson.proto.push_f32_be(mut out, 0.0f32)
+            crimson.proto.push_f32_be(mut out, 1.0f32)
+            crimson.proto.push_f32_be(mut out, 3.0f32)
+            crimson.proto.push_f32_be(mut out, 1.0f32)
+            crimson.proto.push_f32_be(mut out, 1.0f32)
+            crimson.proto.push_bool(mut out, false)
+            crimson.proto.push_bool(mut out, false)
+            crimson.proto.push_bool(mut out, false)
+        }
+        if has_pierce {
+            crimson.proto.push_varint(mut out, 38) // minecraft:piercing_weapon (PiercingWeapon)
+            crimson.proto.push_bool(mut out, (st.pierce_flags & 1u8) != 0u8)
+            crimson.proto.push_bool(mut out, (st.pierce_flags & 2u8) != 0u8)
+            if st.pierce_sound_id >= 0i16 {
+                crimson.proto.push_bool(mut out, true)
+                crimson.proto.push_varint(mut out, st.pierce_sound_id.to_i32() + 1) // Holder<SoundEvent> 1-based
+            } else {
+                crimson.proto.push_bool(mut out, false)
+            }
+            if st.pierce_hit_sound_id >= 0i16 {
+                crimson.proto.push_bool(mut out, true)
+                crimson.proto.push_varint(mut out, st.pierce_hit_sound_id.to_i32() + 1)
+            } else {
+                crimson.proto.push_bool(mut out, false)
+            }
+        }
+        if st.kinetic_delay >= 0i16 {
+            crimson.proto.push_varint(mut out, 39) // minecraft:kinetic_weapon (KineticWeapon)
+            crimson.proto.push_varint(mut out, st.kinetic_cooldown.to_i32())
+            crimson.proto.push_varint(mut out, st.kinetic_delay.to_i32())
+            crimson.proto.push_bool(mut out, false) // dismountConditions
+            crimson.proto.push_bool(mut out, false) // knockbackConditions
+            if st.kinetic_cond_dur >= 0i16 {
+                crimson.proto.push_bool(mut out, true)
+                crimson.proto.push_varint(mut out, st.kinetic_cond_dur.to_i32())
+                crimson.proto.push_f32_be(mut out, 0.0f32)
+                crimson.proto.push_f32_be(mut out, 0.0f32)
+            } else {
+                crimson.proto.push_bool(mut out, false)
+            }
+            crimson.proto.push_f32_be(mut out, st.kinetic_fwd_x100.to_f32() / 100.0f32)
+            crimson.proto.push_f32_be(mut out, st.kinetic_dmg_mult_x100.to_f32() / 100.0f32)
+            crimson.proto.push_bool(mut out, false) // sound
+            crimson.proto.push_bool(mut out, false) // hitSound
+        }
+        if st.atk_anim_type >= 0i8 {
+            crimson.proto.push_varint(mut out, 40) // minecraft:attack_animation (SwingAnimation)
+            crimson.proto.push_varint(mut out, st.atk_anim_type.to_i32())
+            crimson.proto.push_varint(mut out, st.atk_anim_dur.to_i32())
+        }
+        if st.int_anim_type >= 0i8 {
+            crimson.proto.push_varint(mut out, 41) // minecraft:interact_animation (SwingAnimation)
+            crimson.proto.push_varint(mut out, st.int_anim_type.to_i32())
+            crimson.proto.push_varint(mut out, st.int_anim_dur.to_i32())
+        }
+        if st.extra_trade_cost > 0i16 {
+            crimson.proto.push_varint(mut out, 42) // minecraft:additional_trade_cost
+            crimson.proto.push_varint(mut out, st.extra_trade_cost.to_i32())
+        }
+        if st.block_transformer_id >= 0i16 {
+            crimson.proto.push_varint(mut out, 43) // minecraft:block_transformer (Holder<BlockTransformer> 0-based)
+            crimson.proto.push_varint(mut out, st.block_transformer_id.to_i32())
+        }
+        if st.villager_food_nutr >= 0i16 {
+            crimson.proto.push_varint(mut out, 44) // minecraft:villager_food (VillagerFood)
+            crimson.proto.push_varint(mut out, st.villager_food_nutr.to_i32())
+        }
+        if st.dispense_beh_len > 0u8 {
+            crimson.proto.push_varint(mut out, 45) // minecraft:dispense_behavior (fromCodecWithRegistries: NBT TAG_STRING)
+            out.push_byte(crimson.nbt.TAG_STRING)
+            crimson.nbt.push_nbt_str(mut out, crimson.survival.ItemStack.dispense_beh_str(st))
+        }
+        if st.dye_color >= 0i8 {
+            crimson.proto.push_varint(mut out, 47) // minecraft:dye (DyeColor)
+            crimson.proto.push_varint(mut out, st.dye_color.to_i32())
+        }
+        if st.dyed_color >= 0 {
+            crimson.proto.push_varint(mut out, 48) // minecraft:dyed_color (RGB i32_be)
+            crimson.proto.push_i32_be(mut out, st.dyed_color)
+        }
+        if st.map_id >= 0 {
+            crimson.proto.push_varint(mut out, 49) // minecraft:map_id
+            crimson.proto.push_varint(mut out, st.map_id)
+        }
+        if st.map_dec_len > 0u8 {
+            crimson.proto.push_varint(mut out, 50) // minecraft:map_decorations (fromCodecWithRegistries: NBT Compound)
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            crimson.nbt.begin_compound(mut out, "pin")
+            crimson.nbt.put_string(mut out, "type", crimson.survival.ItemStack.map_dec_str(st))
+            crimson.nbt.put_double(mut out, "x", st.map_dec_x.to_f64())
+            crimson.nbt.put_double(mut out, "z", st.map_dec_z.to_f64())
+            crimson.nbt.put_float(mut out, "rotation", st.map_dec_rot.to_f32())
+            crimson.nbt.end_compound(mut out)
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.map_post_proc >= 0i8 {
+            crimson.proto.push_varint(mut out, 51) // minecraft:map_post_processing
+            crimson.proto.push_varint(mut out, st.map_post_proc.to_i32())
+        }
+        if st.charged_item_id > 0i16 {
+            crimson.proto.push_varint(mut out, 52) // minecraft:charged_projectiles (List<ItemStackTemplate>)
+            crimson.proto.push_varint(mut out, 1)
+            crimson.proto.push_varint(mut out, st.charged_item_id.to_i32())
+            crimson.proto.push_varint(mut out, 1)
+            crimson.proto.push_varint(mut out, 0)
+            crimson.proto.push_varint(mut out, 0)
+        }
+        let bcnt_w = crimson.survival.ItemStack.bundle_count(st)
+        if use_nested_b {
+            let bitems = pool[np_idx]
+            crimson.proto.push_varint(mut out, 53) // minecraft:bundle_contents (full 123-comp ItemStackTemplate!)
+            crimson.proto.push_varint(mut out, bitems.len().to_i32())
+            for bi_w in 0u64..bitems.len() {
+                push_item_template(mut out, bitems[bi_w], pool, is_b, depth + 1)
+            }
+        } else if bcnt_w > 0u8 {
+            crimson.proto.push_varint(mut out, 53) // minecraft:bundle_contents (List<ItemStackTemplate>, up to 16 stacks!)
+            crimson.proto.push_varint(mut out, bcnt_w.to_i32())
+            for bi_w in 0u8..bcnt_w {
+                let (b_id_w, b_c_w) = crimson.survival.ItemStack.bundle_entry_at(st, bi_w)
+                crimson.proto.push_varint(mut out, b_id_w.to_i32())
+                crimson.proto.push_varint(mut out, b_c_w.to_i32())
+                crimson.proto.push_varint(mut out, 0)
+                crimson.proto.push_varint(mut out, 0)
+            }
+        }
+        if has_potion {
+            crimson.proto.push_varint(mut out, 54) // minecraft:potion_contents (up to 4 custom effects)
+            if st.potion_id >= 0i16 {
+                crimson.proto.push_bool(mut out, true)
+                crimson.proto.push_varint(mut out, st.potion_id.to_i32())
+            } else {
+                crimson.proto.push_bool(mut out, false)
+            }
+            if st.pot_custom_color >= 0 {
+                crimson.proto.push_bool(mut out, true)
+                crimson.proto.push_i32_be(mut out, st.pot_custom_color)
+            } else {
+                crimson.proto.push_bool(mut out, false)
+            }
+            let pec = crimson.survival.ItemStack.potion_effect_count(st)
+            crimson.proto.push_varint(mut out, pec.to_i32())
+            for pei in 0..pec.to_u64() {
+                let (eid_e, amp_e, dur_e) = crimson.survival.ItemStack.potion_effect_at(st, pei.to_u8())
+                crimson.proto.push_varint(mut out, eid_e.to_i32()) // MobEffect.STREAM_CODEC (holderRegistry 0-based)
+                crimson.proto.push_varint(mut out, amp_e.to_i32())
+                crimson.proto.push_varint(mut out, dur_e.to_i32())
+                crimson.proto.push_bool(mut out, false) // ambient
+                crimson.proto.push_bool(mut out, true)  // show_particles
+                crimson.proto.push_bool(mut out, true)  // show_icon
+                crimson.proto.push_bool(mut out, false) // Opt<Details> hidden_effect
+            }
+            crimson.proto.push_bool(mut out, false) // Opt<String> custom_name
+        }
+        if st.pot_dur_scale_x100 > 0i16 {
+            crimson.proto.push_varint(mut out, 55) // minecraft:potion_duration_scale
+            crimson.proto.push_f32_be(mut out, st.pot_dur_scale_x100.to_f32() / 100.0f32)
+        }
+        if st.stew_eff_id >= 0i8 {
+            crimson.proto.push_varint(mut out, 56) // minecraft:suspicious_stew_effects
+            crimson.proto.push_varint(mut out, 1)
+            crimson.proto.push_varint(mut out, st.stew_eff_id.to_i32())
+            crimson.proto.push_varint(mut out, if st.stew_eff_ticks > 0i16 { st.stew_eff_ticks.to_i32() } else { 160 })
+        }
+        if st.book_len > 0u8 {
+            let bstr = crimson.survival.ItemStack.book_str(st)
+            if st.book_signed {
+                crimson.proto.push_varint(mut out, 58) // minecraft:written_book_content
+                crimson.proto.push_str(mut out, if st.name_len > 0u8 { crimson.survival.ItemStack.name_str(st) } else { "Book" })
+                crimson.proto.push_bool(mut out, false) // no filtered title
+                crimson.proto.push_str(mut out, "Crimson")
+                crimson.proto.push_varint(mut out, 0) // generation
+                crimson.proto.push_varint(mut out, 1) // 1 page
+                push_nbt_text(mut out, bstr)
+                crimson.proto.push_bool(mut out, false) // no filtered page
+                crimson.proto.push_bool(mut out, true)  // resolved
+            } else {
+                crimson.proto.push_varint(mut out, 57) // minecraft:writable_book_content
+                crimson.proto.push_varint(mut out, 1)
+                crimson.proto.push_str(mut out, bstr)
+                crimson.proto.push_bool(mut out, false)
+            }
+        }
+        if has_trim {
+            crimson.proto.push_varint(mut out, 59) // minecraft:trim
+            crimson.proto.push_varint(mut out, st.trim_material.to_i32())
+            crimson.proto.push_varint(mut out, st.trim_pattern.to_i32())
+        }
+        if st.debug_stick_len > 0u8 {
+            crimson.proto.push_varint(mut out, 60) // minecraft:debug_stick_state (fromCodecWithRegistries: NBT Compound)
+            let (dk, dv) = split_kv_str(crimson.survival.ItemStack.debug_stick_str(st), "minecraft:oak_log")
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            crimson.nbt.put_string(mut out, dk, dv)
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.ent_data_type >= 0i16 {
+            crimson.proto.push_varint(mut out, 61) // minecraft:entity_data (TypedEntityData<EntityType>)
+            crimson.proto.push_varint(mut out, st.ent_data_type.to_i32())
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.bucket_ent_var >= 0 {
+            crimson.proto.push_varint(mut out, 62) // minecraft:bucket_entity_data (CustomData CompoundTag)
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            crimson.nbt.put_int(mut out, "BucketVariantTag", st.bucket_ent_var)
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.be_data_type >= 0i16 {
+            crimson.proto.push_varint(mut out, 63) // minecraft:block_entity_data (TypedEntityData<BlockEntityType>)
+            crimson.proto.push_varint(mut out, st.be_data_type.to_i32())
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.instrument_id > 0u8 {
+            crimson.proto.push_varint(mut out, 64) // minecraft:instrument
+            crimson.proto.push_varint(mut out, st.instrument_id.to_i32())
+        }
+        if st.prov_trim_mat > 0u8 {
+            crimson.proto.push_varint(mut out, 65) // minecraft:provides_trim_material (Holder<TrimMaterial> 1-based!)
+            crimson.proto.push_varint(mut out, st.prov_trim_mat.to_i32())
+        }
+        if st.ominous_amp >= 0i8 {
+            crimson.proto.push_varint(mut out, 66) // minecraft:ominous_bottle_amplifier
+            crimson.proto.push_varint(mut out, st.ominous_amp.to_i32())
+        }
+        if st.jukebox_song > 0u8 {
+            crimson.proto.push_varint(mut out, 67) // minecraft:jukebox_playable (Holder<JukeboxSong>)
+            crimson.proto.push_varint(mut out, st.jukebox_song.to_i32())
+        }
+        if st.prov_banner_pat >= 0i16 {
+            crimson.proto.push_varint(mut out, 68) // minecraft:provides_banner_patterns (HolderSet<BannerPattern>)
+            crimson.proto.push_varint(mut out, 2)
+            crimson.proto.push_varint(mut out, st.prov_banner_pat.to_i32())
+        }
+        if st.recipe_len > 0u8 {
+            crimson.proto.push_varint(mut out, 69) // minecraft:recipes (nameless NBT List<String>, up to 4)
+            let rc = crimson.survival.ItemStack.recipe_count(st)
+            out.push_byte(crimson.nbt.TAG_LIST)
+            out.push_byte(crimson.nbt.TAG_STRING)
+            crimson.proto.push_i32_be(mut out, rc.to_i32())
+            for ri in 0..rc.to_u64() {
+                crimson.nbt.push_nbt_str(mut out, crimson.survival.ItemStack.recipe_at(st, ri.to_u8()))
+            }
+        }
+        if st.has_lodestone {
+            crimson.proto.push_varint(mut out, 70) // minecraft:lodestone_tracker
+            crimson.proto.push_bool(mut out, true)
+            let dstr = if st.lode_dim == 1i8 { "minecraft:the_nether" } else if st.lode_dim == 2i8 { "minecraft:the_end" } else { "minecraft:overworld" }
+            crimson.proto.push_str(mut out, dstr)
+            crimson.proto.push_block_pos(mut out, st.lode_x, st.lode_y.to_i32(), st.lode_z)
+            crimson.proto.push_bool(mut out, true)
+        }
+        if st.fw_exp_shape >= 0i8 {
+            crimson.proto.push_varint(mut out, 71) // minecraft:firework_explosion
+            crimson.proto.push_varint(mut out, st.fw_exp_shape.to_i32())
+            crimson.proto.push_varint(mut out, 1)
+            crimson.proto.push_i32_be(mut out, st.fw_exp_color)
+            crimson.proto.push_varint(mut out, 0)
+            crimson.proto.push_bool(mut out, true)
+            crimson.proto.push_bool(mut out, true)
+        }
+        if has_fireworks {
+            crimson.proto.push_varint(mut out, 72) // minecraft:fireworks (flight_duration + up to 4 explosions)
+            crimson.proto.push_varint(mut out, if st.firework_flight > 0u8 { st.firework_flight.to_i32() } else { 1 })
+            let fc = if st.fw_exps_cnt > 4u8 { 4u64 } else { st.fw_exps_cnt.to_u64() }
+            crimson.proto.push_varint(mut out, fc.to_i32())
+            for fi in 0..fc {
+                crimson.proto.push_varint(mut out, st.fw_exps_shape[fi].to_i32())
+                crimson.proto.push_varint(mut out, 1)
+                crimson.proto.push_i32_be(mut out, st.fw_exps_color[fi])
+                crimson.proto.push_varint(mut out, 0)
+                crimson.proto.push_bool(mut out, (st.fw_exps_flags[fi] & 1u8) != 0u8)
+                crimson.proto.push_bool(mut out, (st.fw_exps_flags[fi] & 2u8) != 0u8)
+            }
+        }
+        if st.profile_len > 0u8 {
+            crimson.proto.push_varint(mut out, 73) // minecraft:profile (ResolvableProfile)
+            crimson.proto.push_bool(mut out, false) // Either.right = Partial
+            crimson.proto.push_bool(mut out, true)  // Opt<String> name present
+            crimson.proto.push_str(mut out, crimson.survival.ItemStack.profile_str(st))
+            crimson.proto.push_bool(mut out, false) // Opt<UUID> absent
+            crimson.proto.push_varint(mut out, 0)   // PropertyMap len 0
+            crimson.proto.push_bool(mut out, false)
+            crimson.proto.push_bool(mut out, false)
+            crimson.proto.push_bool(mut out, false)
+            crimson.proto.push_bool(mut out, false)
+        }
+        if st.nb_sound_len > 0u8 {
+            crimson.proto.push_varint(mut out, 74) // minecraft:note_block_sound (Identifier)
+            crimson.proto.push_str(mut out, crimson.survival.ItemStack.nb_sound_str(st))
+        }
+        if st.banner_pattern > 0u8 {
+            crimson.proto.push_varint(mut out, 75) // minecraft:banner_patterns (up to 4 layers)
+            let bpc = crimson.survival.ItemStack.banner_pattern_count(st)
+            crimson.proto.push_varint(mut out, bpc.to_i32())
+            for bi in 0..bpc.to_u64() {
+                let (bp, bcol) = crimson.survival.ItemStack.banner_pattern_at(st, bi.to_u8())
+                crimson.proto.push_varint(mut out, bp.to_i32())
+                crimson.proto.push_varint(mut out, bcol.to_i32())
+            }
+        }
+        if st.base_color >= 0i8 {
+            crimson.proto.push_varint(mut out, 76) // minecraft:base_color
+            crimson.proto.push_varint(mut out, st.base_color.to_i32())
+        }
+        if has_pot_sherds {
+            crimson.proto.push_varint(mut out, 77) // minecraft:pot_decorations (4x Opt<ItemStackTemplate>)
+            for pi in 0..4u64 {
+                if st.pot_sherds[pi] > 0i16 {
+                    crimson.proto.push_bool(mut out, true)
+                    crimson.proto.push_varint(mut out, st.pot_sherds[pi].to_i32())
+                    crimson.proto.push_varint(mut out, 1)
+                    crimson.proto.push_varint(mut out, 0)
+                    crimson.proto.push_varint(mut out, 0)
+                } else {
+                    crimson.proto.push_bool(mut out, false)
+                }
+            }
+        }
+        let clast_w = crimson.survival.ItemStack.cont_last_non_empty(st)
+        if use_nested_c && nested_clast >= 0 {
+            let citems = pool[np_idx]
+            crimson.proto.push_varint(mut out, 78) // minecraft:container (full 123-comp Optional<ItemStackTemplate>!)
+            crimson.proto.push_varint(mut out, nested_clast + 1)
+            for csi in 0..=(nested_clast) {
+                let csu = csi.to_u64()
+                if csu < citems.len() && !citems[csu].is_empty() {
+                    crimson.proto.push_bool(mut out, true)
+                    push_item_template(mut out, citems[csu], pool, is_b, depth + 1)
+                } else {
+                    crimson.proto.push_bool(mut out, false)
+                }
+            }
+        } else if clast_w >= 0 {
+            crimson.proto.push_varint(mut out, 78) // minecraft:container (List<Optional<ItemStackTemplate>>, up to 27 slots!)
+            crimson.proto.push_varint(mut out, clast_w + 1)
+            for csi in 0..=(clast_w) {
+                let (cs_id, cs_cnt) = crimson.survival.ItemStack.cont_get_slot(st, csi.to_u8())
+                if cs_id > 0i16 && cs_cnt > 0u8 {
+                    crimson.proto.push_bool(mut out, true)
+                    crimson.proto.push_varint(mut out, cs_id.to_i32())
+                    crimson.proto.push_varint(mut out, cs_cnt.to_i32())
+                    crimson.proto.push_varint(mut out, 0)
+                    crimson.proto.push_varint(mut out, 0)
+                } else {
+                    crimson.proto.push_bool(mut out, false)
+                }
+            }
+        }
+        if st.bstate_len > 0u8 {
+            crimson.proto.push_varint(mut out, 79) // minecraft:block_state (Map<String, String>)
+            let (bk, bv) = split_kv_str(crimson.survival.ItemStack.block_state_str(st), "level")
+            crimson.proto.push_varint(mut out, 1)
+            crimson.proto.push_str(mut out, bk)
+            crimson.proto.push_str(mut out, bv)
+        }
+        if st.bees_count > 0u8 {
+            crimson.proto.push_varint(mut out, 80) // minecraft:bees (List<Occupant>, up to 4)
+            let bc = if st.bees_count > 4u8 { 4u64 } else { st.bees_count.to_u64() }
+            crimson.proto.push_varint(mut out, bc.to_i32())
+            for bi in 0..bc {
+                let mt = if st.bees_min_arr[bi] > 0i16 {
+                    st.bees_min_arr[bi].to_i32()
+                } else if st.bees_min_ticks > 0i16 {
+                    st.bees_min_ticks.to_i32()
+                } else { 600 }
+                crimson.proto.push_varint(mut out, 11) // TypedEntityData: minecraft:bee (EntityType 11)
+                out.push_byte(crimson.nbt.TAG_COMPOUND)
+                out.push_byte(crimson.nbt.TAG_END)
+                crimson.proto.push_varint(mut out, st.bees_ticks[bi].to_i32()) // ticks_in_hive
+                crimson.proto.push_varint(mut out, mt)                         // min_ticks_in_hive
+            }
+        }
+        if st.sulfur_item_id > 0i16 {
+            crimson.proto.push_varint(mut out, 81) // minecraft:sulfur_cube_content (ItemStackTemplate)
+            crimson.proto.push_varint(mut out, st.sulfur_item_id.to_i32())
+            crimson.proto.push_varint(mut out, if st.sulfur_item_cnt > 0u8 { st.sulfur_item_cnt.to_i32() } else { 1 })
+            crimson.proto.push_varint(mut out, 0)
+            crimson.proto.push_varint(mut out, 0)
+        }
+        if st.lock_len > 0u8 {
+            crimson.proto.push_varint(mut out, 82) // minecraft:lock (fromCodecWithRegistries: ItemPredicate NBT Compound)
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            crimson.nbt.put_string(mut out, "items", crimson.survival.ItemStack.lock_str(st))
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.loot_table_len > 0u8 {
+            crimson.proto.push_varint(mut out, 83) // minecraft:container_loot (fromCodecWithRegistries: SeededContainerLoot NBT Compound)
+            out.push_byte(crimson.nbt.TAG_COMPOUND)
+            crimson.nbt.put_string(mut out, "loot_table", crimson.survival.ItemStack.loot_table_str(st))
+            if st.loot_seed != 0i64 {
+                crimson.nbt.put_long(mut out, "seed", st.loot_seed)
+            }
+            out.push_byte(crimson.nbt.TAG_END)
+        }
+        if st.break_sound_id >= 0i16 {
+            crimson.proto.push_varint(mut out, 84) // minecraft:break_sound (Holder<SoundEvent> 1-based)
+            crimson.proto.push_varint(mut out, st.break_sound_id.to_i32() + 1)
+        }
+        if st.compost_layers >= 0i16 {
+            crimson.proto.push_varint(mut out, 85) // minecraft:compostable (ResolvableInt: bool true + i32_be!)
+            crimson.proto.push_bool(mut out, true)
+            crimson.proto.push_i32_be(mut out, st.compost_layers.to_i32())
+        }
+        if st.cook_fuel_ticks >= 0i16 {
+            crimson.proto.push_varint(mut out, 86) // minecraft:cooking_fuel (ResolvableInt + ResolvableFloat)
+            crimson.proto.push_bool(mut out, true)
+            crimson.proto.push_i32_be(mut out, st.cook_fuel_ticks.to_i32())
+            crimson.proto.push_bool(mut out, true)
+            crimson.proto.push_f32_be(mut out, st.cook_fuel_speed_x100.to_f32() / 100.0f32)
+        }
+        if st.brew_fuel_uses >= 0i16 {
+            crimson.proto.push_varint(mut out, 87) // minecraft:brewing_fuel (ResolvableInt + ResolvableFloat)
+            crimson.proto.push_bool(mut out, true)
+            crimson.proto.push_i32_be(mut out, st.brew_fuel_uses.to_i32())
+            crimson.proto.push_bool(mut out, true)
+            crimson.proto.push_f32_be(mut out, st.brew_fuel_speed_x100.to_f32() / 100.0f32)
+        }
+        if st.mob_vis_ent_id >= 0i16 {
+            crimson.proto.push_varint(mut out, 88) // minecraft:mob_visibility (HolderSet<EntityType> + f32)
+            crimson.proto.push_varint(mut out, 2)
+            crimson.proto.push_varint(mut out, st.mob_vis_ent_id.to_i32())
+            crimson.proto.push_f32_be(mut out, st.mob_vis_x100.to_f32() / 100.0f32)
+        }
+        if st.variant_comp_id >= 89u8 && st.variant_comp_id <= 117u8 {
+            crimson.proto.push_varint(mut out, st.variant_comp_id.to_i32())
+            // Bytecode-verified: 110 (painting/variant) uses ByteBufCodecs.holder (1-based);
+            // all other 28 variants (15 EnumStreamCodec + 13 holderRegistry) are 0-based VarInt!
+            let v_wire = if st.variant_comp_id == 110u8 { st.variant_val.to_i32() + 1 } else { st.variant_val.to_i32() }
+            crimson.proto.push_varint(mut out, v_wire)
+        }
+        if st.prov_pottery_pat >= 0i16 {
+            crimson.proto.push_varint(mut out, 118) // minecraft:provides_pottery_pattern (Holder<DecoratedPotPattern> 0-based)
+            crimson.proto.push_varint(mut out, st.prov_pottery_pat.to_i32())
+        }
+        if st.sign_front_len > 0u8 {
+            crimson.proto.push_varint(mut out, 119) // minecraft:sign_text_front (SignText)
+            push_sign_text(mut out, crimson.survival.ItemStack.sign_front_str(st), st.sign_front_color, st.sign_front_glow)
+        }
+        if st.sign_back_len > 0u8 {
+            crimson.proto.push_varint(mut out, 120) // minecraft:sign_text_back (SignText)
+            push_sign_text(mut out, crimson.survival.ItemStack.sign_back_str(st), st.sign_back_color, st.sign_back_glow)
+        }
+        if st.waxed {
+            crimson.proto.push_varint(mut out, 121) // minecraft:waxed (Unit)
+        }
+        if st.cushion_color >= 0i8 {
+            crimson.proto.push_varint(mut out, 122) // minecraft:cushion/color
+            crimson.proto.push_varint(mut out, st.cushion_color.to_i32())
+        }
+    }
+}
+
+pub fn push_nbt_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(crimson.nbt.TAG_STRING)
+    crimson.nbt.push_nbt_str(mut out, text)
+}
+
+// ---- Status ----
+
+pub fn write_status_response(mut out: std.bytes.Bytes, mut tx: PacketTx, online: u64, max_players: u64, motd: str) {
+    write_status_response_icon(mut out, mut tx, online, max_players, motd, "")
+}
+
+pub fn write_status_response_icon(mut out: std.bytes.Bytes, mut tx: PacketTx, online: u64, max_players: u64, motd: str, favicon: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 0)
+    let json = if favicon.len() > 0u64 {
+        "{\"version\":{\"name\":\"26.4.1\",\"protocol\":779},\"players\":{\"max\":$max_players,\"online\":$online,\"sample\":[]},\"description\":{\"text\":\"$motd\"},\"favicon\":\"$favicon\"}"
+    } else {
+        "{\"version\":{\"name\":\"26.4.1\",\"protocol\":779},\"players\":{\"max\":$max_players,\"online\":$online,\"sample\":[]},\"description\":{\"text\":\"$motd\"}}"
+    }
+    crimson.proto.push_str(mut tx.body, json)
+    tx.emit(mut out, -1)
+}
+
+pub fn write_pong_response(mut out: std.bytes.Bytes, mut tx: PacketTx, payload: i64) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_i64_be(mut tx.body, payload)
+    tx.emit(mut out, -1)
+}
+
+// ---- Login ----
+
+pub fn write_login_disconnect(mut out: std.bytes.Bytes, mut tx: PacketTx, reason_json: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 0)
+    crimson.proto.push_str(mut tx.body, reason_json)
+    tx.emit(mut out, -1)
+}
+
+pub fn write_login_key(mut out: std.bytes.Bytes, mut tx: PacketTx, salt: i64, server_id: str, spki_der: [u8; 44], should_auth: bool) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_i64_be(mut tx.body, salt)
+    crimson.proto.push_str(mut tx.body, server_id)
+    crimson.proto.push_varint(mut tx.body, 44)
+    for i in 0..44u64 { tx.body.push_byte(spki_der[i]) }
+    tx.body.push_byte(if should_auth { 1u8 } else { 0u8 })
+    tx.emit(mut out, -1)
+}
+
+pub fn write_login_apply_options(mut out: std.bytes.Bytes, mut tx: PacketTx, options: u8) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 6)
+    tx.body.push_byte(options)
+    tx.emit(mut out, -1)
+}
+
+pub fn write_setup_compression(mut out: std.bytes.Bytes, mut tx: PacketTx, threshold: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 3)
+    crimson.proto.push_varint(mut tx.body, threshold)
+    tx.emit(mut out, -1)
+}
+
+priv fn push_profile_props(mut out: std.bytes.Bytes, props: Vec<crimson.auth.ProfileProperty>) {
+    crimson.proto.push_varint(mut out, props.len().to_i32())
+    for i in 0..props.len() {
+        let pr = props[i]
+        crimson.proto.push_str(mut out, pr.name)
+        crimson.proto.push_str(mut out, pr.value)
+        match pr.signature {
+            .Some(sig) => {
+                crimson.proto.push_bool(mut out, true)
+                crimson.proto.push_str(mut out, sig)
+            },
+            .None => crimson.proto.push_bool(mut out, false),
+        }
+    }
+}
+
+pub fn write_login_finished(mut out: std.bytes.Bytes, mut tx: PacketTx, uuid_hi: u64, uuid_lo: u64, name: str, props: Vec<crimson.auth.ProfileProperty>, options: u8) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 2)
+    crimson.proto.push_uuid(mut tx.body, uuid_hi, uuid_lo)
+    crimson.proto.push_str(mut tx.body, name)
+    push_profile_props(mut tx.body, props)
+    crimson.proto.push_uuid(mut tx.body, uuid_hi, uuid_lo)
+    tx.body.push_byte(options)
+    tx.emit(mut out, -1)
+}
+
+// ---- Configuration ----
+
+pub fn write_login_custom_query(mut out: std.bytes.Bytes, mut tx: PacketTx, msg_id: i32, channel: str, data: [u8]) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 4)
+    crimson.proto.push_varint(mut tx.body, msg_id)
+    crimson.proto.push_str(mut tx.body, channel)
+    tx.body.push_bytes(data)
+    tx.emit(mut out, -1)
+}
+
+pub fn write_config_disconnect(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, reason: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 2)
+    push_nbt_text(mut tx.body, reason)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_config_resource_pack_push(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    url: str,
+    sha1: str,
+    forced: bool,
+    prompt: str,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 9)
+    crimson.proto.push_uuid(mut tx.body, uuid_hi, uuid_lo)
+    crimson.proto.push_str(mut tx.body, url)
+    crimson.proto.push_str(mut tx.body, sha1)
+    crimson.proto.push_bool(mut tx.body, forced)
+    if prompt.len() > 0u64 {
+        crimson.proto.push_bool(mut tx.body, true)
+        push_nbt_text(mut tx.body, prompt)
+    } else {
+        crimson.proto.push_bool(mut tx.body, false)
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_config_brand(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, brand: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_str(mut tx.body, "minecraft:brand")
+    crimson.proto.push_str(mut tx.body, brand)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_enabled_features(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 13)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_str(mut tx.body, "minecraft:vanilla")
+    tx.emit(mut out, thr)
+}
+
+pub fn write_select_known_packs(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 15)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_str(mut tx.body, "minecraft")
+    crimson.proto.push_str(mut tx.body, "core")
+    crimson.proto.push_str(mut tx.body, "26.4.1")
+    tx.emit(mut out, thr)
+}
+
+pub fn write_finish_configuration(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 3)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_config_keep_alive(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, id: i64) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 4)
+    crimson.proto.push_i64_be(mut tx.body, id)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_play_start_configuration(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 121)
+    tx.emit(mut out, thr)
+}
+
+// ---- Play: Spawn & World ----
+
+pub fn write_play_login(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, entity_id: i32, max_players: i32, view_dist: i32, sim_dist: i32, gamemode: i32) {
+    write_play_login_dim(mut out, mut tx, thr, entity_id, max_players, view_dist, sim_dist, gamemode, crimson.registries.DIMENSION_OVERWORLD, "minecraft:overworld")
+}
+
+pub fn write_play_login_dim(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    entity_id: i32,
+    max_players: i32,
+    view_dist: i32,
+    sim_dist: i32,
+    gamemode: i32,
+    dim_type: i32,
+    dim_name: str,
+) {
+    write_play_login_dim_ex(mut out, mut tx, thr, entity_id, max_players, view_dist, sim_dist, gamemode, dim_type, dim_name, false)
+}
+
+pub fn write_play_login_dim_ex(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    entity_id: i32,
+    max_players: i32,
+    view_dist: i32,
+    sim_dist: i32,
+    gamemode: i32,
+    dim_type: i32,
+    dim_name: str,
+    is_flat: bool,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 51) // PLAY::LOGIN
+    crimson.proto.push_i32_be(mut tx.body, entity_id)
+    crimson.proto.push_bool(mut tx.body, false)
+    crimson.proto.push_varint(mut tx.body, 3) // levels list: overworld, nether, end
+    crimson.proto.push_str(mut tx.body, "minecraft:overworld")
+    crimson.proto.push_str(mut tx.body, "minecraft:the_nether")
+    crimson.proto.push_str(mut tx.body, "minecraft:the_end")
+    crimson.proto.push_varint(mut tx.body, max_players)
+    crimson.proto.push_varint(mut tx.body, view_dist)
+    crimson.proto.push_varint(mut tx.body, sim_dist)
+    crimson.proto.push_bool(mut tx.body, false)
+    crimson.proto.push_bool(mut tx.body, true)
+    crimson.proto.push_bool(mut tx.body, false)
+    // CommonPlayerSpawnInfo
+    crimson.proto.push_varint(mut tx.body, dim_type)
+    crimson.proto.push_str(mut tx.body, dim_name)
+    crimson.proto.push_varint(mut tx.body, gamemode)
+    crimson.proto.push_varint(mut tx.body, 0)
+    crimson.proto.push_bool(mut tx.body, is_flat)
+    crimson.proto.push_bool(mut tx.body, false)
+    crimson.proto.push_varint(mut tx.body, 0)
+    crimson.proto.push_varint(mut tx.body, if is_flat { -63 } else { crimson.chunk.SEA_LEVEL })
+    crimson.proto.push_bool(mut tx.body, false)
+    crimson.proto.push_bool(mut tx.body, false)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_respawn(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, gamemode: i32, keep_data: u8) {
+    write_respawn_dim(mut out, mut tx, thr, crimson.registries.DIMENSION_OVERWORLD, "minecraft:overworld", gamemode, keep_data)
+}
+
+pub fn write_respawn_dim(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, dim_type: i32, dim_name: str, gamemode: i32, keep_data: u8) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 85) // RESPAWN
+    crimson.proto.push_varint(mut tx.body, dim_type)
+    crimson.proto.push_str(mut tx.body, dim_name)
+    crimson.proto.push_varint(mut tx.body, gamemode)
+    crimson.proto.push_varint(mut tx.body, 0)
+    crimson.proto.push_bool(mut tx.body, false)
+    crimson.proto.push_bool(mut tx.body, false)
+    crimson.proto.push_varint(mut tx.body, 0)
+    crimson.proto.push_varint(mut tx.body, crimson.chunk.SEA_LEVEL)
+    tx.body.push_byte(keep_data)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_change_difficulty_locked(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, diff: i32, locked: bool) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 11)
+    crimson.proto.push_varint(mut tx.body, diff)
+    crimson.proto.push_bool(mut tx.body, locked)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_change_difficulty(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, diff: i32) {
+    write_change_difficulty_locked(mut out, mut tx, thr, diff, false)
+}
+
+pub fn write_command_suggestions(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, tx_id: i32, start: i32, length: i32, matches: Vec<str>) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 16) // CB 16 COMMAND_SUGGESTIONS
+    crimson.proto.push_varint(mut tx.body, tx_id)
+    crimson.proto.push_varint(mut tx.body, start)
+    crimson.proto.push_varint(mut tx.body, length)
+    crimson.proto.push_varint(mut tx.body, matches.len().to_i32())
+    for i in 0..matches.len() {
+        crimson.proto.push_str(mut tx.body, matches[i])
+        crimson.proto.push_bool(mut tx.body, false) // no tooltip
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_play_pong_response(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, payload: i64) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 64) // CB 64 PONG_RESPONSE
+    crimson.proto.push_i64_be(mut tx.body, payload)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_game_rule_values(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, rules: Vec<crimson_server_core.GameRuleEntry>) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 41) // CB 41 GAME_RULE_VALUES
+    crimson.proto.push_varint(mut tx.body, rules.len().to_i32())
+    for i in 0..rules.len() {
+        let r = rules[i]
+        let nb = std.bytes.Bytes.with_capacity(10u64 + r.name.len())
+        let pfx = "minecraft:"
+        for pi in 0..pfx.len() { nb.push_byte(pfx.byte(pi)) }
+        for ni in 0..r.name.len() { nb.push_byte(r.name[ni]) }
+        let full_name = try { nb.to_str()? } catch { _ => "minecraft:pvp" }
+        let val_s = if r.is_bool {
+            if r.val != 0 { "true" } else { "false" }
+        } else {
+            "${r.val}"
+        }
+        crimson.proto.push_str(mut tx.body, full_name)
+        crimson.proto.push_str(mut tx.body, val_s)
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_player_info_latency(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, uuid_hi: u64, uuid_lo: u64, ping_ms: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 72) // CB 72 PLAYER_INFO_UPDATE
+    tx.body.push_byte(0x10u8) // UPDATE_LATENCY
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_uuid(mut tx.body, uuid_hi, uuid_lo)
+    crimson.proto.push_varint(mut tx.body, ping_ms)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_player_abilities(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, flags: u8, fly_speed: f32, walk_speed: f32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 66)
+    tx.body.push_byte(flags)
+    crimson.proto.push_f32_be(mut tx.body, fly_speed)
+    crimson.proto.push_f32_be(mut tx.body, walk_speed)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_held_slot(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, slot: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 108)
+    crimson.proto.push_varint(mut tx.body, slot)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_default_spawn(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, x: i32, y: i32, z: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 100)
+    crimson.proto.push_str(mut tx.body, "minecraft:overworld")
+    crimson.proto.push_block_pos(mut tx.body, x, y, z)
+    crimson.proto.push_f32_be(mut tx.body, 0.0f32)
+    crimson.proto.push_f32_be(mut tx.body, 0.0f32)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_game_event_wait_chunks(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 40)
+    tx.body.push_byte(13u8)
+    crimson.proto.push_f32_be(mut tx.body, 0.0f32)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_game_event(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, ev: u8, val: f32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 40)
+    tx.body.push_byte(ev)
+    crimson.proto.push_f32_be(mut tx.body, val)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_gamemode_event(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, gm: i32) {
+    write_game_event(mut out, mut tx, thr, 3u8, gm.to_f32())
+}
+
+pub fn write_initialize_border(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    cx: f64,
+    cz: f64,
+    old_size: f64,
+    new_size: f64,
+    lerp_ms: i64,
+    warn_blocks: i32,
+    warn_time: i32,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 45) // PLAY::INITIALIZE_BORDER
+    crimson.proto.push_f64_be(mut tx.body, cx)
+    crimson.proto.push_f64_be(mut tx.body, cz)
+    crimson.proto.push_f64_be(mut tx.body, old_size)
+    crimson.proto.push_f64_be(mut tx.body, new_size)
+    crimson.proto.push_varlong(mut tx.body, lerp_ms)
+    crimson.proto.push_varint(mut tx.body, 29999984)
+    crimson.proto.push_varint(mut tx.body, warn_blocks)
+    crimson.proto.push_varint(mut tx.body, warn_time)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_chunk_cache_center(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, cx: i32, cz: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 97)
+    crimson.proto.push_varint(mut tx.body, cx)
+    crimson.proto.push_varint(mut tx.body, cz)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_chunk_batch_start(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 13)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_chunk_batch_finished(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, count: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 12)
+    crimson.proto.push_varint(mut tx.body, count)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_forget_chunk(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, cx: i32, cz: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 39)
+    crimson.proto.push_i64_be(mut tx.body, crimson.chunk.chunk_key(cx, cz))
+    tx.emit(mut out, thr)
+}
+
+pub fn write_player_position(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, tp_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 74)
+    crimson.proto.push_varint(mut tx.body, tp_id)
+    crimson.proto.push_f64_be(mut tx.body, x)
+    crimson.proto.push_f64_be(mut tx.body, y)
+    crimson.proto.push_f64_be(mut tx.body, z)
+    crimson.proto.push_f64_be(mut tx.body, 0.0)
+    crimson.proto.push_f64_be(mut tx.body, 0.0)
+    crimson.proto.push_f64_be(mut tx.body, 0.0)
+    crimson.proto.push_f32_be(mut tx.body, yaw)
+    crimson.proto.push_f32_be(mut tx.body, pitch)
+    crimson.proto.push_i32_be(mut tx.body, 0)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_keep_alive(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, id: i64) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 46)
+    crimson.proto.push_i64_be(mut tx.body, id)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 89: ClientboundServerDataPacket
+pub fn write_server_data(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, motd: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 89)
+    push_nbt_text(mut tx.body, motd)
+    crimson.proto.push_bool(mut tx.body, false)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 131: ClientboundTickingStatePacket
+pub fn write_ticking_state(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, rate: f32, frozen: bool) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 131)
+    crimson.proto.push_f32_be(mut tx.body, rate)
+    crimson.proto.push_bool(mut tx.body, frozen)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 132: ClientboundTickingStepPacket
+pub fn write_ticking_step(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, steps: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 132)
+    crimson.proto.push_varint(mut tx.body, steps)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_time(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, game_time: i64, day_time: i64) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 116)
+    crimson.proto.push_i64_be(mut tx.body, game_time)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_varint(mut tx.body, 0)
+    crimson.proto.push_varlong(mut tx.body, day_time)
+    crimson.proto.push_f32_be(mut tx.body, 0.0f32) // partialTick
+    crimson.proto.push_f32_be(mut tx.body, 1.0f32) // rate
+    tx.emit(mut out, thr)
+}
+
+pub fn write_system_chat(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, msg: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 125)
+    push_nbt_text(mut tx.body, msg)
+    crimson.proto.push_bool(mut tx.body, false)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_raw_packet(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, raw: Vec<u8>) {
+    tx.body.clear()
+    for i in 0..raw.len() { tx.body.push_byte(raw[i]) }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_open_sign_editor(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, x: i32, y: i32, z: i32, front: bool) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 62) // OPEN_SIGN_EDITOR
+    crimson.proto.push_i64_be(mut tx.body, crimson.proto.pack_block_pos(x, y, z))
+    crimson.proto.push_varint(mut tx.body, if front { 1 } else { 0 })
+    tx.emit(mut out, thr)
+}
+
+priv fn push_sign_side_nbt_full(mut out: std.bytes.Bytes, field_name: str, lines: Vec<str>, color: str, glowing: bool) {
+    out.push_byte(crimson.nbt.TAG_COMPOUND)
+    crimson.nbt.push_nbt_str(mut out, field_name)
+    out.push_byte(crimson.nbt.TAG_BYTE)
+    crimson.nbt.push_nbt_str(mut out, "has_glowing_text")
+    out.push_byte(if glowing { 1u8 } else { 0u8 })
+    out.push_byte(crimson.nbt.TAG_STRING)
+    crimson.nbt.push_nbt_str(mut out, "color")
+    crimson.nbt.push_nbt_str(mut out, if color.len() > 0u64 { color } else { "black" })
+    out.push_byte(crimson.nbt.TAG_LIST)
+    crimson.nbt.push_nbt_str(mut out, "messages")
+    out.push_byte(crimson.nbt.TAG_STRING)
+    crimson.proto.push_i32_be(mut out, 4)
+    for i in 0..4u64 {
+        let ln = if i < lines.len() { lines[i] } else { "" }
+        crimson.nbt.push_nbt_str(mut out, ln)
+    }
+    out.push_byte(crimson.nbt.TAG_END)
+}
+
+priv fn push_sign_side_nbt(mut out: std.bytes.Bytes, field_name: str, lines: Vec<str>) {
+    push_sign_side_nbt_full(mut out, field_name, lines, "black", false)
+}
+
+pub fn write_sign_block_entity_data_full(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    be_kind: i32,
+    front: Vec<str>,
+    back: Vec<str>,
+    waxed: bool,
+    front_color: str,
+    front_glow: bool,
+    back_color: str,
+    back_glow: bool,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 7) // BLOCK_ENTITY_DATA
+    crimson.proto.push_i64_be(mut tx.body, crimson.proto.pack_block_pos(x, y, z))
+    crimson.proto.push_varint(mut tx.body, be_kind)
+    tx.body.push_byte(crimson.nbt.TAG_COMPOUND)
+    tx.body.push_byte(crimson.nbt.TAG_BYTE); crimson.nbt.push_nbt_str(mut tx.body, "is_waxed"); tx.body.push_byte(if waxed { 1u8 } else { 0u8 })
+    push_sign_side_nbt_full(mut tx.body, "front_text", front, front_color, front_glow)
+    push_sign_side_nbt_full(mut tx.body, "back_text", back, back_color, back_glow)
+    tx.body.push_byte(crimson.nbt.TAG_END)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_sign_block_entity_data(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    be_kind: i32,
+    front: Vec<str>,
+    back: Vec<str>,
+) {
+    write_sign_block_entity_data_waxed(mut out, mut tx, thr, x, y, z, be_kind, front, back, false)
+}
+
+pub fn write_sign_block_entity_data_waxed(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    be_kind: i32,
+    front: Vec<str>,
+    back: Vec<str>,
+    waxed: bool,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 7) // BLOCK_ENTITY_DATA
+    crimson.proto.push_i64_be(mut tx.body, crimson.proto.pack_block_pos(x, y, z))
+    crimson.proto.push_varint(mut tx.body, be_kind)
+    tx.body.push_byte(crimson.nbt.TAG_COMPOUND)
+    tx.body.push_byte(crimson.nbt.TAG_BYTE); crimson.nbt.push_nbt_str(mut tx.body, "is_waxed"); tx.body.push_byte(if waxed { 1u8 } else { 0u8 })
+    push_sign_side_nbt(mut tx.body, "front_text", front)
+    push_sign_side_nbt(mut tx.body, "back_text", back)
+    tx.body.push_byte(crimson.nbt.TAG_END)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_block_entity_data(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, x: i32, y: i32, z: i32, kind: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 7) // BLOCK_ENTITY_DATA
+    crimson.proto.push_i64_be(mut tx.body, crimson.proto.pack_block_pos(x, y, z))
+    crimson.proto.push_varint(mut tx.body, kind)
+    tx.body.push_byte(0x0Au8)
+    tx.body.push_byte(0x00u8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_boss_event_add(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    uhi: u64,
+    ulo: u64,
+    title: str,
+    progress: f32,
+    color: i32,
+    overlay: i32,
+    flags: u8,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 10) // BOSS_EVENT
+    tx.body.push_u64_be(uhi)
+    tx.body.push_u64_be(ulo)
+    crimson.proto.push_varint(mut tx.body, 0) // Add
+    push_nbt_text(mut tx.body, title)
+    crimson.proto.push_f32_be(mut tx.body, progress)
+    crimson.proto.push_varint(mut tx.body, color)
+    crimson.proto.push_varint(mut tx.body, overlay)
+    tx.body.push_byte(flags)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_boss_event_progress(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    uhi: u64,
+    ulo: u64,
+    progress: f32,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 10) // BOSS_EVENT
+    tx.body.push_u64_be(uhi)
+    tx.body.push_u64_be(ulo)
+    crimson.proto.push_varint(mut tx.body, 2) // UpdateProgress
+    crimson.proto.push_f32_be(mut tx.body, progress)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_play_disconnect(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, reason: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 33) // DISCONNECT
+    push_nbt_text(mut tx.body, reason)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_clear_titles(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, reset: bool) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 15) // CLEAR_TITLES
+    crimson.proto.push_bool(mut tx.body, reset)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_action_bar(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, msg: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 90) // SET_ACTION_BAR_TEXT
+    push_nbt_text(mut tx.body, msg)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_subtitle(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, msg: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 115) // SET_SUBTITLE_TEXT
+    push_nbt_text(mut tx.body, msg)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_title(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, msg: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 117) // SET_TITLE_TEXT
+    push_nbt_text(mut tx.body, msg)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_titles_animation(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, fade_in: i32, stay: i32, fade_out: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 118) // SET_TITLES_ANIMATION
+    crimson.proto.push_i32_be(mut tx.body, fade_in)
+    crimson.proto.push_i32_be(mut tx.body, stay)
+    crimson.proto.push_i32_be(mut tx.body, fade_out)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_display_objective(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, slot: i32, objective: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 101) // SET_DISPLAY_OBJECTIVE
+    crimson.proto.push_varint(mut tx.body, slot)
+    crimson.proto.push_str(mut tx.body, objective)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_objective(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, name: str, method: u8, display: str, render_type: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 109) // SET_OBJECTIVE
+    crimson.proto.push_str(mut tx.body, name)
+    tx.body.push_byte(method)
+    if method == 0u8 || method == 2u8 {
+        push_nbt_text(mut tx.body, display)
+        crimson.proto.push_varint(mut tx.body, render_type)
+        crimson.proto.push_bool(mut tx.body, false) // Opt<NumberFormat> absent
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_score(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, owner: str, objective: str, score: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 113) // SET_SCORE
+    crimson.proto.push_str(mut tx.body, owner)
+    crimson.proto.push_str(mut tx.body, objective)
+    crimson.proto.push_varint(mut tx.body, score)
+    crimson.proto.push_bool(mut tx.body, false) // Opt<TrustedNbt> display absent
+    crimson.proto.push_bool(mut tx.body, false) // Opt<NumberFormat> absent
+    tx.emit(mut out, thr)
+}
+
+pub fn write_reset_score(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, owner: str, objective: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 81) // RESET_SCORE
+    crimson.proto.push_str(mut tx.body, owner)
+    if objective.len() > 0u64 {
+        crimson.proto.push_bool(mut tx.body, true)
+        crimson.proto.push_str(mut tx.body, objective)
+    } else {
+        crimson.proto.push_bool(mut tx.body, false)
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_player_team(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, name: str, method: u8, display: str, color_id: i32, options: u8, players: Vec<str>) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 112) // SET_PLAYER_TEAM
+    crimson.proto.push_str(mut tx.body, name)
+    tx.body.push_byte(method)
+    if method == 0u8 || method == 2u8 {
+        push_nbt_text(mut tx.body, display)
+        push_nbt_text(mut tx.body, "")
+        push_nbt_text(mut tx.body, "")
+        crimson.proto.push_varint(mut tx.body, 0) // visibility: always
+        crimson.proto.push_varint(mut tx.body, 0) // collision: always
+        if color_id >= 0 && color_id <= 15 {
+            crimson.proto.push_bool(mut tx.body, true)
+            crimson.proto.push_varint(mut tx.body, color_id)
+        } else {
+            crimson.proto.push_bool(mut tx.body, false)
+        }
+        tx.body.push_byte(options)
+    }
+    if method == 0u8 || method == 3u8 || method == 4u8 {
+        crimson.proto.push_varint(mut tx.body, players.len().to_i32())
+        for i in 0..players.len() { crimson.proto.push_str(mut tx.body, players[i]) }
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_sound_inline(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, location: str, source: i32, x: f64, y: f64, z: f64, vol: f32, pitch: f32, seed: i64) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 120) // SOUND
+    crimson.proto.push_varint(mut tx.body, 0)   // inline SoundEvent
+    crimson.proto.push_str(mut tx.body, location)
+    crimson.proto.push_bool(mut tx.body, false) // no fixed range
+    crimson.proto.push_varint(mut tx.body, source)
+    crimson.proto.push_i32_be(mut tx.body, (x * 8.0).to_i32())
+    crimson.proto.push_i32_be(mut tx.body, (y * 8.0).to_i32())
+    crimson.proto.push_i32_be(mut tx.body, (z * 8.0).to_i32())
+    crimson.proto.push_f32_be(mut tx.body, vol)
+    crimson.proto.push_f32_be(mut tx.body, pitch)
+    crimson.proto.push_i64_be(mut tx.body, seed)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_tab_list(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, header: str, footer: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 126) // TAB_LIST
+    push_nbt_text(mut tx.body, header)
+    push_nbt_text(mut tx.body, footer)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_level_particles(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    particle_id: i32,
+    override_limiter: bool,
+    always_show: bool,
+    x: f64, y: f64, z: f64,
+    dx: f32, dy: f32, dz: f32,
+    speed: f32,
+    count: i32,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 49) // LEVEL_PARTICLES
+    crimson.proto.push_varint(mut tx.body, particle_id)
+    crimson.proto.push_bool(mut tx.body, override_limiter)
+    crimson.proto.push_bool(mut tx.body, always_show)
+    crimson.proto.push_f64_be(mut tx.body, x)
+    crimson.proto.push_f64_be(mut tx.body, y)
+    crimson.proto.push_f64_be(mut tx.body, z)
+    crimson.proto.push_f32_be(mut tx.body, dx)
+    crimson.proto.push_f32_be(mut tx.body, dy)
+    crimson.proto.push_f32_be(mut tx.body, dz)
+    crimson.proto.push_f32_be(mut tx.body, speed)
+    crimson.proto.push_f32_be(mut tx.body, speed)
+    crimson.proto.push_f32_be(mut tx.body, speed)
+    crimson.proto.push_varint(mut tx.body, count)
+    crimson.proto.push_varint(mut tx.body, 0) // randomization = default
+    tx.emit(mut out, thr)
+}
+
+pub fn write_boss_event_remove(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    uhi: u64,
+    ulo: u64,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 10) // BOSS_EVENT
+    tx.body.push_u64_be(uhi)
+    tx.body.push_u64_be(ulo)
+    crimson.proto.push_varint(mut tx.body, 1) // Remove
+    tx.emit(mut out, thr)
+}
+
+pub fn write_block_update(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, x: i32, y: i32, z: i32, state: u16) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 9)
+    crimson.proto.push_block_pos(mut tx.body, x, y, z)
+    crimson.proto.push_varint(mut tx.body, state.to_i32())
+    tx.emit(mut out, thr)
+}
+
+pub fn write_block_changed_ack(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, seq: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 5)
+    crimson.proto.push_varint(mut tx.body, seq)
+    tx.emit(mut out, thr)
+}
+
+// ---- Inventory & Containers ----
+
+pub fn write_container_set_content(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    container_id: i32,
+    state_id: i32,
+    slots: [crimson.survival.ItemStack],
+    carried: crimson.survival.ItemStack,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 19)
+    crimson.proto.push_varint(mut tx.body, container_id)
+    crimson.proto.push_varint(mut tx.body, state_id)
+    crimson.proto.push_varint(mut tx.body, slots.len().to_i32())
+    for i in 0..slots.len() {
+        push_slot_with_pool(mut tx.body, slots[i], tx.nested_pool, tx.nested_is_bundle, 0)
+    }
+    push_slot_with_pool(mut tx.body, carried, tx.nested_pool, tx.nested_is_bundle, 0)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_container_set_slot(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    container_id: i32,
+    state_id: i32,
+    slot: i16,
+    item: crimson.survival.ItemStack,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 21)
+    crimson.proto.push_varint(mut tx.body, container_id)
+    crimson.proto.push_varint(mut tx.body, state_id)
+    crimson.proto.push_i16_be(mut tx.body, slot)
+    push_slot_with_pool(mut tx.body, item, tx.nested_pool, tx.nested_is_bundle, 0)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_open_screen(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, container_id: i32, menu_type: i32, title: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 61)
+    crimson.proto.push_varint(mut tx.body, container_id)
+    crimson.proto.push_varint(mut tx.body, menu_type)
+    push_nbt_text(mut tx.body, title)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_container_set_data(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, container_id: i32, prop_id: i16, val: i16) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 20)
+    crimson.proto.push_varint(mut tx.body, container_id)
+    crimson.proto.push_i16_be(mut tx.body, prop_id)
+    crimson.proto.push_i16_be(mut tx.body, val)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_container_close(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, container_id: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 18)
+    crimson.proto.push_varint(mut tx.body, container_id)
+    tx.emit(mut out, thr)
+}
+
+// ---- Health, Damage, Combat, Events ----
+
+pub fn write_set_health(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, health: f32, food: i32, saturation: f32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 107)
+    crimson.proto.push_f32_be(mut tx.body, health)
+    crimson.proto.push_varint(mut tx.body, food)
+    crimson.proto.push_f32_be(mut tx.body, saturation)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_hurt_animation(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, yaw: f32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 44)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_f32_be(mut tx.body, yaw)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_damage_event(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, damage_type_id: i32, cause_eid: i32, direct_eid: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 26)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_varint(mut tx.body, damage_type_id)
+    crimson.proto.push_varint(mut tx.body, cause_eid + 1)
+    crimson.proto.push_varint(mut tx.body, direct_eid + 1)
+    crimson.proto.push_bool(mut tx.body, false)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_event(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, event_id: u8) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 35) // ENTITY_EVENT
+    crimson.proto.push_i32_be(mut tx.body, eid)
+    tx.body.push_byte(event_id)
+    tx.emit(mut out, thr)
+}
+
+// ---- Entities & Multiplayer Visibility ----
+
+@overflow(wrap)
+priv fn angle_byte(deg: f32) -> u8 {
+    ((deg * (256.0f32 / 360.0f32)).to_i32() & 0xFF).to_u8()
+}
+
+pub fn write_player_info_add(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, uuid_hi: u64, uuid_lo: u64, name: str, props: Vec<crimson.auth.ProfileProperty>, gamemode: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 72)
+    tx.body.push_byte(0x1Du8)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_uuid(mut tx.body, uuid_hi, uuid_lo)
+    crimson.proto.push_str(mut tx.body, name)
+    push_profile_props(mut tx.body, props)
+    crimson.proto.push_varint(mut tx.body, gamemode)
+    crimson.proto.push_bool(mut tx.body, true)
+    crimson.proto.push_varint(mut tx.body, 1)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_award_stats(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, stat_types: Vec<i32>, stat_ids: Vec<i32>, stat_vals: Vec<i32>) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 4) // CB 4 AWARD_STATS
+    let n = stat_types.len()
+    crimson.proto.push_varint(mut tx.body, n.to_i32())
+    for i in 0..n {
+        crimson.proto.push_varint(mut tx.body, stat_types[i])
+        crimson.proto.push_varint(mut tx.body, stat_ids[i])
+        crimson.proto.push_varint(mut tx.body, stat_vals[i])
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_recipe_book_settings(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, open: [bool; 4], filt: [bool; 4]) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 78) // CB 78 RECIPE_BOOK_SETTINGS
+    for i in 0..4u64 {
+        crimson.proto.push_bool(mut tx.body, open[i])
+        crimson.proto.push_bool(mut tx.body, filt[i])
+    }
+    tx.emit(mut out, thr)
+}
+
+priv fn add_ing_items_to_set(db: crimson_entities.recipe_tables.RecipeDb, ing_id: u16, mut seen: Set<u16>, mut dst: Vec<i32>) {
+    if ing_id == 65535u16 || ing_id.to_u64() >= db.ing_off.len() { return }
+    let off = db.ing_off[ing_id.to_u64()].to_u64()
+    let ln = db.ing_len[ing_id.to_u64()].to_u64()
+    for j in 0..ln {
+        let item = db.ing_items[off + j]
+        if item != 0u16 && !seen.contains(item) {
+            let _ = seen.insert(item)
+            dst.push(item.to_i32())
+        }
+    }
+}
+
+pub fn write_update_recipes_from_db(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, db: crimson_entities.recipe_tables.RecipeDb) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 137) // CB 137 UPDATE_RECIPES
+
+    let furn_seen: Set<u16> = Set.new(); let furn_items: Vec<i32> = Vec.new()
+    let blast_seen: Set<u16> = Set.new(); let blast_items: Vec<i32> = Vec.new()
+    let smoke_seen: Set<u16> = Set.new(); let smoke_items: Vec<i32> = Vec.new()
+    let camp_seen: Set<u16> = Set.new(); let camp_items: Vec<i32> = Vec.new()
+    for i in 0..db.cooking.len() {
+        let r = db.cooking[i]
+        if r.kind == 0u8 { add_ing_items_to_set(db, r.ing_id, mut furn_seen, mut furn_items) }
+        else if r.kind == 1u8 { add_ing_items_to_set(db, r.ing_id, mut blast_seen, mut blast_items) }
+        else if r.kind == 2u8 { add_ing_items_to_set(db, r.ing_id, mut smoke_seen, mut smoke_items) }
+        else if r.kind == 3u8 { add_ing_items_to_set(db, r.ing_id, mut camp_seen, mut camp_items) }
+    }
+
+    let sb_seen: Set<u16> = Set.new(); let sb_items: Vec<i32> = Vec.new()
+    let st_seen: Set<u16> = Set.new(); let st_items: Vec<i32> = Vec.new()
+    let sa_seen: Set<u16> = Set.new(); let sa_items: Vec<i32> = Vec.new()
+    for i in 0..db.smith_trans.len() {
+        let r = db.smith_trans[i]
+        add_ing_items_to_set(db, r.base_ing, mut sb_seen, mut sb_items)
+        add_ing_items_to_set(db, r.tmpl_ing, mut st_seen, mut st_items)
+        add_ing_items_to_set(db, r.add_ing, mut sa_seen, mut sa_items)
+    }
+    for i in 0..db.smith_trim.len() {
+        let r = db.smith_trim[i]
+        add_ing_items_to_set(db, r.base_ing, mut sb_seen, mut sb_items)
+        add_ing_items_to_set(db, r.tmpl_ing, mut st_seen, mut st_items)
+        add_ing_items_to_set(db, r.add_ing, mut sa_seen, mut sa_items)
+    }
+
+    // 7 Official MC 26.4.1 Recipe Property Sets
+    crimson.proto.push_varint(mut tx.body, 7)
+    let names: [str; 7] = [
+        "minecraft:furnace_input",
+        "minecraft:blast_furnace_input",
+        "minecraft:smoker_input",
+        "minecraft:campfire_input",
+        "minecraft:smithing_base",
+        "minecraft:smithing_template",
+        "minecraft:smithing_addition",
+    ]
+    for si in 0..7u64 {
+        crimson.proto.push_str(mut tx.body, names[si])
+        let items = if si == 0u64 { furn_items }
+            else if si == 1u64 { blast_items }
+            else if si == 2u64 { smoke_items }
+            else if si == 3u64 { camp_items }
+            else if si == 4u64 { sb_items }
+            else if si == 5u64 { st_items }
+            else { sa_items }
+        crimson.proto.push_varint(mut tx.body, items.len().to_i32())
+        for j in 0..items.len() { crimson.proto.push_varint(mut tx.body, items[j]) }
+    }
+
+    // All official MC 26.4.1 Stonecutter SingleInputSet entries
+    crimson.proto.push_varint(mut tx.body, db.stonecut.len().to_i32())
+    for i in 0..db.stonecut.len() {
+        let sc = db.stonecut[i]
+        let off = db.ing_off[sc.ing_id.to_u64()].to_u64()
+        let ln = db.ing_len[sc.ing_id.to_u64()].to_u64()
+        // HolderSet::Items: varint(len + 1), followed by item IDs
+        crimson.proto.push_varint(mut tx.body, ln.to_i32() + 1)
+        for j in 0..ln {
+            crimson.proto.push_varint(mut tx.body, db.ing_items[off + j].to_i32())
+        }
+        // SlotDisplay::Item (tag 4) + output item_id
+        crimson.proto.push_varint(mut tx.body, 4)
+        crimson.proto.push_varint(mut tx.body, sc.res_item.to_i32())
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_player_info_gamemode(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, uuid_hi: u64, uuid_lo: u64, gamemode: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 72)
+    tx.body.push_byte(0x04u8)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_uuid(mut tx.body, uuid_hi, uuid_lo)
+    crimson.proto.push_varint(mut tx.body, gamemode)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_animate(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, action: u8) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 3)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(action)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 124: ClientboundSwingAnimationPacket (MC 26.4.1: eid, hand 0=main/1=off, swing_type 0=none/1=whack/2=stab, duration)
+pub fn write_swing_animation(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, hand: i32, swing_type: i32, duration: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 124)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_varint(mut tx.body, hand)
+    crimson.proto.push_varint(mut tx.body, swing_type)
+    crimson.proto.push_varint(mut tx.body, duration)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_level_event(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, kind: i32, x: i32, y: i32, z: i32, data: i32, global: bool) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 48)
+    crimson.proto.push_i32_be(mut tx.body, kind)
+    crimson.proto.push_i64_be(mut tx.body, crimson.proto.pack_block_pos(x, y, z))
+    crimson.proto.push_i32_be(mut tx.body, data)
+    crimson.proto.push_bool(mut tx.body, global)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_equipment(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, slot_u8: u8, stack: crimson.survival.ItemStack) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 105)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(slot_u8) // top bit 0 = last entry
+    push_slot_with_pool(mut tx.body, stack, tx.nested_pool, tx.nested_is_bundle, 0)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_passengers(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, vehicle_eid: i32, passengers: Vec<i32>) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 110)
+    crimson.proto.push_varint(mut tx.body, vehicle_eid)
+    crimson.proto.push_varint(mut tx.body, passengers.len().to_i32())
+    for i in 0..passengers.len() {
+        crimson.proto.push_varint(mut tx.body, passengers[i])
+    }
+    tx.emit(mut out, thr)
+}
+
+pub fn write_player_info_remove(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, uuid_hi: u64, uuid_lo: u64) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 71)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_uuid(mut tx.body, uuid_hi, uuid_lo)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_add_entity(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    eid: i32,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    entity_type: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    data: i32,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_uuid(mut tx.body, uuid_hi, uuid_lo)
+    crimson.proto.push_varint(mut tx.body, entity_type)
+    crimson.proto.push_f64_be(mut tx.body, x)
+    crimson.proto.push_f64_be(mut tx.body, y)
+    crimson.proto.push_f64_be(mut tx.body, z)
+    crimson.proto.push_lp_vec3(mut tx.body, vx, vy, vz)
+    tx.body.push_byte(angle_byte(pitch))
+    tx.body.push_byte(angle_byte(yaw))
+    tx.body.push_byte(angle_byte(yaw))
+    crimson.proto.push_varint(mut tx.body, data)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_add_player_entity(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, uuid_hi: u64, uuid_lo: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+    write_add_entity(mut out, mut tx, thr, eid, uuid_hi, uuid_lo, crimson.blocks.ENTITY_PLAYER, x, y, z, yaw, pitch, 0, 0.0, 0.0, 0.0)
+}
+
+pub fn write_item_entity_metadata(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, item: crimson.survival.ItemStack) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(8u8)
+    crimson.proto.push_varint(mut tx.body, 7)
+    push_slot_with_pool(mut tx.body, item, tx.nested_pool, tx.nested_is_bundle, 0)
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_flags_and_air(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, flags: u8, air: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    // Entity.DATA_SHARED_FLAGS_ID (index 0, serializer 0 = BYTE)
+    tx.body.push_byte(0u8)
+    crimson.proto.push_varint(mut tx.body, 0)
+    tx.body.push_byte(flags)
+    // Entity.DATA_AIR_SUPPLY_ID (index 1, serializer 1 = INT/VarInt)
+    tx.body.push_byte(1u8)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_varint(mut tx.body, air)
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_custom_name(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, name_len: u8, name_buf: [u8; 32]) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(2u8) // DATA_CUSTOM_NAME
+    crimson.proto.push_varint(mut tx.body, 6) // OPTIONAL_COMPONENT
+    crimson.proto.push_bool(mut tx.body, name_len > 0u8)
+    if name_len > 0u8 {
+        tx.body.push_byte(crimson.nbt.TAG_STRING)
+        let nl = name_len.to_u64()
+        crimson.proto.push_i16_be(mut tx.body, name_len.to_i16())
+        for ni in 0..nl {
+            if ni < 32u64 { tx.body.push_byte(name_buf[ni]) }
+        }
+    }
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_entity_link(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, source_eid: i32, dest_eid: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 103) // SET_ENTITY_LINK
+    crimson.proto.push_i32_be(mut tx.body, source_eid)
+    crimson.proto.push_i32_be(mut tx.body, dest_eid)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_byte_meta(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, idx: u8, val: u8) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(idx)
+    crimson.proto.push_varint(mut tx.body, 0)
+    tx.body.push_byte(val)
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_cooldown(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, group: str, duration: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 23) // COOLDOWN
+    crimson.proto.push_str(mut tx.body, group)
+    crimson.proto.push_varint(mut tx.body, duration)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_float_meta(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, idx: u8, val: f32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(idx)
+    crimson.proto.push_varint(mut tx.body, 3)
+    crimson.proto.push_f32_be(mut tx.body, val)
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_bool_meta(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, idx: u8, val: bool) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(idx)
+    crimson.proto.push_varint(mut tx.body, 8) // BOOLEAN
+    tx.body.push_byte(if val { 1u8 } else { 0u8 })
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_custom_name_str(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, name: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(2u8) // DATA_CUSTOM_NAME
+    crimson.proto.push_varint(mut tx.body, 6) // OPTIONAL_COMPONENT
+    crimson.proto.push_bool(mut tx.body, name.len() > 0u64)
+    if name.len() > 0u64 {
+        tx.body.push_byte(crimson.nbt.TAG_STRING)
+        crimson.nbt.push_nbt_str(mut tx.body, name)
+    }
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_varint_meta(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, idx: u8, val: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(idx)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_varint(mut tx.body, val)
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_opt_pos_meta(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, idx: u8, has_pos: bool, x: i32, y: i32, z: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(idx)
+    crimson.proto.push_varint(mut tx.body, 11)
+    crimson.proto.push_bool(mut tx.body, has_pos)
+    if has_pos {
+        crimson.proto.push_i64_be(mut tx.body, crimson.proto.pack_block_pos(x, y, z))
+    }
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_villager_data(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, vtype: i32, prof: i32, level: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(19u8)
+    crimson.proto.push_varint(mut tx.body, 18)
+    crimson.proto.push_varint(mut tx.body, vtype)
+    crimson.proto.push_varint(mut tx.body, prof)
+    crimson.proto.push_varint(mut tx.body, level)
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_pose_and_sleep(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, pose: i32, has_bed: bool, bx: i32, by: i32, bz: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(6u8)
+    crimson.proto.push_varint(mut tx.body, 20)
+    crimson.proto.push_varint(mut tx.body, pose)
+    tx.body.push_byte(14u8)
+    crimson.proto.push_varint(mut tx.body, 11)
+    crimson.proto.push_bool(mut tx.body, has_bed)
+    if has_bed {
+        crimson.proto.push_i64_be(mut tx.body, crimson.proto.pack_block_pos(bx, by, bz))
+    }
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_shared_flags(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, flags: u8) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(0u8)
+    crimson.proto.push_varint(mut tx.body, 0)
+    tx.body.push_byte(flags)
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_entity_flags_and_pose(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, flags: u8, pose: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 102)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(0u8)
+    crimson.proto.push_varint(mut tx.body, 0)
+    tx.body.push_byte(flags)
+    // Entity.DATA_POSE (index 6, serializer 20 = POSE in MC 26.4.1; 0=STANDING, 5=CROUCHING)
+    tx.body.push_byte(6u8)
+    crimson.proto.push_varint(mut tx.body, 20)
+    crimson.proto.push_varint(mut tx.body, pose)
+    tx.body.push_byte(0xFFu8)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_player_combat_kill(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, player_eid: i32, msg: str) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 70)
+    crimson.proto.push_varint(mut tx.body, player_eid)
+    push_nbt_text(mut tx.body, msg)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_take_item_entity(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, item_eid: i32, collector_eid: i32, count: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 128)
+    crimson.proto.push_varint(mut tx.body, item_eid)
+    crimson.proto.push_varint(mut tx.body, collector_eid)
+    crimson.proto.push_varint(mut tx.body, count)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_set_entity_motion(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, vx: f64, vy: f64, vz: f64) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 104)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_lp_vec3(mut tx.body, vx, vy, vz)
+    tx.emit(mut out, thr)
+}
+
+pub fn write_teleport_entity(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, on_ground: bool) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 129)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_f64_be(mut tx.body, x)
+    crimson.proto.push_f64_be(mut tx.body, y)
+    crimson.proto.push_f64_be(mut tx.body, z)
+    crimson.proto.push_f64_be(mut tx.body, 0.0)
+    crimson.proto.push_f64_be(mut tx.body, 0.0)
+    crimson.proto.push_f64_be(mut tx.body, 0.0)
+    crimson.proto.push_f32_be(mut tx.body, yaw)
+    crimson.proto.push_f32_be(mut tx.body, pitch)
+    crimson.proto.push_i32_be(mut tx.body, 0)
+    crimson.proto.push_bool(mut tx.body, on_ground)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 37: ClientboundExplodePacket (exact MC 26.4.1 Protocol 779 wire format)
+pub fn write_explode(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    radius: f32,
+    block_count: i32,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 37)
+    crimson.proto.push_f64_be(mut tx.body, cx)
+    crimson.proto.push_f64_be(mut tx.body, cy)
+    crimson.proto.push_f64_be(mut tx.body, cz)
+    crimson.proto.push_f32_be(mut tx.body, radius)
+    crimson.proto.push_i32_be(mut tx.body, block_count)
+    // Optional<ParticleOptions>: Some(minecraft:explosion_emitter = 29)
+    crimson.proto.push_bool(mut tx.body, true)
+    crimson.proto.push_varint(mut tx.body, 29)
+    // Optional<Holder<SoundEvent>>: Some(DirectId(501 + 1 = 502 = minecraft:entity.generic.explode))
+    crimson.proto.push_bool(mut tx.body, true)
+    crimson.proto.push_varint(mut tx.body, 502)
+    // WeightedList<ExplosionParticleInfo>: 0 extra block particles
+    crimson.proto.push_varint(mut tx.body, 0)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 106: ClientboundSetExperiencePacket
+pub fn write_set_experience(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, progress: f32, level: i32, total: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 106)
+    crimson.proto.push_f32_be(mut tx.body, progress)
+    crimson.proto.push_varint(mut tx.body, level)
+    crimson.proto.push_varint(mut tx.body, total)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 136: ClientboundUpdateMobEffectPacket
+pub fn write_update_mob_effect(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    eid: i32,
+    effect: i32,
+    amplifier: i32,
+    duration: i32,
+    flags: u8,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 136)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_varint(mut tx.body, effect)
+    crimson.proto.push_varint(mut tx.body, amplifier)
+    crimson.proto.push_varint(mut tx.body, duration)
+    tx.body.push_byte(flags)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 80: ClientboundRemoveMobEffectPacket
+pub fn write_remove_mob_effect(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, effect: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 80)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_varint(mut tx.body, effect)
+    tx.emit(mut out, thr)
+}
+
+// Play CB 54: ClientboundMerchantOffersPacket (exact MC 26.4.1 wire format)
+pub fn write_merchant_offers(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    container_id: i32,
+    cost_items: Vec<i32>,
+    cost_counts: Vec<i32>,
+    res_items: Vec<i32>,
+    res_counts: Vec<i32>,
+    uses: Vec<i32>,
+    max_uses: Vec<i32>,
+    v_level: i32,
+    v_xp: i32,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 54)
+    crimson.proto.push_varint(mut tx.body, container_id)
+    let n = cost_items.len()
+    crimson.proto.push_varint(mut tx.body, n.to_i32())
+    for i in 0..n {
+        // ItemCost cost_a: item VarInt, count VarInt, components_len VarInt(0)
+        crimson.proto.push_varint(mut tx.body, cost_items[i])
+        crimson.proto.push_varint(mut tx.body, cost_counts[i])
+        crimson.proto.push_varint(mut tx.body, 0)
+        // Slot result: count VarInt, item VarInt, added VarInt(0), removed VarInt(0)
+        crimson.proto.push_varint(mut tx.body, res_counts[i])
+        crimson.proto.push_varint(mut tx.body, res_items[i])
+        crimson.proto.push_varint(mut tx.body, 0)
+        crimson.proto.push_varint(mut tx.body, 0)
+        // Optional<ItemCost> cost_b = None
+        crimson.proto.push_bool(mut tx.body, false)
+        // out_of_stock: bool
+        crimson.proto.push_bool(mut tx.body, uses[i] >= max_uses[i])
+        // uses, max_uses, xp, special_price: i32
+        crimson.proto.push_i32_be(mut tx.body, uses[i])
+        crimson.proto.push_i32_be(mut tx.body, max_uses[i])
+        crimson.proto.push_i32_be(mut tx.body, 2)
+        crimson.proto.push_i32_be(mut tx.body, 0)
+        // price_multiplier: f32, demand: i32
+        crimson.proto.push_f32_be(mut tx.body, 0.05f32)
+        crimson.proto.push_i32_be(mut tx.body, 0)
+    }
+    crimson.proto.push_varint(mut tx.body, v_level)
+    crimson.proto.push_varint(mut tx.body, v_xp)
+    crimson.proto.push_bool(mut tx.body, true)  // show_progress
+    crimson.proto.push_bool(mut tx.body, true)  // can_restock
+    tx.emit(mut out, thr)
+}
+
+pub fn write_rotate_head(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, yaw: f32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 86)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.body.push_byte(angle_byte(yaw))
+    tx.emit(mut out, thr)
+}
+
+pub fn write_remove_entity(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 79)
+    crimson.proto.push_varint(mut tx.body, 1)
+    crimson.proto.push_varint(mut tx.body, eid)
+    tx.emit(mut out, thr)
+}
+
+// ---- Brigadier Commands Tree (Play CB 17) ----
+
+priv fn push_cmd_literal(mut b: std.bytes.Bytes, name: str, executable: bool, children: [i32]) {
+    let flags: u8 = if executable { 5u8 } else { 1u8 }
+    b.push_byte(flags)
+    crimson.proto.push_varint(mut b, children.len().to_i32())
+    for i in 0..children.len() {
+        crimson.proto.push_varint(mut b, children[i])
+    }
+    crimson.proto.push_str(mut b, name)
+}
+
+priv fn push_cmd_arg_simple(mut b: std.bytes.Bytes, name: str, parser_id: i32, executable: bool, children: [i32]) {
+    let flags: u8 = if executable { 6u8 } else { 2u8 }
+    b.push_byte(flags)
+    crimson.proto.push_varint(mut b, children.len().to_i32())
+    for i in 0..children.len() {
+        crimson.proto.push_varint(mut b, children[i])
+    }
+    crimson.proto.push_str(mut b, name)
+    crimson.proto.push_varint(mut b, parser_id)
+}
+
+pub fn write_commands(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 17)
+    // All 94 official MC 26.4.1 Vanilla root commands + 3 Crimson utility aliases (heal, save, dim) = 97 literals, 99 nodes
+    let cmds = crimson.cmd_engine.all_94_vanilla_commands()
+    cmds.push("heal")
+    cmds.push("save")
+    cmds.push("dim")
+    let n_cmds = cmds.len().to_i32()
+    crimson.proto.push_varint(mut tx.body, n_cmds + 2)
+    tx.body.push_byte(0u8)
+    crimson.proto.push_varint(mut tx.body, n_cmds)
+    for i in 1..(n_cmds + 1) { crimson.proto.push_varint(mut tx.body, i) }
+    let empty: [i32; 0] = []
+    let c_args: [i32; 1] = [n_cmds + 1]
+    for ci in 0u64..cmds.len() {
+        push_cmd_literal(mut tx.body, cmds[ci], true, c_args)
+    }
+    push_cmd_arg_simple(mut tx.body, "args", 20, true, empty)
+    crimson.proto.push_varint(mut tx.body, 0)
+    tx.emit(mut out, thr)
+}
+
+/// Clientbound BlockEvent (Protocol 779 ID = 8): bell ring, note block play, chest/piston animation.
+pub fn write_block_event(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, x: i32, y: i32, z: i32, b0: u8, b1: u8, block_id: i32) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 8)
+    crimson.proto.push_block_pos(mut tx.body, x, y, z)
+    tx.body.push_byte(b0)
+    tx.body.push_byte(b1)
+    crimson.proto.push_varint(mut tx.body, block_id)
+    tx.emit(mut out, thr)
+}
+
+/// Clientbound MapItemData (Protocol 779 ID = 53): 128x128 filled map terrain colors.
+pub fn write_map_item_data(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, map_id: i32, scale: u8, locked: bool, colors: Vec<u8>) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 53)
+    crimson.proto.push_varint(mut tx.body, map_id)
+    tx.body.push_byte(scale)
+    crimson.proto.push_bool(mut tx.body, locked)
+    crimson.proto.push_bool(mut tx.body, false) // no icons
+    if colors.len() == 16384u64 {
+        tx.body.push_byte(128u8) // columns
+        tx.body.push_byte(128u8) // rows
+        tx.body.push_byte(0u8)   // x
+        tx.body.push_byte(0u8)   // z
+        crimson.proto.push_varint(mut tx.body, 16384)
+        for i in 0u64..16384u64 { tx.body.push_byte(colors[i]) }
+    } else {
+        tx.body.push_byte(0u8)
+    }
+    tx.emit(mut out, thr)
+}
+
+@overflow(wrap)
+priv fn push_light_bitset_u64(mut out: std.bytes.Bytes, mask: u64) {
+    let bytes: [u8; 8] = [0u8; 8]
+    let len: u64 = 0
+    for i in 0..8u64 {
+        let b = ((mask >> (i * 8u64)) & 0xFFu64).to_u8()
+        bytes[i] = b
+        if b != 0u8 { len = i + 1 }
+    }
+    crimson.proto.push_varint(mut out, len.to_i32())
+    for i in 0..len {
+        out.push_byte(bytes[i])
+    }
+}
+
+/// Clientbound LightUpdatePacket (Protocol 779 ID = 50): exact upstream protocol ClientboundLightUpdatePacketData.
+pub fn write_light_update(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    cx: i32,
+    cz: i32,
+    n_secs: u64,
+    sky_mask: u64,
+    block_mask: u64,
+    sky: Vec<[u8; 2048]>,
+    block: Vec<[u8; 2048]>,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 50) // PLAY::LIGHT_UPDATE
+    crimson.proto.push_varint(mut tx.body, cx)
+    crimson.proto.push_varint(mut tx.body, cz)
+    let light_secs = n_secs + 2u64
+    let full_mask: u64 = (1u64 << light_secs) - 1u64
+    push_light_bitset_u64(mut tx.body, sky_mask)
+    push_light_bitset_u64(mut tx.body, block_mask)
+    push_light_bitset_u64(mut tx.body, full_mask ^ sky_mask)
+    push_light_bitset_u64(mut tx.body, full_mask ^ block_mask)
+    crimson.proto.push_varint(mut tx.body, sky.len().to_i32())
+    for i in 0..sky.len() {
+        crimson.proto.push_varint(mut tx.body, 2048)
+        tx.body.push_bytes(sky[i])
+    }
+    crimson.proto.push_varint(mut tx.body, block.len().to_i32())
+    for i in 0..block.len() {
+        crimson.proto.push_varint(mut tx.body, 2048)
+        tx.body.push_bytes(block[i])
+    }
+    tx.emit(mut out, thr)
+}
+
+/// Clientbound UpdateAttributesPacket (Protocol 779 ID = 135).
+pub fn write_update_attributes(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    eid: i32,
+    attr_id: i32,
+    base_val: f64,
+    mod_ids: Vec<str>,
+    mod_vals: Vec<f64>,
+    mod_ops: Vec<i32>,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 135) // PLAY::UPDATE_ATTRIBUTES
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_varint(mut tx.body, 1)   // 1 AttributeSnapshot
+    crimson.proto.push_varint(mut tx.body, attr_id)
+    crimson.proto.push_f64_be(mut tx.body, base_val)
+    let nm = mod_ids.len()
+    crimson.proto.push_varint(mut tx.body, nm.to_i32())
+    for i in 0..nm {
+        crimson.proto.push_str(mut tx.body, mod_ids[i])
+        crimson.proto.push_f64_be(mut tx.body, mod_vals[i])
+        crimson.proto.push_varint(mut tx.body, mod_ops[i])
+    }
+    tx.emit(mut out, thr)
+}
+
+priv fn verify_tier1_wire_and_nbt(
+    st: crimson.survival.ItemStack,
+    slice: [u8],
+    nslice: [u8],
+) -> i32 fails { crimson.proto.DecodeErr } {
+    let r = crimson.proto.Reader.new()
+    let cnt = crimson.proto.read_varint(slice, mut r)?
+    let iid = crimson.proto.read_varint(slice, mut r)?
+    let n_add = crimson.proto.read_varint(slice, mut r)?
+    let n_rem = crimson.proto.read_varint(slice, mut r)?
+    assert cnt == 1 && iid == 1073 && n_add == 24 && n_rem == 0
+
+    let nr = crimson.proto.Reader.new()
+    let (tt, nn) = crimson.nbt.read_entry_header(nslice, mut nr)?
+    assert tt == crimson.nbt.TAG_COMPOUND && nn == "components"
+    let rt = crimson.survival.ItemStack.of(1073, 1u8)
+    crimson.persist.read_item_components_nbt(nslice, mut nr, mut rt)?
+    assert crimson.survival.ItemStack.custom_data_str(rt) == "tag=crimson"
+    assert crimson.survival.ItemStack.item_model_str(rt) == "minecraft:trident"
+    assert rt.can_place_block_id == 1i16 && rt.can_break_block_id == 4i16
+    assert rt.attr_id == 2i8 && rt.attr_amt_x100 == 1250i16 && rt.attr_slot == 1u8
+    assert rt.consume_ds == 16u16 && rt.use_rem_item_id == 1029i16
+    assert rt.tool_speed_x10 == 80u16 && !rt.tool_creative_break
+    assert rt.equip_slot == 5i8 && rt.equip_flags == 31u8
+    assert crimson.survival.ItemStack.tooltip_style_str(rt) == "crimson:gold"
+    assert rt.death_prot && rt.blocks_atk_delay_ds == 5i16
+    assert rt.potion_id == 5i16 && rt.pot_custom_color == 0xFF00AA
+    assert rt.pot_eff_id == 0i8 && rt.pot_eff_dur == 400i16
+    assert rt.ent_data_type == 156i16 && rt.bucket_ent_var == 65537 && rt.be_data_type == 1i16
+    assert crimson.survival.ItemStack.recipe_str(rt) == "minecraft:crafter"
+    assert crimson.survival.ItemStack.profile_str(rt) == "Notch"
+    assert crimson.survival.ItemStack.nb_sound_str(rt) == "minecraft:entity.wolf.howl"
+    assert rt.pot_sherds[0] == 1607i16 && rt.pot_sherds[3] == 1608i16
+    assert crimson.survival.ItemStack.block_state_str(rt) == "honey_level=5"
+    assert rt.bees_count == 2u8 && rt.bees_min_ticks == 600i16
+    assert rt.break_sound_id == 500i16 && rt.variant_comp_id == 110u8 && rt.variant_val == 4u8
+    assert crimson.survival.ItemStack.same_meta(st, rt)
+    0
+}
+
+test "f5 tier-1 data components 96/123 wire encoding and nbt round-trip" {
+    let st = crimson.survival.ItemStack.of(1073, 1u8) // diamond_sword
+    crimson.survival.ItemStack.set_custom_data(mut st, "tag=crimson")
+    crimson.survival.ItemStack.set_item_model(mut st, "minecraft:trident")
+    st.can_place_block_id = 1i16
+    st.can_break_block_id = 4i16
+    st.attr_id = 2i8 // attack_damage
+    st.attr_amt_x100 = 1250i16 // 12.5
+    st.attr_op = 0u8
+    st.attr_slot = 1u8 // MAINHAND
+    st.consume_ds = 16u16
+    st.consume_anim = 1u8
+    st.consume_particles = true
+    st.use_rem_item_id = 1029i16 // bowl
+    st.use_rem_cnt = 1u8
+    st.tool_speed_x10 = 80u16
+    st.tool_dmg_per_blk = 1u8
+    st.tool_creative_break = false
+    st.equip_slot = 5i8 // HEAD
+    st.equip_flags = 31u8
+    crimson.survival.ItemStack.set_tooltip_style(mut st, "crimson:gold")
+    st.death_prot = true
+    st.blocks_atk_delay_ds = 5i16
+    st.blocks_atk_dis_scale_x10 = 10u8
+    st.potion_id = 5i16
+    st.pot_custom_color = 0xFF00AA
+    st.pot_eff_id = 0i8 // speed
+    st.pot_eff_amp = 1u8
+    st.pot_eff_dur = 400i16
+    st.ent_data_type = 156i16 // zombie
+    st.bucket_ent_var = 65537
+    st.be_data_type = 1i16 // chest
+    crimson.survival.ItemStack.set_recipe(mut st, "minecraft:crafter")
+    crimson.survival.ItemStack.set_profile(mut st, "Notch")
+    crimson.survival.ItemStack.set_nb_sound(mut st, "minecraft:entity.wolf.howl")
+    st.pot_sherds[0] = 1607i16
+    st.pot_sherds[3] = 1608i16
+    crimson.survival.ItemStack.set_block_state(mut st, "honey_level=5")
+    st.bees_count = 2u8
+    st.bees_min_ticks = 600i16
+    st.break_sound_id = 500i16
+    st.variant_comp_id = 110u8 // painting/variant (Holder 1-based!)
+    st.variant_val = 4u8
+
+    assert crimson.survival.ItemStack.has_any_components(st)
+
+    let wire = std.bytes.Bytes.with_capacity(512u64)
+    push_slot(mut wire, st)
+    assert wire.len() > 200u64
+
+    // Verify 89 (villager/variant = holderRegistry 0-based) vs 110 (painting/variant = holder 1-based)
+    let sv89 = crimson.survival.ItemStack.of(1073, 1u8)
+    sv89.variant_comp_id = 89u8
+    sv89.variant_val = 3u8
+    let w89 = std.bytes.Bytes.with_capacity(32u64)
+    push_slot(mut w89, sv89)
+    let b89 = w89.view_of()
+    assert b89[b89.len() - 2u64] == 89u8 && b89[b89.len() - 1u64] == 3u8
+
+    let sv110 = crimson.survival.ItemStack.of(1073, 1u8)
+    sv110.variant_comp_id = 110u8
+    sv110.variant_val = 3u8
+    let w110 = std.bytes.Bytes.with_capacity(32u64)
+    push_slot(mut w110, sv110)
+    let b110 = w110.view_of()
+    assert b110[b110.len() - 2u64] == 110u8 && b110[b110.len() - 1u64] == 4u8
+
+    let nb = std.bytes.Bytes.with_capacity(512u64)
+    crimson.persist.write_item_components_nbt(mut nb, st)
+    let rc = verify_tier1_wire_and_nbt(st, wire.view_of(), nb.view_of()) catch {
+        crimson.proto.DecodeErr.Truncated => -1
+        crimson.proto.DecodeErr.TooBig => -2
+        crimson.proto.DecodeErr.InvalidUtf8 => -3
+    }
+    assert rc == 0
+}
+
+priv fn verify_all27_and_multilist(
+    st27: crimson.survival.ItemStack,
+    w27: [u8],
+    n27: [u8],
+    stm: crimson.survival.ItemStack,
+    wm: [u8],
+    nm: [u8],
+) -> i32 fails { crimson.proto.DecodeErr } {
+    // 1. Verify wire header of all 27 new components on one ItemStack
+    let r = crimson.proto.Reader.new()
+    let cnt = crimson.proto.read_varint(w27, mut r)?
+    let iid = crimson.proto.read_varint(w27, mut r)?
+    let n_add = crimson.proto.read_varint(w27, mut r)?
+    let n_rem = crimson.proto.read_varint(w27, mut r)?
+    assert cnt == 1 && iid == 1073 && n_add == 27 && n_rem == 0
+
+    // Verify first component on wire is id=5 (use_effects): bool true, bool false, f32 0.75
+    let cid5 = crimson.proto.read_varint(w27, mut r)?
+    assert cid5 == 5
+    let ue_sprint = crimson.proto.read_u8(w27, mut r)?
+    let ue_vib = crimson.proto.read_u8(w27, mut r)?
+    let ue_spd = crimson.proto.read_f32_be(w27, mut r)?
+    assert ue_sprint == 1u8 && ue_vib == 0u8 && ue_spd > 0.74f32 && ue_spd < 0.76f32
+
+    // Verify second component on wire is id=8 (damage_type): VarInt 12
+    let cid8 = crimson.proto.read_varint(w27, mut r)?
+    let dt8 = crimson.proto.read_varint(w27, mut r)?
+    assert cid8 == 8 && dt8 == 12
+
+    // Verify third component is id=22 (intangible_projectile): TAG_COMPOUND + TAG_END
+    let cid22 = crimson.proto.read_varint(w27, mut r)?
+    let b22a = crimson.proto.read_u8(w27, mut r)?
+    let b22b = crimson.proto.read_u8(w27, mut r)?
+    assert cid22 == 22 && b22a == crimson.nbt.TAG_COMPOUND && b22b == crimson.nbt.TAG_END
+
+    // 2. NBT round-trip all 27 new components
+    let nr = crimson.proto.Reader.new()
+    let (tt, nn) = crimson.nbt.read_entry_header(n27, mut nr)?
+    assert tt == crimson.nbt.TAG_COMPOUND && nn == "components"
+    let rt27 = crimson.survival.ItemStack.of(1073, 1u8)
+    crimson.persist.read_item_components_nbt(n27, mut nr, mut rt27)?
+    assert rt27.use_eff_speed_x100 == 75i16 && rt27.use_eff_flags == 1u8
+    assert rt27.damage_type_id == 12i16 && rt27.intangible_proj
+    assert rt27.dmg_resist_id == 7i16
+    assert rt27.atk_range_max_x10 == 45i16 && rt27.atk_range_min_x10 == 5u8
+    assert rt27.repairable_item_id == 900i16
+    assert rt27.pierce_flags == 0x83u8 && rt27.pierce_sound_id == 42i16 && rt27.pierce_hit_sound_id == 43i16
+    assert rt27.kinetic_delay == 4i16 && rt27.kinetic_cooldown == 8u8 && rt27.kinetic_cond_dur == 60i16
+    assert rt27.atk_anim_type == 2i8 && rt27.atk_anim_dur == 9u8
+    assert rt27.int_anim_type == 1i8 && rt27.int_anim_dur == 5u8
+    assert rt27.block_transformer_id == 3i16 && rt27.villager_food_nutr == 4i16
+    assert crimson.survival.ItemStack.dispense_beh_str(rt27) == "minecraft:egg"
+    assert crimson.survival.ItemStack.map_dec_str(rt27) == "minecraft:target_x" && rt27.map_dec_x == 120i16 && rt27.map_dec_z == -64i16
+    assert crimson.survival.ItemStack.debug_stick_str(rt27) == "minecraft:oak_log=axis"
+    assert rt27.prov_trim_mat == 3u8 && rt27.prov_banner_pat == 5i16
+    assert rt27.sulfur_item_id == 10i16 && rt27.sulfur_item_cnt == 2u8
+    assert crimson.survival.ItemStack.lock_str(rt27) == "minecraft:tripwire_hook"
+    assert crimson.survival.ItemStack.loot_table_str(rt27) == "minecraft:chests/simple_dungeon" && rt27.loot_seed == 987654321i64
+    assert rt27.compost_layers == 2i16
+    assert rt27.cook_fuel_ticks == 1600i16 && rt27.cook_fuel_speed_x100 == 150u16
+    assert rt27.brew_fuel_uses == 20i16 && rt27.brew_fuel_speed_x100 == 125u16
+    assert rt27.mob_vis_ent_id == 156i16 && rt27.mob_vis_x100 == 50u8
+    assert rt27.prov_pottery_pat == 9i16
+    assert crimson.survival.ItemStack.sign_front_str(rt27) == "Welcome" && rt27.sign_front_color == 14u8 && rt27.sign_front_glow
+    assert crimson.survival.ItemStack.sign_back_str(rt27) == "Crimson" && rt27.sign_back_color == 4u8 && !rt27.sign_back_glow
+    assert crimson.survival.ItemStack.same_meta(st27, rt27)
+
+    // 3. Verify multi-entry 4x lists wire header + NBT round-trip
+    let rm = crimson.proto.Reader.new()
+    let mcnt = crimson.proto.read_varint(wm, mut rm)?
+    let miid = crimson.proto.read_varint(wm, mut rm)?
+    let mn_add = crimson.proto.read_varint(wm, mut rm)?
+    let mn_rem = crimson.proto.read_varint(wm, mut rm)?
+    assert mcnt == 1 && miid == 1073 && mn_add == 9 && mn_rem == 0
+
+    let nrm = crimson.proto.Reader.new()
+    let (ttm, nnm) = crimson.nbt.read_entry_header(nm, mut nrm)?
+    assert ttm == crimson.nbt.TAG_COMPOUND && nnm == "components"
+    let rtm = crimson.survival.ItemStack.of(1073, 1u8)
+    crimson.persist.read_item_components_nbt(nm, mut nrm, mut rtm)?
+    assert crimson.survival.ItemStack.lore_count(rtm) == 4u8
+    assert crimson.survival.ItemStack.lore_line(rtm, 0u8) == "Line Zero"
+    assert crimson.survival.ItemStack.lore_line(rtm, 1u8) == "Line One"
+    assert crimson.survival.ItemStack.lore_line(rtm, 2u8) == "Line Two"
+    assert crimson.survival.ItemStack.lore_line(rtm, 3u8) == "Line Three"
+    assert crimson.survival.ItemStack.can_place_count(rtm) == 4u8 && crimson.survival.ItemStack.can_place_at(rtm, 3u8) == 40i16
+    assert crimson.survival.ItemStack.can_break_count(rtm) == 4u8 && crimson.survival.ItemStack.can_break_at(rtm, 3u8) == 44i16
+    assert crimson.survival.ItemStack.attr_count(rtm) == 4u8
+    let (a3i, a3a, a3o, a3s) = crimson.survival.ItemStack.attr_at(rtm, 3u8)
+    assert a3i == 5i8 && a3a == 400i16 && a3o == 2u8 && a3s == 4u8
+    assert crimson.survival.ItemStack.potion_effect_count(rtm) == 4u8
+    let (p3i, p3a, p3d) = crimson.survival.ItemStack.potion_effect_at(rtm, 3u8)
+    assert p3i == 8i8 && p3a == 2u8 && p3d == 500i16
+    assert crimson.survival.ItemStack.recipe_count(rtm) == 4u8
+    assert crimson.survival.ItemStack.recipe_at(rtm, 0u8) == "minecraft:r0"
+    assert crimson.survival.ItemStack.recipe_at(rtm, 3u8) == "minecraft:r3"
+    assert rtm.firework_flight == 2u8 && rtm.fw_exps_cnt == 4u8 && rtm.fw_exps_shape[3] == 4i8 && rtm.fw_exps_color[3] == 0x00FFFF
+    assert crimson.survival.ItemStack.banner_pattern_count(rtm) == 4u8
+    let (bp3, bc3) = crimson.survival.ItemStack.banner_pattern_at(rtm, 3u8)
+    assert bp3 == 7u8 && bc3 == 14u8
+    assert rtm.bees_count == 4u8 && rtm.bees_ticks[3] == 150i16 && rtm.bees_min_arr[3] == 900i16
+    assert crimson.survival.ItemStack.same_meta(stm, rtm)
+    0
+}
+
+priv fn assert_single_comp_id(st: crimson.survival.ItemStack, expected_cid: i32) -> bool {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    push_slot(mut b, st)
+    let v = b.view_of()
+    let r = crimson.proto.Reader.new()
+    let ok = try {
+        let cnt = crimson.proto.read_varint(v, mut r)?
+        let _iid = crimson.proto.read_varint(v, mut r)?
+        let n_add = crimson.proto.read_varint(v, mut r)?
+        let n_rem = crimson.proto.read_varint(v, mut r)?
+        let cid = crimson.proto.read_varint(v, mut r)?
+        cnt == 1 && n_add == 1 && n_rem == 0 && cid == expected_cid
+    } catch { _ => false }
+    ok
+}
+
+test "mc 26.4.1 data components 123/123 complete wire and multi-entry lists" {
+    // Part 1: All 27 newly added components on one ItemStack (wire + NBT round-trip)
+    let st27 = crimson.survival.ItemStack.of(1073, 1u8)
+    st27.use_eff_speed_x100 = 75i16; st27.use_eff_flags = 1u8                   // 5
+    st27.damage_type_id = 12i16                                                 // 8
+    st27.intangible_proj = true                                                 // 22
+    st27.dmg_resist_id = 7i16                                                   // 27
+    st27.atk_range_max_x10 = 45i16; st27.atk_range_min_x10 = 5u8                // 30
+    st27.atk_range_cre_max_x10 = 60u8; st27.atk_range_margin_x100 = 25u8; st27.atk_range_mob_x100 = 90u8
+    st27.repairable_item_id = 900i16                                            // 33
+    st27.pierce_flags = 0x83u8; st27.pierce_sound_id = 42i16; st27.pierce_hit_sound_id = 43i16 // 38
+    st27.kinetic_delay = 4i16; st27.kinetic_cooldown = 8u8                      // 39
+    st27.kinetic_fwd_x100 = 50i16; st27.kinetic_dmg_mult_x100 = 250u16; st27.kinetic_cond_dur = 60i16
+    st27.atk_anim_type = 2i8; st27.atk_anim_dur = 9u8                           // 40
+    st27.int_anim_type = 1i8; st27.int_anim_dur = 5u8                           // 41
+    st27.block_transformer_id = 3i16                                            // 43
+    st27.villager_food_nutr = 4i16                                              // 44
+    crimson.survival.ItemStack.set_dispense_beh(mut st27, "minecraft:egg")      // 45
+    crimson.survival.ItemStack.set_map_dec(mut st27, "minecraft:target_x", 120i16, -64i16, 90i16) // 50
+    crimson.survival.ItemStack.set_debug_stick(mut st27, "minecraft:oak_log=axis") // 60
+    st27.prov_trim_mat = 3u8                                                    // 65
+    st27.prov_banner_pat = 5i16                                                 // 68
+    st27.sulfur_item_id = 10i16; st27.sulfur_item_cnt = 2u8                     // 81
+    crimson.survival.ItemStack.set_lock(mut st27, "minecraft:tripwire_hook")    // 82
+    crimson.survival.ItemStack.set_loot_table(mut st27, "minecraft:chests/simple_dungeon", 987654321i64) // 83
+    st27.compost_layers = 2i16                                                  // 85
+    st27.cook_fuel_ticks = 1600i16; st27.cook_fuel_speed_x100 = 150u16          // 86
+    st27.brew_fuel_uses = 20i16; st27.brew_fuel_speed_x100 = 125u16             // 87
+    st27.mob_vis_ent_id = 156i16; st27.mob_vis_x100 = 50u8                      // 88
+    st27.prov_pottery_pat = 9i16                                                // 118
+    crimson.survival.ItemStack.set_sign_front(mut st27, "Welcome", 14u8, true)  // 119
+    crimson.survival.ItemStack.set_sign_back(mut st27, "Crimson", 4u8, false)   // 120
+
+    let w27 = std.bytes.Bytes.with_capacity(1024u64)
+    push_slot(mut w27, st27)
+    let n27 = std.bytes.Bytes.with_capacity(1024u64)
+    crimson.persist.write_item_components_nbt(mut n27, st27)
+
+    // Part 2: All 9 multi-entry (4 entries each) list components
+    let stm = crimson.survival.ItemStack.of(1073, 1u8)
+    crimson.survival.ItemStack.add_lore(mut stm, "Line Zero")
+    crimson.survival.ItemStack.add_lore(mut stm, "Line One")
+    crimson.survival.ItemStack.add_lore(mut stm, "Line Two")
+    crimson.survival.ItemStack.add_lore(mut stm, "Line Three")
+    crimson.survival.ItemStack.add_can_place_on(mut stm, 10i16)
+    crimson.survival.ItemStack.add_can_place_on(mut stm, 20i16)
+    crimson.survival.ItemStack.add_can_place_on(mut stm, 30i16)
+    crimson.survival.ItemStack.add_can_place_on(mut stm, 40i16)
+    crimson.survival.ItemStack.add_can_break(mut stm, 11i16)
+    crimson.survival.ItemStack.add_can_break(mut stm, 22i16)
+    crimson.survival.ItemStack.add_can_break(mut stm, 33i16)
+    crimson.survival.ItemStack.add_can_break(mut stm, 44i16)
+    crimson.survival.ItemStack.add_attr(mut stm, 2i8, 100i16, 0u8, 1u8)
+    crimson.survival.ItemStack.add_attr(mut stm, 3i8, 200i16, 1u8, 2u8)
+    crimson.survival.ItemStack.add_attr(mut stm, 4i8, 300i16, 0u8, 3u8)
+    crimson.survival.ItemStack.add_attr(mut stm, 5i8, 400i16, 2u8, 4u8)
+    crimson.survival.ItemStack.add_potion_effect(mut stm, 0i8, 0u8, 200i16)
+    crimson.survival.ItemStack.add_potion_effect(mut stm, 2i8, 1u8, 300i16)
+    crimson.survival.ItemStack.add_potion_effect(mut stm, 4i8, 0u8, 400i16)
+    crimson.survival.ItemStack.add_potion_effect(mut stm, 8i8, 2u8, 500i16)
+    crimson.survival.ItemStack.add_recipe(mut stm, "minecraft:r0")
+    crimson.survival.ItemStack.add_recipe(mut stm, "minecraft:r1")
+    crimson.survival.ItemStack.add_recipe(mut stm, "minecraft:r2")
+    crimson.survival.ItemStack.add_recipe(mut stm, "minecraft:r3")
+    stm.firework_flight = 2u8
+    crimson.survival.ItemStack.add_firework_explosion(mut stm, 0i8, 0xFF0000, true, false)
+    crimson.survival.ItemStack.add_firework_explosion(mut stm, 1i8, 0x00FF00, false, true)
+    crimson.survival.ItemStack.add_firework_explosion(mut stm, 2i8, 0x0000FF, true, true)
+    crimson.survival.ItemStack.add_firework_explosion(mut stm, 4i8, 0x00FFFF, false, false)
+    crimson.survival.ItemStack.add_banner_pattern(mut stm, 1u8, 0u8)
+    crimson.survival.ItemStack.add_banner_pattern(mut stm, 3u8, 4u8)
+    crimson.survival.ItemStack.add_banner_pattern(mut stm, 5u8, 11u8)
+    crimson.survival.ItemStack.add_banner_pattern(mut stm, 7u8, 14u8)
+    crimson.survival.ItemStack.add_bee(mut stm, 10i16, 600i16)
+    crimson.survival.ItemStack.add_bee(mut stm, 50i16, 700i16)
+    crimson.survival.ItemStack.add_bee(mut stm, 100i16, 800i16)
+    crimson.survival.ItemStack.add_bee(mut stm, 150i16, 900i16)
+
+    let wm = std.bytes.Bytes.with_capacity(1024u64)
+    push_slot(mut wm, stm)
+    let nm = std.bytes.Bytes.with_capacity(1024u64)
+    crimson.persist.write_item_components_nbt(mut nm, stm)
+
+    let rc = verify_all27_and_multilist(st27, w27.view_of(), n27.view_of(), stm, wm.view_of(), nm.view_of()) catch {
+        crimson.proto.DecodeErr.Truncated => -1
+        crimson.proto.DecodeErr.TooBig => -2
+        crimson.proto.DecodeErr.InvalidUtf8 => -3
+    }
+    assert rc == 0
+
+    // Part 3: Exhaustively verify every single one of all 123 component IDs (0..=122) emits its exact Protocol 779 ID!
+    let verified: i32 = 0
+    for cid in 0..123 {
+        let s = crimson.survival.ItemStack.of(1073, 1u8)
+        if cid == 0 { crimson.survival.ItemStack.set_custom_data(mut s, "k=v") }
+        if cid == 1 { s.max_stack_size = 16u8 }
+        if cid == 2 { s.max_damage = 100 }
+        if cid == 3 { s.damage = 5 }
+        if cid == 4 { s.unbreakable = true }
+        if cid == 5 { s.use_eff_speed_x100 = 50i16 }
+        if cid == 6 { crimson.survival.ItemStack.set_name(mut s, "Hi") }
+        if cid == 7 { s.min_atk_chg_x100 = 50i16 }
+        if cid == 8 { s.damage_type_id = 1i16 }
+        if cid == 9 { crimson.survival.ItemStack.set_item_name(mut s, "Item") }
+        if cid == 10 { crimson.survival.ItemStack.set_item_model(mut s, "minecraft:stick") }
+        if cid == 11 { crimson.survival.ItemStack.set_lore(mut s, "L0") }
+        if cid == 12 { s.rarity = 2i8 }
+        if cid == 13 { crimson.survival.ItemStack.add_ench(mut s, 1, 2u8) }
+        if cid == 14 { s.can_place_block_id = 1i16 }
+        if cid == 15 { s.can_break_block_id = 1i16 }
+        if cid == 16 { s.attr_id = 1i8 }
+        if cid == 17 { s.custom_model_data = 7 }
+        if cid == 18 { s.hide_tooltip = true }
+        if cid == 19 { s.repair_cost = 3 }
+        if cid == 20 { s.creative_slot_lock = true }
+        if cid == 21 { s.glint_override = 1i8 }
+        if cid == 22 { s.intangible_proj = true }
+        if cid == 23 { s.food_nutrition = 4i8 }
+        if cid == 24 { s.consume_ds = 10u16 }
+        if cid == 25 { s.use_rem_item_id = 1029i16 }
+        if cid == 26 { s.cooldown_ds = 10u16 }
+        if cid == 27 { s.dmg_resist_id = 1i16 }
+        if cid == 28 { s.tool_speed_x10 = 40u16 }
+        if cid == 29 { s.weapon_dmg = 2u8 }
+        if cid == 30 { s.atk_range_max_x10 = 40i16 }
+        if cid == 31 { s.enchantable = 15u8 }
+        if cid == 32 { s.equip_slot = 5i8 }
+        if cid == 33 { s.repairable_item_id = 100i16 }
+        if cid == 34 { s.glider = true }
+        if cid == 35 { crimson.survival.ItemStack.set_tooltip_style(mut s, "crimson:x") }
+        if cid == 36 { s.death_prot = true }
+        if cid == 37 { s.blocks_atk_delay_ds = 5i16 }
+        if cid == 38 { s.pierce_flags = 0x81u8 }
+        if cid == 39 { s.kinetic_delay = 2i16 }
+        if cid == 40 { s.atk_anim_type = 1i8 }
+        if cid == 41 { s.int_anim_type = 2i8 }
+        if cid == 42 { s.extra_trade_cost = 5i16 }
+        if cid == 43 { s.block_transformer_id = 0i16 }
+        if cid == 44 { s.villager_food_nutr = 2i16 }
+        if cid == 45 { crimson.survival.ItemStack.set_dispense_beh(mut s, "minecraft:egg") }
+        if cid == 46 { s.is_stored_ench = true; crimson.survival.ItemStack.add_ench(mut s, 1, 1u8) }
+        if cid == 47 { s.dye_color = 1i8 }
+        if cid == 48 { s.dyed_color = 0x112233 }
+        if cid == 49 { s.map_id = 1 }
+        if cid == 50 { crimson.survival.ItemStack.set_map_dec(mut s, "minecraft:target_x", 1i16, 2i16, 0i16) }
+        if cid == 51 { s.map_post_proc = 0i8 }
+        if cid == 52 { s.charged_item_id = 1032i16 }
+        if cid == 53 { s.bundle_item_id = 1035i16 }
+        if cid == 54 { s.potion_id = 1i16 }
+        if cid == 55 { s.pot_dur_scale_x100 = 50i16 }
+        if cid == 56 { s.stew_eff_id = 1i8 }
+        if cid == 57 { crimson.survival.ItemStack.set_book_text(mut s, "Page", false) }
+        if cid == 58 { crimson.survival.ItemStack.set_book_text(mut s, "Page", true) }
+        if cid == 59 { s.trim_material = 1u8; s.trim_pattern = 1u8 }
+        if cid == 60 { crimson.survival.ItemStack.set_debug_stick(mut s, "minecraft:oak_log=axis") }
+        if cid == 61 { s.ent_data_type = 1i16 }
+        if cid == 62 { s.bucket_ent_var = 1 }
+        if cid == 63 { s.be_data_type = 1i16 }
+        if cid == 64 { s.instrument_id = 1u8 }
+        if cid == 65 { s.prov_trim_mat = 1u8 }
+        if cid == 66 { s.ominous_amp = 1i8 }
+        if cid == 67 { s.jukebox_song = 1u8 }
+        if cid == 68 { s.prov_banner_pat = 1i16 }
+        if cid == 69 { crimson.survival.ItemStack.set_recipe(mut s, "minecraft:stick") }
+        if cid == 70 { s.has_lodestone = true }
+        if cid == 71 { s.fw_exp_shape = 1i8 }
+        if cid == 72 { s.firework_flight = 1u8 }
+        if cid == 73 { crimson.survival.ItemStack.set_profile(mut s, "Steve") }
+        if cid == 74 { crimson.survival.ItemStack.set_nb_sound(mut s, "minecraft:block.bell.use") }
+        if cid == 75 { s.banner_pattern = 1u8 }
+        if cid == 76 { s.base_color = 1i8 }
+        if cid == 77 { s.pot_sherds[0] = 1607i16 }
+        if cid == 78 { s.cont_item_id = 1i16 }
+        if cid == 79 { crimson.survival.ItemStack.set_block_state(mut s, "age=1") }
+        if cid == 80 { s.bees_count = 1u8 }
+        if cid == 81 { s.sulfur_item_id = 1i16 }
+        if cid == 82 { crimson.survival.ItemStack.set_lock(mut s, "minecraft:stick") }
+        if cid == 83 { crimson.survival.ItemStack.set_loot_table(mut s, "minecraft:chests/igloo_chest", 0i64) }
+        if cid == 84 { s.break_sound_id = 1i16 }
+        if cid == 85 { s.compost_layers = 1i16 }
+        if cid == 86 { s.cook_fuel_ticks = 200i16 }
+        if cid == 87 { s.brew_fuel_uses = 5i16 }
+        if cid == 88 { s.mob_vis_ent_id = 1i16 }
+        if cid >= 89 && cid <= 117 { s.variant_comp_id = cid.to_u8(); s.variant_val = 1u8 }
+        if cid == 118 { s.prov_pottery_pat = 1i16 }
+        if cid == 119 { crimson.survival.ItemStack.set_sign_front(mut s, "F", 15u8, false) }
+        if cid == 120 { crimson.survival.ItemStack.set_sign_back(mut s, "B", 15u8, false) }
+        if cid == 121 { s.waxed = true }
+        if cid == 122 { s.cushion_color = 1i8 }
+        assert crimson.survival.ItemStack.has_any_components(s)
+        assert assert_single_comp_id(s, cid.to_i32())
+        verified += 1
+    }
+    assert verified == 123
+}

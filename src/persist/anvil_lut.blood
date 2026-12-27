@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Crimson MC 26.4.1 Anvil Bijective LUT:
+// Maps ALL 37,840 MC 26.4.1 block states, ALL 66 biomes, and ALL items
+// losslessly between Crimson protocol IDs and native MC 26.4.1 Anvil NBT strings/properties.
+namespace crimson.anvil_lut
+
+pub struct AnvilLut {
+    pub strings: Vec<str>,
+    pub state_name_sid: Vec<u16>,
+    pub state_is_default: Vec<u8>,
+    pub state_prop_len: Vec<u8>,
+    pub state_prop_off: Vec<u32>,
+    pub prop_key_sid: Vec<u16>,
+    pub prop_val_sid: Vec<u16>,
+    pub key_to_state: Map<str, u16>,
+    pub default_state_of: Map<str, u16>,
+    pub biome_name_sid: Vec<u16>,
+    pub name_to_biome: Map<str, i32>,
+    pub item_name_sid: Vec<u16>,
+    pub name_to_item: Map<str, i32>,
+    pub entity_name_sid: Vec<u16>,
+    pub name_to_entity: Map<str, i32>,
+}
+
+@overflow(wrap)
+priv fn rd_u16(v: [u8], off: u64) -> u16 {
+    v[off].to_u16() | (v[off + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+priv fn rd_u32(v: [u8], off: u64) -> u32 {
+    v[off].to_u32()
+        | (v[off + 1u64].to_u32() << 8u32)
+        | (v[off + 2u64].to_u32() << 16u32)
+        | (v[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn AnvilLut.empty() -> AnvilLut {
+    AnvilLut {
+        strings: [],
+        state_name_sid: [],
+        state_is_default: [],
+        state_prop_len: [],
+        state_prop_off: [],
+        prop_key_sid: [],
+        prop_val_sid: [],
+        key_to_state: Map.new(),
+        default_state_of: Map.new(),
+        biome_name_sid: [],
+        name_to_biome: Map.new(),
+        item_name_sid: [],
+        name_to_item: Map.new(),
+        entity_name_sid: [],
+        name_to_entity: Map.new(),
+    }
+}
+
+pub fn AnvilLut.load(path: str) -> AnvilLut needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.with_capacity(1_500_000)
+    let ok = try { let _ = std.sys.Fs.read_into(path, mut raw)?; true } catch { _ => false }
+    if !ok || raw.len() < 28u64 {
+        return AnvilLut.empty()
+    }
+    let v = raw.view_of()
+    if v[0u64] != 65u8 || v[1u64] != 78u8 || v[2u64] != 86u8 || v[3u64] != 50u8 {
+        return AnvilLut.empty()
+    }
+    let n_strings = rd_u32(v, 4u64).to_u64()
+    let n_states = rd_u32(v, 8u64).to_u64()
+    let n_props = rd_u32(v, 12u64).to_u64()
+    let n_biomes = rd_u32(v, 16u64).to_u64()
+    let n_items = rd_u32(v, 20u64).to_u64()
+    let n_entities = rd_u32(v, 24u64).to_u64()
+
+    let off: u64 = 28u64
+    let strings: Vec<str> = Vec.with_capacity(n_strings)
+    for _ in 0u64..n_strings {
+        let slen = rd_u16(v, off).to_u64()
+        off += 2u64
+        let s = std.text.from_utf8_slice(v[off..(off + slen)]) ?? ""
+        strings.push(s)
+        off += slen
+    }
+
+    let state_name_sid: Vec<u16> = Vec.with_capacity(n_states)
+    let state_is_default: Vec<u8> = Vec.with_capacity(n_states)
+    let state_prop_len: Vec<u8> = Vec.with_capacity(n_states)
+    let state_prop_off: Vec<u32> = Vec.with_capacity(n_states)
+    for _ in 0u64..n_states {
+        state_name_sid.push(rd_u16(v, off))
+        state_is_default.push(v[off + 2u64])
+        state_prop_len.push(v[off + 3u64])
+        state_prop_off.push(rd_u32(v, off + 4u64))
+        off += 8u64
+    }
+
+    let prop_key_sid: Vec<u16> = Vec.with_capacity(n_props)
+    let prop_val_sid: Vec<u16> = Vec.with_capacity(n_props)
+    for _ in 0u64..n_props {
+        prop_key_sid.push(rd_u16(v, off))
+        prop_val_sid.push(rd_u16(v, off + 2u64))
+        off += 4u64
+    }
+
+    let biome_name_sid: Vec<u16> = Vec.with_capacity(n_biomes)
+    let name_to_biome: Map<str, i32> = Map.new()
+    for i in 0u64..n_biomes {
+        let sid = rd_u16(v, off)
+        off += 2u64
+        biome_name_sid.push(sid)
+        name_to_biome.insert(strings[sid.to_u64()].clone(), i.to_i32())
+    }
+
+    let item_name_sid: Vec<u16> = Vec.with_capacity(n_items)
+    let name_to_item: Map<str, i32> = Map.new()
+    for i in 0u64..n_items {
+        let sid = rd_u16(v, off)
+        off += 2u64
+        item_name_sid.push(sid)
+        name_to_item.insert(strings[sid.to_u64()].clone(), i.to_i32())
+    }
+
+    let entity_name_sid: Vec<u16> = Vec.with_capacity(n_entities)
+    let name_to_entity: Map<str, i32> = Map.new()
+    for i in 0u64..n_entities {
+        let sid = rd_u16(v, off)
+        off += 2u64
+        entity_name_sid.push(sid)
+        name_to_entity.insert(strings[sid.to_u64()].clone(), i.to_i32())
+    }
+
+    // Build O(1) canonical key -> state ID map and default_state_of map
+    let key_to_state: Map<str, u16> = Map.new()
+    let default_state_of: Map<str, u16> = Map.new()
+    for st in 0u64..n_states {
+        let bname = strings[state_name_sid[st].to_u64()].clone()
+        if state_is_default[st] != 0u8 {
+            default_state_of.insert(bname.clone(), st.to_u16())
+        }
+        let plen = state_prop_len[st].to_u64()
+        if plen == 0u64 {
+            key_to_state.insert(bname, st.to_u16())
+        } else {
+            let poff = state_prop_off[st].to_u64()
+            let key = bname
+            key = "$key|"
+            for p in 0u64..plen {
+                if p > 0u64 { key = "$key," }
+                let pk = strings[prop_key_sid[poff + p].to_u64()].clone()
+                let pv = strings[prop_val_sid[poff + p].to_u64()].clone()
+                key = "$key$pk=$pv"
+            }
+            key_to_state.insert(key, st.to_u16())
+        }
+    }
+
+    AnvilLut {
+        strings: strings,
+        state_name_sid: state_name_sid,
+        state_is_default: state_is_default,
+        state_prop_len: state_prop_len,
+        state_prop_off: state_prop_off,
+        prop_key_sid: prop_key_sid,
+        prop_val_sid: prop_val_sid,
+        key_to_state: key_to_state,
+        default_state_of: default_state_of,
+        biome_name_sid: biome_name_sid,
+        name_to_biome: name_to_biome,
+        item_name_sid: item_name_sid,
+        name_to_item: name_to_item,
+        entity_name_sid: entity_name_sid,
+        name_to_entity: name_to_entity,
+    }
+}
+
+pub fn AnvilLut.state_block_name(lut: AnvilLut, st: u16) -> str {
+    let idx = st.to_u64()
+    if idx < lut.state_name_sid.len() {
+        lut.strings[lut.state_name_sid[idx].to_u64()].clone()
+    } else {
+        "minecraft:air"
+    }
+}
+
+pub fn AnvilLut.is_default_state(lut: AnvilLut, st: u16) -> bool {
+    let idx = st.to_u64()
+    idx < lut.state_is_default.len() && lut.state_is_default[idx] != 0u8
+}
+
+pub fn AnvilLut.resolve_state(lut: AnvilLut, bname: str, prop_keys: Vec<str>, prop_vals: Vec<str>) -> u16 {
+    let n = prop_keys.len()
+    if n == 0u64 {
+        return lut.default_state_of.get(bname) ?? (lut.key_to_state.get(bname) ?? 0u16)
+    }
+    // Sort property keys alphabetically (small n <= 8 -> simple insertion sort on index array)
+    let ord: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { ord.push(i) }
+    for i in 1u64..n {
+        let cur = ord[i]
+        let j = i
+        while j > 0u64 && prop_keys[ord[j - 1u64]] > prop_keys[cur] {
+            ord[j] = ord[j - 1u64]
+            j -= 1u64
+        }
+        ord[j] = cur
+    }
+    // First try exact full match
+    let full_key = "$bname|"
+    for i in 0u64..n {
+        if i > 0u64 { full_key = "$full_key," }
+        let idx = ord[i]
+        let pk = prop_keys[idx].clone()
+        let pv = prop_vals[idx].clone()
+        full_key = "$full_key$pk=$pv"
+    }
+    let exact = lut.key_to_state.get(full_key) ?? 65535u16
+    if exact != 65535u16 {
+        return exact
+    }
+    // MC 26.4.1 omits properties that equal their default value! Merge with default state's properties!
+    let def_st = lut.default_state_of.get(bname) ?? 0u16
+    let d_idx = def_st.to_u64()
+    if d_idx < lut.state_prop_len.len() {
+        let d_plen = lut.state_prop_len[d_idx].to_u64()
+        let d_poff = lut.state_prop_off[d_idx].to_u64()
+        if d_plen > 0u64 {
+            let merged_key = "$bname|"
+            for p in 0u64..d_plen {
+                if p > 0u64 { merged_key = "$merged_key," }
+                let dk = lut.strings[lut.prop_key_sid[d_poff + p].to_u64()].clone()
+                let dv = lut.strings[lut.prop_val_sid[d_poff + p].to_u64()].clone()
+                // Override with supplied property if present
+                for k in 0u64..n {
+                    if prop_keys[k] == dk {
+                        dv = prop_vals[k].clone()
+                        break
+                    }
+                }
+                merged_key = "$merged_key$dk=$dv"
+            }
+            let merged = lut.key_to_state.get(merged_key) ?? 65535u16
+            if merged != 65535u16 {
+                return merged
+            }
+        }
+    }
+    def_st
+}
+
+pub fn AnvilLut.biome_name(lut: AnvilLut, id: i32) -> str {
+    if id >= 0 && id.to_u64() < lut.biome_name_sid.len() {
+        lut.strings[lut.biome_name_sid[id.to_u64()].to_u64()].clone()
+    } else {
+        "minecraft:plains"
+    }
+}
+
+pub fn AnvilLut.biome_id(lut: AnvilLut, name: str) -> i32 {
+    lut.name_to_biome.get(name) ?? 42 // BIOME_PLAINS
+}
+
+pub fn AnvilLut.item_name(lut: AnvilLut, id: i32) -> str {
+    if id >= 0 && id.to_u64() < lut.item_name_sid.len() {
+        lut.strings[lut.item_name_sid[id.to_u64()].to_u64()].clone()
+    } else {
+        "minecraft:air"
+    }
+}
+
+pub fn AnvilLut.item_id(lut: AnvilLut, name: str) -> i32 {
+    lut.name_to_item.get(name) ?? 0
+}
+
+pub fn AnvilLut.entity_name(lut: AnvilLut, id: i32) -> str {
+    if id >= 0 && id.to_u64() < lut.entity_name_sid.len() {
+        lut.strings[lut.entity_name_sid[id.to_u64()].to_u64()].clone()
+    } else {
+        "minecraft:pig"
+    }
+}
+
+pub fn AnvilLut.entity_id(lut: AnvilLut, name: str) -> i32 {
+    lut.name_to_entity.get(name) ?? -1
+}
+
+test "anvil_lut roundtrip states biomes items" {
+    provide { std.sys.Host } {
+    let lut = AnvilLut.load("data/anvil_lut.bin")
+    assert lut.state_name_sid.len() > 37000u64
+    assert lut.biome_name_sid.len() >= 60u64
+    assert lut.item_name_sid.len() > 1300u64
+    assert lut.entity_name_sid.len() >= 160u64
+    assert lut.entity_id("minecraft:villager") == 145
+    assert lut.entity_name(145) == "minecraft:villager"
+
+    // Default state lookup
+    assert lut.state_block_name(1u16) == "minecraft:stone"
+    assert lut.resolve_state("minecraft:stone", [], []) == 1u16
+    assert lut.resolve_state("minecraft:grass_block", [], []) == 9u16
+    assert lut.resolve_state("minecraft:water", ["level"], ["1"]) == 90u16
+    // Partial property override (MC 26.4.1 omits default props!)
+    let tall_upper = lut.resolve_state("minecraft:tall_seagrass", ["half"], ["upper"])
+    assert lut.state_block_name(tall_upper) == "minecraft:tall_seagrass"
+    assert !lut.is_default_state(tall_upper)
+
+    // Biomes
+    assert lut.biome_id("minecraft:plains") == 42
+    assert lut.biome_name(42) == "minecraft:plains"
+    assert lut.biome_id("minecraft:the_end") == 59
+
+    // Items
+    let dirt_id = lut.item_id("minecraft:dirt")
+    assert dirt_id > 0
+    assert lut.item_name(dirt_id) == "minecraft:dirt"
+    }
+}

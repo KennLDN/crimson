@@ -1,0 +1,1460 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.server
+
+fn bg_struct_worker(
+    g: crimson.worldgen.Generator,
+    wp_ch: std.sync.Channel<crimson.worldgen_pipeline.WorldgenPipeline>,
+    struct_req_ch: std.sync.Channel<BgStructReq>,
+    req_ch: std.sync.Channel<BgReq>,
+    done_ch: std.sync.Channel<BgDone>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let wp_got: Option<crimson.worldgen_pipeline.WorldgenPipeline> = try { .Some(std.sync.Channel.recv(wp_ch)?) } catch { _ => .None }
+    let .Some(wp) = wp_got else { return }
+    let gc = crimson.worldgen.GenChunk.new()
+    let ls = crimson.lighting.Scratch.new()
+    let cs = std.compress.deflate.CompressScratch.new()
+    let cbuf: Vec<u8> = []
+    loop {
+        let got: Option<BgStructReq> = try { .Some(std.sync.Channel.recv(struct_req_ch)?) } catch { _ => .None }
+        let .Some(req) = got else { break }
+        match req {
+            .CheckTerrain { key } => {
+                if g.level_type == crimson.wg_density.LEVEL_FLAT {
+                    let _ = std.sync.Channel.send(req_ch, .Terrain { key: key })
+                    continue
+                }
+                let cx = crimson.chunk.chunk_key_x(key)
+                let cz = crimson.chunk.chunk_key_z(key)
+                let (has_b, beard) = wp.collect_beardifier(0, cx, cz)
+                if has_b {
+                    let _ = std.sync.Channel.send(req_ch, .TerrainBearded { key: key, beard: move beard })
+                } else {
+                    let _ = std.sync.Channel.send(req_ch, .Terrain { key: key })
+                }
+            },
+            .CheckDecorate3x3 { key, cx, cz, seed, force_full, chunks9 } => {
+                if g.level_type == crimson.wg_density.LEVEL_FLAT {
+                    let _ = std.sync.Channel.send(done_ch, .Decorate3x3 {
+                        key: key, cx: cx, cz: cz, chunks9: move chunks9,
+                    })
+                    continue
+                }
+                if !force_full {
+                    let (jigs, clas) = wp.collect_ow_starts_for_chunk(cx, cz)
+                    if jigs.len() == 0u64 && clas.len() == 0u64 {
+                        let _ = std.sync.Channel.send(req_ch, .Decorate3x3 {
+                            key: key, cx: cx, cz: cz, seed: seed, chunks9: move chunks9,
+                        })
+                    } else {
+                        let _ = std.sync.Channel.send(req_ch, .Decorate3x3Struct {
+                            key: key, cx: cx, cz: cz, seed: seed,
+                            chunks9: move chunks9, jigs: move jigs, clas: move clas,
+                        })
+                    }
+                } else {
+                    // Rare fallback when force_full is requested
+                    let tmp_map: Map<i64, crimson.chunk.Chunk> = Map.new()
+                    let idx_i: i32 = 8
+                    while chunks9.len() > 0u64 {
+                        let popped: Option<crimson.chunk.Chunk> = try { .Some(chunks9.pop()?) } catch { _ => .None }
+                        if popped is .Some(ch) {
+                            let dx = idx_i / 3
+                            let dz = idx_i % 3
+                            let nk = crimson.chunk.chunk_key(cx + dx - 1, cz + dz - 1)
+                            tmp_map.insert(nk, move ch)
+                        }
+                        idx_i -= 1
+                    }
+                    let _ = wp.ensure_chunk_full_ex(
+                        g, 0, cx, cz, mut tmp_map, mut gc, mut ls,
+                        crimson.proto.COMPRESSION_THRESHOLD, mut cs, mut cbuf, false,
+                    )
+                    let out9: Vec<crimson.chunk.Chunk> = Vec.with_capacity(9u64)
+                    for dx in (-1i32)..=1i32 {
+                        for dz in (-1i32)..=1i32 {
+                            let nk = crimson.chunk.chunk_key(cx + dx, cz + dz)
+                            if tmp_map.remove(nk) is .Some(ch) {
+                                out9.push(move ch)
+                            }
+                        }
+                    }
+                    let _ = std.sync.Channel.send(done_ch, .Decorate3x3 {
+                        key: key, cx: cx, cz: cz, chunks9: move out9,
+                    })
+                }
+            },
+        }
+    }
+}
+
+fn bg_chunk_worker(
+    g: crimson.worldgen.Generator,
+    fctx: crimson.feat_core.FeatCtx,
+    s_st: crimson.struct_tables.StructTables,
+    s_ctbl: crimson_structures_classic.ClassicStateTables,
+    s_clib: crimson_structures_classic.TemplateLibrary,
+    rt_lut: Vec<u8>,
+    req_ch: std.sync.Channel<BgReq>,
+    done_ch: std.sync.Channel<BgDone>,
+) needs { std.sys.Fs } {
+    let gc = crimson.worldgen.GenChunk.new()
+    let ls = crimson.lighting.Scratch.new()
+    let cs = std.compress.deflate.CompressScratch.new()
+    let cbuf: Vec<u8> = []
+    let d_blocks: Vec<u16> = []
+    let d_biomes: Vec<u16> = []
+    let d_hmaps: Vec<i32> = []
+    let d_primed: Vec<u8> = []
+    let tx_bg = crimson.packets.PacketTx.new()
+    loop {
+        let got: Option<BgReq> = try { .Some(std.sync.Channel.recv(req_ch)?) } catch { _ => .None }
+        let .Some(req) = got else { break }
+        match req {
+            .Terrain { key } => {
+                let cx = crimson.chunk.chunk_key_x(key)
+                let cz = crimson.chunk.chunk_key_z(key)
+                g.generate_into(cx, cz, mut gc)
+                let ch = crimson.chunk.Chunk.from_gen_undecorated(gc)
+                let _ = std.sync.Channel.send(done_ch, .Terrain { key: key, ch: move ch })
+            },
+            .TerrainBearded { key, beard } => {
+                let cx = crimson.chunk.chunk_key_x(key)
+                let cz = crimson.chunk.chunk_key_z(key)
+                g.generate_into_bearded(cx, cz, true, beard, mut gc)
+                let ch = crimson.chunk.Chunk.from_gen_undecorated(gc)
+                let _ = std.sync.Channel.send(done_ch, .Terrain { key: key, ch: move ch })
+            },
+            .Decorate3x3 { key, cx, cz, seed, chunks9 } => {
+                crimson.worldgen_pipeline.decorate_ow_3x3_nostruct(
+                    fctx, seed, cx, cz, mut chunks9,
+                    mut d_blocks, mut d_biomes, mut d_hmaps, mut d_primed,
+                )
+                let _ = std.sync.Channel.send(done_ch, .Decorate3x3 {
+                    key: key,
+                    cx: cx,
+                    cz: cz,
+                    chunks9: move chunks9,
+                })
+            },
+            .Decorate3x3Struct { key, cx, cz, seed, chunks9, jigs, clas } => {
+                crimson.worldgen_pipeline.decorate_ow_3x3_with_structs(
+                    fctx, s_st, s_ctbl, s_clib, seed, cx, cz, mut chunks9,
+                    jigs, mut clas, mut d_blocks, mut d_biomes, mut d_hmaps, mut d_primed,
+                )
+                let _ = std.sync.Channel.send(done_ch, .Decorate3x3 {
+                    key: key,
+                    cx: cx,
+                    cz: cz,
+                    chunks9: move chunks9,
+                })
+            },
+            .LightWire { key, cx, cz, sections, surface_hm, dim, threshold } => {
+                let lo = crimson.lighting.propagate_sections_ro(cx, cz, sections, dim, mut ls)
+                let wo = crimson.chunk.Chunk.build_wire_ro(
+                    cx, cz, sections, surface_hm,
+                    lo.sky_mask, lo.block_mask, lo.sky, lo.block,
+                    threshold, mut cs, mut cbuf,
+                )
+                let rt_mask: u32 = 0u32
+                for si_r in 0u64..sections.len() {
+                    if si_r >= 32u64 { break }
+                    let rsec = sections[si_r]
+                    if rsec.non_empty <= 0i16 { continue }
+                    if rsec.uniform >= 0 {
+                        let u_r = rsec.uniform.to_u64()
+                        if u_r < rt_lut.len() && rt_lut[u_r] != 0u8 {
+                            rt_mask = rt_mask | (1u32 << si_r.to_u32())
+                        }
+                    } else if rsec.blocks.len() == 4096u64 {
+                        let bi_r: u64 = 0u64
+                        while bi_r < 4096u64 {
+                            let st_r = rsec.blocks[bi_r].to_u64()
+                            if st_r < rt_lut.len() && rt_lut[st_r] != 0u8 {
+                                rt_mask = rt_mask | (1u32 << si_r.to_u32())
+                                break
+                            }
+                            bi_r += 1u64
+                        }
+                    }
+                }
+                let _ = std.sync.Channel.send(done_ch, .LightWire {
+                    key: key,
+                    sections: move sections,
+                    surface_hm: move surface_hm,
+                    wire_cache: move wo.wire_cache,
+                    has_spawner: wo.has_spawner,
+                    rt_mask: rt_mask,
+                })
+            },
+            .Relight3x3 { dim, cxs, czs, sec_lists, threshold } => {
+                let n_secs = if sec_lists.len() > 0u64 { sec_lists[0u64].len() } else { 24u64 }
+                let entries = crimson.lighting.propagate_neighborhood(cxs, czs, sec_lists, dim, mut ls)
+                let pkts: Vec<std.bytes.Bytes> = Vec.with_capacity(entries.len())
+                for ei in 0..entries.len() {
+                    let e = entries[ei]
+                    let pb = std.bytes.Bytes.with_capacity(1024u64)
+                    crimson.packets.write_light_update(
+                        mut pb, mut tx_bg, threshold,
+                        e.cx, e.cz, n_secs,
+                        e.out.sky_mask, e.out.block_mask,
+                        e.out.sky, e.out.block,
+                    )
+                    pkts.push(move pb)
+                }
+                let _ = std.sync.Channel.send(done_ch, .Relight3x3 {
+                    dim: dim,
+                    entries: move entries,
+                    pkts: move pkts,
+                })
+            },
+        }
+    }
+}
+
+
+fn gen_terrain_worker_batch(
+    g: crimson.worldgen.Generator,
+    keys: Vec<i64>,
+    start: u64,
+    step: u64,
+) -> Vec<crimson.chunk.Chunk> {
+    let out: Vec<crimson.chunk.Chunk> = []
+    let gc = crimson.worldgen.GenChunk.new()
+    let i = start
+    while i < keys.len() {
+        let key = keys[i]
+        let cx = crimson.chunk.chunk_key_x(key)
+        let cz = crimson.chunk.chunk_key_z(key)
+        g.generate_into(cx, cz, mut gc)
+        let ch = crimson.chunk.Chunk.from_gen_undecorated(gc)
+        out.push(move ch)
+        i += step
+    }
+    out
+}
+
+pub struct LightWireIn {
+    pub cx: i32,
+    pub cz: i32,
+    pub sections: Vec<crimson.chunk.Section>,
+    pub surface_hm: Vec<i32>,
+}
+
+pub struct LightWireRes {
+    pub key: i64,
+    pub sky_mask: u64,
+    pub block_mask: u64,
+    pub sky: Vec<[u8; 2048]>,
+    pub block: Vec<[u8; 2048]>,
+    pub wire_cache: std.bytes.Bytes,
+    pub has_spawner: bool,
+}
+
+fn light_wire_worker_batch(
+    batch: Vec<LightWireIn>,
+    start: u64,
+    step: u64,
+    dim: i32,
+    threshold: i32,
+) -> Vec<LightWireRes> needs { std.sys.Fs } {
+    let ls = crimson.lighting.Scratch.new()
+    let cs = std.compress.deflate.CompressScratch.new()
+    let cbuf: Vec<u8> = []
+    let out: Vec<LightWireRes> = []
+    let i = start
+    while i < batch.len() {
+        let item = batch[i]
+        let lo = crimson.lighting.propagate_sections_ro(item.cx, item.cz, item.sections, dim, mut ls)
+        let wo = crimson.chunk.Chunk.build_wire_ro(item.cx, item.cz, item.sections, item.surface_hm, lo.sky_mask, lo.block_mask, lo.sky, lo.block, threshold, mut cs, mut cbuf)
+        out.push(LightWireRes {
+            key: crimson.chunk.chunk_key(item.cx, item.cz),
+            sky_mask: lo.sky_mask,
+            block_mask: lo.block_mask,
+            sky: lo.sky,
+            block: lo.block,
+            wire_cache: move wo.wire_cache,
+            has_spawner: wo.has_spawner,
+        })
+        i += step
+    }
+    out
+}
+
+fn run_light_wire_parallel(lw_in: Vec<LightWireIn>, thr: i32) -> Vec<LightWireRes> needs { std.sys.Fs, std.tasks.Tasks } {
+    let r0: Vec<LightWireRes> = []; let r1: Vec<LightWireRes> = []
+    let r2: Vec<LightWireRes> = []; let r3: Vec<LightWireRes> = []
+    let r4: Vec<LightWireRes> = []; let r5: Vec<LightWireRes> = []
+    let r6: Vec<LightWireRes> = []; let r7: Vec<LightWireRes> = []
+    scope(max_concurrency = 8) {
+        let t0 = fork { light_wire_worker_batch(lw_in, 0u64, 8u64, 0, thr) }
+        let t1 = fork { light_wire_worker_batch(lw_in, 1u64, 8u64, 0, thr) }
+        let t2 = fork { light_wire_worker_batch(lw_in, 2u64, 8u64, 0, thr) }
+        let t3 = fork { light_wire_worker_batch(lw_in, 3u64, 8u64, 0, thr) }
+        let t4 = fork { light_wire_worker_batch(lw_in, 4u64, 8u64, 0, thr) }
+        let t5 = fork { light_wire_worker_batch(lw_in, 5u64, 8u64, 0, thr) }
+        let t6 = fork { light_wire_worker_batch(lw_in, 6u64, 8u64, 0, thr) }
+        let t7 = fork { light_wire_worker_batch(lw_in, 7u64, 8u64, 0, thr) }
+        r0 = std.tasks.Task.join_ok(move t0); r1 = std.tasks.Task.join_ok(move t1)
+        r2 = std.tasks.Task.join_ok(move t2); r3 = std.tasks.Task.join_ok(move t3)
+        r4 = std.tasks.Task.join_ok(move t4); r5 = std.tasks.Task.join_ok(move t5)
+        r6 = std.tasks.Task.join_ok(move t6); r7 = std.tasks.Task.join_ok(move t7)
+    }
+    let out: Vec<LightWireRes> = Vec.with_capacity(lw_in.len())
+    while r0.len() > 0u64 { let g: Option<LightWireRes> = try { .Some(r0.pop()?) } catch { _ => .None }; if g is .Some(x) { out.push(move x) } }
+    while r1.len() > 0u64 { let g: Option<LightWireRes> = try { .Some(r1.pop()?) } catch { _ => .None }; if g is .Some(x) { out.push(move x) } }
+    while r2.len() > 0u64 { let g: Option<LightWireRes> = try { .Some(r2.pop()?) } catch { _ => .None }; if g is .Some(x) { out.push(move x) } }
+    while r3.len() > 0u64 { let g: Option<LightWireRes> = try { .Some(r3.pop()?) } catch { _ => .None }; if g is .Some(x) { out.push(move x) } }
+    while r4.len() > 0u64 { let g: Option<LightWireRes> = try { .Some(r4.pop()?) } catch { _ => .None }; if g is .Some(x) { out.push(move x) } }
+    while r5.len() > 0u64 { let g: Option<LightWireRes> = try { .Some(r5.pop()?) } catch { _ => .None }; if g is .Some(x) { out.push(move x) } }
+    while r6.len() > 0u64 { let g: Option<LightWireRes> = try { .Some(r6.pop()?) } catch { _ => .None }; if g is .Some(x) { out.push(move x) } }
+    while r7.len() > 0u64 { let g: Option<LightWireRes> = try { .Some(r7.pop()?) } catch { _ => .None }; if g is .Some(x) { out.push(move x) } }
+    out
+}
+
+fn apply_light_wire_batch(mut s: Server, mut res: Vec<LightWireRes>) {
+    while res.len() > 0u64 {
+        let got: Option<LightWireRes> = try { .Some(res.pop()?) } catch { _ => .None }
+        if got is .Some(r) {
+            if s.chunks.remove(r.key) is .Some(ch) {
+                ch.light_sky_mask = 0u64
+                ch.light_block_mask = 0u64
+                ch.light_sky = []
+                ch.light_block = []
+                ch.has_light = false
+                ch.wire_cache = move r.wire_cache
+                ch.has_spawner = r.has_spawner
+                ch.wire_dirty = false
+                s.chunks.insert(r.key, move ch)
+            }
+        }
+    }
+}
+
+fn insert_gen_batch(mut s: Server, mut bv: Vec<crimson.chunk.Chunk>, count_gen: bool) {
+    while bv.len() > 0u64 {
+        let got: Option<crimson.chunk.Chunk> = try { .Some(bv.pop()?) } catch { _ => .None }
+        if got is .Some(ch) {
+            s.chunks.insert(crimson.chunk.chunk_key(ch.cx, ch.cz), move ch)
+            if count_gen { s.total_chunks_generated += 1 }
+        }
+    }
+}
+
+fn pregen_overworld_parallel(mut s: Server, keys: Vec<i64>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let thr = crimson.proto.COMPRESSION_THRESHOLD
+    let to_decorate: Vec<i64> = []
+    let terrain_missing: Vec<i64> = []
+    let terrain_seen: Set<i64> = Set.new()
+
+    // Pass 1: Load ALL saved .mca chunks in 3x3 neighborhood of requested keys FIRST!
+    let decor_seen: Set<i64> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let cx0 = crimson.chunk.chunk_key_x(key)
+        let cz0 = crimson.chunk.chunk_key_z(key)
+        for dx0 in (-1i32)..=1i32 {
+            for dz0 in (-1i32)..=1i32 {
+                let nk0 = crimson.chunk.chunk_key(cx0 + dx0, cz0 + dz0)
+                if s.chunks.get_view(nk0) is .None {
+                    let loaded = load_chunk_mca_into_server(mut s, 0, cx0 + dx0, cz0 + dz0, thr)
+                    if loaded is .Some(ch) {
+                        s.chunks.insert(nk0, move ch)
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Vanilla ChunkStatus.FULL — decorate requested keys AND their 8 neighbors so cross-chunk trees/ores/sculk bleed BEFORE sending!
+    for i in 0..keys.len() {
+        let key0 = keys[i]
+        let cx0 = crimson.chunk.chunk_key_x(key0)
+        let cz0 = crimson.chunk.chunk_key_z(key0)
+        for odx in (-1i32)..=1i32 {
+            for odz in (-1i32)..=1i32 {
+                let cx = cx0 + odx
+                let cz = cz0 + odz
+                let key = crimson.chunk.chunk_key(cx, cz)
+                if decor_seen.contains(key) { continue }
+                let already_full = if s.chunks.get_view(key) is .Some(ch) { ch.decorated } else { false }
+                if already_full { continue }
+                decor_seen.insert(key)
+                to_decorate.push(key)
+                for dx in (-1i32)..=1i32 {
+                    for dz in (-1i32)..=1i32 {
+                        let ncx = cx + dx
+                        let ncz = cz + dz
+                        let nk = crimson.chunk.chunk_key(ncx, ncz)
+                        if !terrain_seen.contains(nk) && !(s.chunks.get_view(nk) is .Some(_)) {
+                            let loaded_n = load_chunk_mca_into_server(mut s, 0, ncx, ncz, thr)
+                            if loaded_n is .Some(nch) {
+                                s.chunks.insert(nk, move nch)
+                                continue
+                            }
+                            terrain_seen.insert(nk)
+                            if s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
+                                terrain_missing.push(nk)
+                                continue
+                            }
+                            let (has_b, beard) = s.wg_pipe.collect_beardifier(0, ncx, ncz)
+                            if has_b {
+                                s.worldgen.generate_into_bearded(ncx, ncz, true, beard, mut s.gen_buf)
+                                let ch = crimson.chunk.Chunk.from_gen_undecorated(s.gen_buf)
+                                s.chunks.insert(nk, move ch)
+                                s.total_chunks_generated += 1
+                            } else {
+                                terrain_missing.push(nk)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if terrain_missing.len() > 2u64 {
+        let b0: Vec<crimson.chunk.Chunk> = []
+        let b1: Vec<crimson.chunk.Chunk> = []
+        let b2: Vec<crimson.chunk.Chunk> = []
+        let b3: Vec<crimson.chunk.Chunk> = []
+        let b4: Vec<crimson.chunk.Chunk> = []
+        let b5: Vec<crimson.chunk.Chunk> = []
+        let b6: Vec<crimson.chunk.Chunk> = []
+        let b7: Vec<crimson.chunk.Chunk> = []
+        scope(max_concurrency = 8) {
+            let t0 = fork { gen_terrain_worker_batch(s.worldgen, terrain_missing, 0u64, 8u64) }
+            let t1 = fork { gen_terrain_worker_batch(s.worldgen, terrain_missing, 1u64, 8u64) }
+            let t2 = fork { gen_terrain_worker_batch(s.worldgen, terrain_missing, 2u64, 8u64) }
+            let t3 = fork { gen_terrain_worker_batch(s.worldgen, terrain_missing, 3u64, 8u64) }
+            let t4 = fork { gen_terrain_worker_batch(s.worldgen, terrain_missing, 4u64, 8u64) }
+            let t5 = fork { gen_terrain_worker_batch(s.worldgen, terrain_missing, 5u64, 8u64) }
+            let t6 = fork { gen_terrain_worker_batch(s.worldgen, terrain_missing, 6u64, 8u64) }
+            let t7 = fork { gen_terrain_worker_batch(s.worldgen, terrain_missing, 7u64, 8u64) }
+            b0 = std.tasks.Task.join_ok(move t0)
+            b1 = std.tasks.Task.join_ok(move t1)
+            b2 = std.tasks.Task.join_ok(move t2)
+            b3 = std.tasks.Task.join_ok(move t3)
+            b4 = std.tasks.Task.join_ok(move t4)
+            b5 = std.tasks.Task.join_ok(move t5)
+            b6 = std.tasks.Task.join_ok(move t6)
+            b7 = std.tasks.Task.join_ok(move t7)
+        }
+        insert_gen_batch(mut s, mut b0, true); insert_gen_batch(mut s, mut b1, true)
+        insert_gen_batch(mut s, mut b2, true); insert_gen_batch(mut s, mut b3, true)
+        insert_gen_batch(mut s, mut b4, true); insert_gen_batch(mut s, mut b5, true)
+        insert_gen_batch(mut s, mut b6, true); insert_gen_batch(mut s, mut b7, true)
+    }
+
+    let do_par_lw = to_decorate.len() >= 4u64
+    for i in 0..to_decorate.len() {
+        let key = to_decorate[i]
+        let cx = crimson.chunk.chunk_key_x(key)
+        let cz = crimson.chunk.chunk_key_z(key)
+        let gen = s.wg_pipe.ensure_chunk_full_ex(
+            s.worldgen, 0, cx, cz, mut s.chunks, mut s.gen_buf,
+            mut s.light_scratch, thr, mut s.tx.cs, mut s.tx.cbuf, !do_par_lw,
+        )
+        s.total_chunks_generated += gen
+    }
+    if do_par_lw {
+        // Parallel Stage 3 BFS lighting + wire serialization & zlib deflate across 8 worker threads!
+        let lw_in: Vec<LightWireIn> = []
+        let lw_seen: Set<i64> = Set.new()
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if lw_seen.contains(key) { continue }
+            let need_lw = if s.chunks.get_view(key) is .Some(ch) { ch.wire_dirty } else { false }
+            if need_lw {
+                lw_seen.insert(key)
+                if s.chunks.remove(key) is .Some(ch) {
+                    let secs_m = move ch.sections
+                    let hm_m = move ch.surface_hm
+                    ch.sections = []
+                    ch.surface_hm = []
+                    let cx_v = ch.cx
+                    let cz_v = ch.cz
+                    s.chunks.insert(key, move ch)
+                    lw_in.push(LightWireIn {
+                        cx: cx_v,
+                        cz: cz_v,
+                        sections: move secs_m,
+                        surface_hm: move hm_m,
+                    })
+                }
+            }
+        }
+        if lw_in.len() > 0u64 {
+            let lw_res = run_light_wire_parallel(lw_in, thr)
+            while lw_in.len() > 0u64 {
+                let got_in: Option<LightWireIn> = try { .Some(lw_in.pop()?) } catch { _ => .None }
+                if got_in is .Some(it) {
+                    let k_in = crimson.chunk.chunk_key(it.cx, it.cz)
+                    if s.chunks.remove(k_in) is .Some(ch) {
+                        ch.sections = move it.sections
+                        ch.surface_hm = move it.surface_hm
+                        s.chunks.insert(k_in, move ch)
+                    }
+                }
+            }
+            apply_light_wire_batch(mut s, mut lw_res)
+        }
+    }
+}
+
+fn loaded_surface_y_at(s: Server, wx: i32, wz: i32) -> Option<i32> {
+    let cx = crimson.chunk.floor_div(wx, 16)
+    let cz = crimson.chunk.floor_div(wz, 16)
+    let lx = crimson.chunk.floor_mod(wx, 16).to_u64()
+    let lz = crimson.chunk.floor_mod(wz, 16).to_u64()
+    let key = crimson.chunk.chunk_key(cx, cz)
+    if s.chunks.get_view(key) is .Some(ch) {
+        if ch.decorated && ch.surface_hm.len() == 256u64 {
+            let top = ch.surface_hm[lz * 16 + lx] + crimson.chunk.MIN_Y
+            if s.cfg.level_type == crimson.wg_density.LEVEL_FLAT { return .Some(top) }
+            return .Some(if top < crimson.chunk.SEA_LEVEL { crimson.chunk.SEA_LEVEL + 1 } else { top })
+        }
+    }
+    .None
+}
+
+fn surface_y_at(mut s: Server, wx: i32, wz: i32) -> i32 needs { std.sys.Fs } {
+    let cx = crimson.chunk.floor_div(wx, 16)
+    let cz = crimson.chunk.floor_div(wz, 16)
+    let lx = crimson.chunk.floor_mod(wx, 16).to_u64()
+    let lz = crimson.chunk.floor_mod(wz, 16).to_u64()
+    ensure_chunk_loaded_dim(mut s, crimson.sim.DIM_OVERWORLD, cx, cz)
+    let key = crimson.chunk.chunk_key(cx, cz)
+    if s.chunks.get_view(key) is .Some(ch) {
+        if ch.surface_hm.len() == 256u64 {
+            let top = ch.surface_hm[lz * 16 + lx] + crimson.chunk.MIN_Y
+            if s.cfg.level_type == crimson.wg_density.LEVEL_FLAT { top } else if top < crimson.chunk.SEA_LEVEL { crimson.chunk.SEA_LEVEL + 1 } else { top }
+        } else {
+            80
+        }
+    } else {
+        80
+    }
+}
+
+fn ensure_chunk_loaded(mut s: Server, cx: i32, cz: i32) needs { std.sys.Fs } {
+    ensure_chunk_loaded_dim(mut s, crimson.sim.DIM_OVERWORLD, cx, cz)
+}
+
+fn ensure_chunk_loaded_dim(mut s: Server, dim: i32, cx: i32, cz: i32) needs { std.sys.Fs } {
+    let key = crimson.chunk.chunk_key(cx, cz)
+    let thr = crimson.proto.COMPRESSION_THRESHOLD
+    let wdir = s.cfg.world_dir
+    if dim == crimson.sim.DIM_THE_NETHER {
+        if s.nether_chunks.get_view(key) is .Some(ch) {
+            if ch.decorated { return }
+        } else {
+            let loaded = load_chunk_mca_into_server(mut s, -1, cx, cz, thr)
+            if loaded is .Some(ch) {
+                s.nether_chunks.insert(key, move ch)
+                return
+            }
+        }
+        let gen = s.wg_pipe.ensure_chunk_full(
+            s.worldgen, 1, cx, cz, mut s.nether_chunks, mut s.gen_buf,
+            mut s.light_scratch, thr, mut s.tx.cs, mut s.tx.cbuf,
+        )
+        s.total_chunks_generated += gen
+        return
+    }
+    if dim == crimson.sim.DIM_THE_END {
+        if s.end_chunks.get_view(key) is .Some(ch) {
+            if ch.decorated { return }
+        } else {
+            let loaded = load_chunk_mca_into_server(mut s, 1, cx, cz, thr)
+            if loaded is .Some(ch) {
+                s.end_chunks.insert(key, move ch)
+                return
+            }
+        }
+        let gen = s.wg_pipe.ensure_chunk_full(
+            s.worldgen, 2, cx, cz, mut s.end_chunks, mut s.gen_buf,
+            mut s.light_scratch, thr, mut s.tx.cs, mut s.tx.cbuf,
+        )
+        s.total_chunks_generated += gen
+        return
+    }
+    if s.chunks.get_view(key) is .Some(ch) {
+        if ch.decorated { return }
+    } else {
+        let loaded = load_chunk_mca_into_server(mut s, 0, cx, cz, thr)
+        if loaded is .Some(ch) {
+            s.chunks.insert(key, move ch)
+            return
+        }
+    }
+    let gen = s.wg_pipe.ensure_chunk_full(
+        s.worldgen, 0, cx, cz, mut s.chunks, mut s.gen_buf,
+        mut s.light_scratch, thr, mut s.tx.cs, mut s.tx.cbuf,
+    )
+    s.total_chunks_generated += gen
+}
+
+fn send_chunk_cached_dim(mut s: Server, dim: i32, mut out: std.bytes.Bytes, cx: i32, cz: i32) needs { std.sys.Fs } {
+    // Vanilla ChunkStatus.FULL: guarantee all 8 neighbors completed Stage 2 decoration before sending!
+    for ndx in (-1i32)..=1i32 {
+        for ndz in (-1i32)..=1i32 {
+            ensure_chunk_loaded_dim(mut s, dim, cx + ndx, cz + ndz)
+        }
+    }
+    let key = crimson.chunk.chunk_key(cx, cz)
+    if dim == crimson.sim.DIM_THE_NETHER {
+        let nr = if s.nether_chunks.get_view(key) is .Some(ch) {
+            if !ch.wire_dirty { out.push_bytes(ch.wire_cache.view_of()); s.total_chunks_sent += 1; return }
+            true
+        } else { false }
+        if nr {
+            if s.nether_chunks.remove(key) is .Some(ch) {
+                crimson.lighting.propagate_chunk(mut ch, 1, mut s.light_scratch)
+                crimson.chunk.Chunk.rebuild_wire(mut ch, crimson.proto.COMPRESSION_THRESHOLD, mut s.tx.cs, mut s.tx.cbuf)
+                out.push_bytes(ch.wire_cache.view_of())
+                s.nether_chunks.insert(key, move ch)
+                s.total_chunks_sent += 1
+            }
+        }
+        return
+    }
+    if dim == crimson.sim.DIM_THE_END {
+        let nr = if s.end_chunks.get_view(key) is .Some(ch) {
+            if !ch.wire_dirty { out.push_bytes(ch.wire_cache.view_of()); s.total_chunks_sent += 1; return }
+            true
+        } else { false }
+        if nr {
+            if s.end_chunks.remove(key) is .Some(ch) {
+                crimson.lighting.propagate_chunk(mut ch, 2, mut s.light_scratch)
+                crimson.chunk.Chunk.rebuild_wire(mut ch, crimson.proto.COMPRESSION_THRESHOLD, mut s.tx.cs, mut s.tx.cbuf)
+                out.push_bytes(ch.wire_cache.view_of())
+                s.end_chunks.insert(key, move ch)
+                s.total_chunks_sent += 1
+            }
+        }
+        return
+    }
+    let needs_rebuild = if s.chunks.get_view(key) is .Some(ch) {
+        if !ch.wire_dirty {
+            out.push_bytes(ch.wire_cache.view_of())
+            s.total_chunks_sent += 1
+            return
+        }
+        true
+    } else {
+        false
+    }
+    if needs_rebuild {
+        if s.chunks.remove(key) is .Some(ch) {
+            crimson.lighting.propagate_chunk(mut ch, 0, mut s.light_scratch)
+            crimson.chunk.Chunk.rebuild_wire(mut ch, crimson.proto.COMPRESSION_THRESHOLD, mut s.tx.cs, mut s.tx.cbuf)
+            out.push_bytes(ch.wire_cache.view_of())
+            s.chunks.insert(key, move ch)
+            s.total_chunks_sent += 1
+        }
+    }
+}
+
+fn world_set_block_dim(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32, state: u16) -> u16 needs { std.sys.Fs } {
+    let min_y = if dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MIN_Y } else { 0 }
+    let max_y = if dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MAX_Y } else { 255 }
+    if wy < min_y || wy > max_y {
+        return crimson.blocks.AIR
+    }
+    let cx = crimson.chunk.floor_div(wx, 16)
+    let cz = crimson.chunk.floor_div(wz, 16)
+    let lx = crimson.chunk.floor_mod(wx, 16).to_u64()
+    let lz = crimson.chunk.floor_mod(wz, 16).to_u64()
+    ensure_chunk_loaded_dim(mut s, dim, cx, cz)
+    let key = crimson.chunk.chunk_key(cx, cz)
+    let is_sp_blk = state == 2341u16 || (state >= 37624u16 && state <= 37635u16)
+    if dim == crimson.sim.DIM_THE_NETHER {
+        let .Some(ch) = s.nether_chunks.remove(key) else { return crimson.blocks.AIR }
+        let old = crimson.chunk.Chunk.get_block(ch, lx, wy, lz)
+        let was_dirty = ch.disk_dirty
+        let changed = crimson.chunk.Chunk.set_block(mut ch, lx, wy, lz, state, s.tables)
+        if is_sp_blk { ch.has_spawner = true }
+        if changed && !was_dirty { s.dirty_nether_keys.push(key) }
+        s.nether_chunks.insert(key, move ch)
+        if changed && crimson.lighting.light_props_differ(s.light_scratch, old, state) {
+            mark_light_dirty(mut s, dim, cx, cz)
+        }
+        return old
+    }
+    if dim == crimson.sim.DIM_THE_END {
+        let .Some(ch) = s.end_chunks.remove(key) else { return crimson.blocks.AIR }
+        let old = crimson.chunk.Chunk.get_block(ch, lx, wy, lz)
+        let was_dirty = ch.disk_dirty
+        let changed = crimson.chunk.Chunk.set_block(mut ch, lx, wy, lz, state, s.tables)
+        if is_sp_blk { ch.has_spawner = true }
+        if changed && !was_dirty { s.dirty_end_keys.push(key) }
+        s.end_chunks.insert(key, move ch)
+        if changed && crimson.lighting.light_props_differ(s.light_scratch, old, state) {
+            mark_light_dirty(mut s, dim, cx, cz)
+        }
+        return old
+    }
+    let .Some(ch) = s.chunks.remove(key) else { return crimson.blocks.AIR }
+    let old = crimson.chunk.Chunk.get_block(ch, lx, wy, lz)
+    let was_dirty = ch.disk_dirty
+    let should_relight = ch.decorated
+    let changed = crimson.chunk.Chunk.set_block(mut ch, lx, wy, lz, state, s.tables)
+    if is_sp_blk { ch.has_spawner = true }
+    if changed && !was_dirty {
+        s.dirty_chunk_keys.push(key)
+    }
+    s.chunks.insert(key, move ch)
+    if changed && should_relight && crimson.lighting.light_props_differ(s.light_scratch, old, state) {
+        mark_light_dirty(mut s, dim, cx, cz)
+    }
+    old
+}
+
+fn world_get_block_dim(s: Server, dim: i32, wx: i32, wy: i32, wz: i32) -> u16 {
+    let min_y = if dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MIN_Y } else { 0 }
+    let max_y = if dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MAX_Y } else { 255 }
+    if wy < min_y || wy > max_y {
+        return crimson.blocks.AIR
+    }
+    let cx = crimson.chunk.floor_div(wx, 16)
+    let cz = crimson.chunk.floor_div(wz, 16)
+    let lx = crimson.chunk.floor_mod(wx, 16).to_u64()
+    let lz = crimson.chunk.floor_mod(wz, 16).to_u64()
+    let key = crimson.chunk.chunk_key(cx, cz)
+    if dim == crimson.sim.DIM_THE_NETHER {
+        if s.nether_chunks.get_view(key) is .Some(ch) { return crimson.chunk.Chunk.get_block(ch, lx, wy, lz) }
+        return crimson.blocks.AIR
+    }
+    if dim == crimson.sim.DIM_THE_END {
+        if s.end_chunks.get_view(key) is .Some(ch) { return crimson.chunk.Chunk.get_block(ch, lx, wy, lz) }
+        return crimson.blocks.AIR
+    }
+    if s.chunks.get_view(key) is .Some(ch) {
+        crimson.chunk.Chunk.get_block(ch, lx, wy, lz)
+    } else {
+        crimson.blocks.AIR
+    }
+}
+
+fn enqueue_chunks_around(s: Server, mut c: Conn) {
+    let radius = c.view_dist
+    if c.queue_head >= c.chunk_queue.len() {
+        c.chunk_queue.clear()
+        c.queue_head = 0
+    }
+    for i in 0..s.spiral_dx.len() {
+        let dx = s.spiral_dx[i]
+        let dz = s.spiral_dz[i]
+        let ax = if dx < 0 { -dx } else { dx }
+        let az = if dz < 0 { -dz } else { dz }
+        if ax <= radius && az <= radius {
+            let cx = c.center_cx + dx
+            let cz = c.center_cz + dz
+            let key = crimson.chunk.chunk_key(cx, cz)
+            if !c.sent_chunks.contains(key) {
+                c.sent_chunks.insert(key)
+                c.chunk_queue.push(key)
+            }
+        }
+    }
+}
+
+fn send_signs_for_chunk_keys(mut s: Server, mut c: Conn, keys: Vec<i64>) {
+    if s.sign_keys.len() == 0u64 || keys.len() == 0u64 { return }
+    let thr = c.compression_threshold
+    for sgi in 0u64..s.sign_keys.len() {
+        let spk = s.sign_keys[sgi]
+        let (sgx, sgy, sgz) = crimson.proto.unpack_block_pos(spk)
+        let ck = crimson.chunk.chunk_key(crimson.chunk.floor_div(sgx, 16), crimson.chunk.floor_div(sgz, 16))
+        let matched = false
+        for ki in 0u64..keys.len() {
+            if keys[ki] == ck { matched = true; break }
+        }
+        if matched {
+            if s.signs.get_view(spk) is .Some(sg) {
+                crimson.packets.write_sign_block_entity_data_full(mut c.outbox, mut s.tx, thr, sgx, sgy, sgz, sg.be_kind, sg.front, sg.back, sg.waxed, sg.front_color, sg.front_glow, sg.back_color, sg.back_glow)
+            }
+        }
+    }
+}
+
+fn send_chunk_batch(mut s: Server, mut c: Conn, max_batch: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if c.awaiting_batch_ack || c.queue_head >= c.chunk_queue.len() {
+        return
+    }
+    let avail = c.chunk_queue.len() - c.queue_head
+    let count = if avail < max_batch { avail } else { max_batch }
+    if count == 0 { return }
+    if c.dim == crimson.sim.DIM_OVERWORLD {
+        let batch_keys: Vec<i64> = Vec.with_capacity(count)
+        for i in 0..count {
+            batch_keys.push(c.chunk_queue[c.queue_head + i])
+        }
+        pregen_overworld_parallel(mut s, batch_keys)
+    }
+    let thr = c.compression_threshold
+    crimson.packets.write_chunk_batch_start(mut c.outbox, mut s.tx, thr)
+    let sent_n: i32 = 0
+    let sent_keys: Vec<i64> = []
+    for _ in 0..count {
+        let key = c.chunk_queue[c.queue_head]
+        c.queue_head += 1
+        if !c.sent_chunks.contains(key) { continue }
+        let cx = crimson.chunk.chunk_key_x(key)
+        let cz = crimson.chunk.chunk_key_z(key)
+        c.delivered_chunks.insert(key)
+        send_chunk_cached_dim(mut s, c.dim, mut c.outbox, cx, cz)
+        if s.sign_keys.len() > 0u64 { sent_keys.push(key) }
+        sent_n += 1
+    }
+    crimson.packets.write_chunk_batch_finished(mut c.outbox, mut s.tx, thr, sent_n)
+    c.awaiting_batch_ack = true
+    if sent_keys.len() > 0u64 { send_signs_for_chunk_keys(mut s, mut c, sent_keys) }
+    if c.queue_head >= c.chunk_queue.len() {
+        c.chunk_queue.clear()
+        c.queue_head = 0
+    }
+}
+
+
+fn chunk_neighbors_decorated(s: Server, cx: i32, cz: i32) -> bool {
+    for dx in (-1i32)..=1i32 {
+        for dz in (-1i32)..=1i32 {
+            let nk = crimson.chunk.chunk_key(cx + dx, cz + dz)
+            let ok = if s.chunks.get_view(nk) is .Some(ch) { ch.decorated } else { false }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+fn drain_bg_chunks(mut s: Server, done_ch: std.sync.Channel<BgDone>) -> u64 {
+    let out: Vec<BgDone> = []
+    let n = std.sync.Channel.drain(done_ch, mut out)
+    if n == 0u64 { return 0u64 }
+    while out.len() > 0u64 {
+        let got: Option<BgDone> = try { .Some(out.pop()?) } catch { _ => .None }
+        let .Some(item) = got else { continue }
+        match item {
+            .Terrain { key, ch } => {
+                let _ = s.pending_terrain.remove(key)
+                if !(s.chunks.get_view(key) is .Some(_)) && !s.decor_locked.contains(key) {
+                    s.chunks.insert(key, move ch)
+                    s.total_chunks_generated += 1
+                }
+            },
+            .Decorate3x3 { key, cx, cz, chunks9 } => {
+                let _ = key
+                if s.decor_inflight > 0u64 { s.decor_inflight -= 1u64 }
+                let idx_i: i32 = 8
+                while chunks9.len() > 0u64 {
+                    let popped: Option<crimson.chunk.Chunk> = try { .Some(chunks9.pop()?) } catch { _ => .None }
+                    if popped is .Some(ch) {
+                        let dx = idx_i / 3
+                        let dz = idx_i % 3
+                        let nk = crimson.chunk.chunk_key(cx + dx - 1, cz + dz - 1)
+                        let _ = s.decor_locked.remove(nk)
+                        s.chunks.insert(nk, move ch)
+                    }
+                    idx_i -= 1
+                }
+            },
+            .LightWire { key, sections, surface_hm, wire_cache, has_spawner, rt_mask } => {
+                let _ = s.pending_lw.remove(key)
+                if s.chunks.remove(key) is .Some(ch) {
+                    ch.sections = move sections
+                    ch.surface_hm = move surface_hm
+                    ch.light_sky_mask = 0u64
+                    ch.light_block_mask = 0u64
+                    ch.light_sky = []
+                    ch.light_block = []
+                    ch.has_light = false
+                    ch.wire_cache = move wire_cache
+                    ch.has_spawner = has_spawner
+                    ch.rt_mask = rt_mask
+                    ch.wire_dirty = false
+                    ch.wg_hm_ws = []
+                    ch.wg_hm_of = []
+                    ch.wg_hm_mb = []
+                    ch.wg_hm_mbnl = []
+                    s.chunks.insert(key, move ch)
+                }
+            },
+            .Relight3x3 { dim, entries, pkts } => {
+                while entries.len() > 0u64 && pkts.len() > 0u64 {
+                    let e_opt: Option<crimson.lighting.ChunkLightEntry> = try { .Some(entries.pop()?) } catch { _ => .None }
+                    let p_opt: Option<std.bytes.Bytes> = try { .Some(pkts.pop()?) } catch { _ => .None }
+                    let .Some(entry) = e_opt else { continue }
+                    let .Some(pkt) = p_opt else { continue }
+                    let nkey = crimson.chunk.chunk_key(entry.cx, entry.cz)
+                    let changed = false
+                    if dim == crimson.sim.DIM_THE_NETHER {
+                        if s.nether_chunks.remove(nkey) is .Some(ch) {
+                            if !crimson.lighting.chunk_light_equals(ch, entry.out) {
+                                ch.light_sky_mask = entry.out.sky_mask
+                                ch.light_block_mask = entry.out.block_mask
+                                ch.light_sky = entry.out.sky.clone()
+                                ch.light_block = entry.out.block.clone()
+                                ch.has_light = true
+                                ch.wire_dirty = true
+                                changed = true
+                            }
+                            s.nether_chunks.insert(nkey, move ch)
+                        }
+                    } else if dim == crimson.sim.DIM_THE_END {
+                        if s.end_chunks.remove(nkey) is .Some(ch) {
+                            if !crimson.lighting.chunk_light_equals(ch, entry.out) {
+                                ch.light_sky_mask = entry.out.sky_mask
+                                ch.light_block_mask = entry.out.block_mask
+                                ch.light_sky = entry.out.sky.clone()
+                                ch.light_block = entry.out.block.clone()
+                                ch.has_light = true
+                                ch.wire_dirty = true
+                                changed = true
+                            }
+                            s.end_chunks.insert(nkey, move ch)
+                        }
+                    } else {
+                        if !s.decor_locked.contains(nkey) && !s.pending_lw.contains(nkey) {
+                            if s.chunks.remove(nkey) is .Some(ch) {
+                                if !crimson.lighting.chunk_light_equals(ch, entry.out) {
+                                    ch.light_sky_mask = entry.out.sky_mask
+                                    ch.light_block_mask = entry.out.block_mask
+                                    ch.light_sky = entry.out.sky.clone()
+                                    ch.light_block = entry.out.block.clone()
+                                    ch.has_light = true
+                                    ch.wire_dirty = true
+                                    changed = true
+                                }
+                                s.chunks.insert(nkey, move ch)
+                            }
+                        }
+                    }
+                    if changed {
+                        s.pending_light_bcasts.push((dim, move pkt))
+                    }
+                }
+            },
+        }
+    }
+    n
+}
+
+fn try_load_ow_cached(mut s: Server, cx: i32, cz: i32, thr: i32) -> bool needs { std.sys.Fs } {
+    let rx = crimson.chunk.floor_div(cx, 32)
+    let rz = crimson.chunk.floor_div(cz, 32)
+    let rk = crimson.chunk.chunk_key(rx, rz)
+    if s.missing_regions.contains(rk) { return false }
+    let rpath1 = crimson.persist.mca_region_path(s.cfg.world_dir, 0, rx, rz)
+    let rpath2 = crimson.persist.mca_legacy_region_path(s.cfg.world_dir, 0, rx, rz)
+    if !(std.sys.Fs.exists(rpath1) ?? false) && !(std.sys.Fs.exists(rpath2) ?? false) {
+        s.missing_regions.insert(rk)
+        return false
+    }
+    let loaded = load_chunk_mca_into_server(mut s, 0, cx, cz, thr)
+    if loaded is .Some(ch) {
+        s.chunks.insert(crimson.chunk.chunk_key(cx, cz), move ch)
+        return true
+    }
+    false
+}
+
+fn pump_async_chunks(
+    mut s: Server,
+    struct_req_ch: std.sync.Channel<BgStructReq>,
+    req_ch: std.sync.Channel<BgReq>,
+    done_ch: std.sync.Channel<BgDone>,
+) needs { std.sys.Fs } {
+    let _ = drain_bg_chunks(mut s, done_ch)
+    let thr = crimson.proto.COMPRESSION_THRESHOLD
+
+    // Step A: Discover needed Overworld chunks across ALL online players (lookahead 80 per player)
+    // ZERO worldgen or structure computation on the main thread — everything dispatches to bg_struct_worker + 6 bg_chunk_workers!
+    let lw_candidates: Vec<i64> = []
+    let lw_cand_seen: Set<i64> = Set.new()
+    let look_seen: Set<i64> = Set.new()
+    let decor_checked: Set<i64> = Set.new()
+    let submitted_terrain: u64 = 0u64
+
+    let n_fds = s.active_fds.len()
+    let fd_off = if n_fds > 0u64 { (s.tick_count.to_u64()) % n_fds } else { 0u64 }
+    for fi_raw in 0..n_fds {
+        let fi = (fi_raw + fd_off) % n_fds
+        let fd = s.active_fds[fi]
+        let idx = fd.to_u64()
+        let qkeys: Vec<i64> = []
+        if s.conns[idx] is .Some(c) {
+            if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD && c.queue_head < c.chunk_queue.len() {
+                let qi = c.queue_head
+                let picked: u64 = 0u64
+                while qi < c.chunk_queue.len() && picked < 24u64 {
+                    let k = c.chunk_queue[qi]
+                    qi += 1u64
+                    if c.sent_chunks.contains(k) && !c.delivered_chunks.contains(k) {
+                        qkeys.push(k)
+                        picked += 1u64
+                    }
+                }
+            }
+        }
+        for ki in 0..qkeys.len() {
+            let key = qkeys[ki]
+            if look_seen.contains(key) { continue }
+            look_seen.insert(key)
+            let cx = crimson.chunk.chunk_key_x(key)
+            let cz = crimson.chunk.chunk_key_z(key)
+
+            let self_ready = if s.chunks.get_view(key) is .Some(ch) {
+                ch.decorated && !ch.wire_dirty && !s.pending_lw.contains(key) && ch.sections.len() > 0u64
+            } else { false }
+            if self_ready && chunk_neighbors_decorated(s, cx, cz) {
+                continue
+            }
+
+            // Ensure all 9 chunks (center + 8 decoration neighbors) have Stage 1 terrain -> Stage 2 decor
+            let all9_dec = true
+            for ndx in (-1i32)..=1i32 {
+                for ndz in (-1i32)..=1i32 {
+                    let ncx = cx + ndx
+                    let ncz = cz + ndz
+                    let nk = crimson.chunk.chunk_key(ncx, ncz)
+                    let ndec = if s.chunks.get_view(nk) is .Some(nch) { nch.decorated } else { false }
+                    if ndec { continue }
+                    all9_dec = false
+                    if decor_checked.contains(nk) { continue }
+                    decor_checked.insert(nk)
+
+                    let all9_ter = true
+                    for tdx in (-1i32)..=1i32 {
+                        for tdz in (-1i32)..=1i32 {
+                            let tcx = ncx + tdx
+                            let tcz = ncz + tdz
+                            let tk = crimson.chunk.chunk_key(tcx, tcz)
+                            if s.decor_locked.contains(tk) {
+                                all9_ter = false
+                            } else if !(s.chunks.get_view(tk) is .Some(_)) {
+                                if !try_load_ow_cached(mut s, tcx, tcz, thr) {
+                                    all9_ter = false
+                                    if !s.pending_terrain.contains(tk) && s.pending_terrain.len() < 48u64 && submitted_terrain < 32u64 {
+                                        s.pending_terrain.insert(tk)
+                                        let _ = std.sync.Channel.send(struct_req_ch, .CheckTerrain { key: tk })
+                                        submitted_terrain += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if all9_ter && !s.decor_queued.contains(nk) && !s.decor_locked.contains(nk) {
+                        s.decor_queued.insert(nk)
+                        s.decor_queue.push(nk)
+                    }
+                }
+            }
+            if all9_dec && !lw_cand_seen.contains(key) {
+                lw_cand_seen.insert(key)
+                lw_candidates.push(key)
+            }
+        }
+    }
+
+    // Step B: 100% Off-Thread Stage 2 Decoration (Structures on bg_struct_worker + Features across 6 bg_chunk_workers!)
+    let deferred_decor: Vec<i64> = []
+    let scanned_dec: u64 = 0u64
+    while s.decor_head < s.decor_queue.len() && scanned_dec < 256u64 && s.decor_inflight < 48u64 {
+        scanned_dec += 1u64
+        let dk = s.decor_queue[s.decor_head]
+        s.decor_head += 1u64
+        let _ = s.decor_queued.remove(dk)
+        if s.decor_locked.contains(dk) {
+            deferred_decor.push(dk)
+            continue
+        }
+        let already = if s.chunks.get_view(dk) is .Some(ch) { ch.decorated } else { false }
+        if already { continue }
+        let dcx = crimson.chunk.chunk_key_x(dk)
+        let dcz = crimson.chunk.chunk_key_z(dk)
+
+        // Verify all 9 chunks in 3x3 are present, unlocked, and not in pending_lw
+        let ok9 = true
+        let any_locked = false
+        let any_dirty = false
+        for dx in (-1i32)..=1i32 {
+            for dz in (-1i32)..=1i32 {
+                let nk = crimson.chunk.chunk_key(dcx + dx, dcz + dz)
+                if s.decor_locked.contains(nk) || s.pending_lw.contains(nk) {
+                    any_locked = true; ok9 = false; break
+                }
+                if s.chunks.get_view(nk) is .Some(nch) {
+                    if nch.disk_dirty { any_dirty = true }
+                    if nch.sections.len() == 0u64 { any_locked = true; ok9 = false; break }
+                } else {
+                    ok9 = false; break
+                }
+            }
+            if !ok9 { break }
+        }
+        if !ok9 {
+            if any_locked { deferred_decor.push(dk) }
+            continue
+        }
+
+        // Dispatch 100% off-thread to bg_struct_worker -> 6 bg_chunk_workers! (0.000 ms main-thread cost, even if any_dirty!)
+        let chunks9: Vec<crimson.chunk.Chunk> = Vec.with_capacity(9u64)
+        for dx in (-1i32)..=1i32 {
+            for dz in (-1i32)..=1i32 {
+                let nk = crimson.chunk.chunk_key(dcx + dx, dcz + dz)
+                if s.chunks.remove(nk) is .Some(ch) {
+                    s.decor_locked.insert(nk)
+                    chunks9.push(move ch)
+                }
+            }
+        }
+        if chunks9.len() == 9u64 {
+            s.decor_inflight += 1u64
+            let _ = std.sync.Channel.send(struct_req_ch, .CheckDecorate3x3 {
+                key: dk,
+                cx: dcx,
+                cz: dcz,
+                seed: s.world_seed,
+                force_full: any_dirty,
+                chunks9: move chunks9,
+            })
+        }
+    }
+    for di in 0..deferred_decor.len() {
+        let ddk = deferred_decor[di]
+        if !s.decor_queued.contains(ddk) {
+            s.decor_queued.insert(ddk)
+            s.decor_queue.push(ddk)
+        }
+    }
+    if s.decor_head >= s.decor_queue.len() {
+        s.decor_queue.clear()
+        s.decor_head = 0u64
+    } else if s.decor_head > 256u64 {
+        let rem: Vec<i64> = Vec.with_capacity(s.decor_queue.len() - s.decor_head)
+        let ri = s.decor_head
+        while ri < s.decor_queue.len() { rem.push(s.decor_queue[ri]); ri += 1u64 }
+        s.decor_queue = move rem
+        s.decor_head = 0u64
+    }
+
+    // Step C: Dispatch Stage 3 Lighting + Wire Compression to 6 background workers for FULL chunks!
+    for li in 0..lw_candidates.len() {
+        let lk = lw_candidates[li]
+        if s.pending_lw.contains(lk) || s.decor_locked.contains(lk) { continue }
+        let lcx = crimson.chunk.chunk_key_x(lk)
+        let lcz = crimson.chunk.chunk_key_z(lk)
+        let need_lw = if s.chunks.get_view(lk) is .Some(ch) {
+            ch.decorated && ch.wire_dirty && ch.sections.len() > 0u64
+        } else { false }
+        if need_lw && chunk_neighbors_decorated(s, lcx, lcz) {
+            if s.chunks.remove(lk) is .Some(ch) {
+                let secs_m = move ch.sections
+                let hm_m = move ch.surface_hm
+                ch.sections = []
+                ch.surface_hm = []
+                let cx_v = ch.cx
+                let cz_v = ch.cz
+                s.chunks.insert(lk, move ch)
+                s.pending_lw.insert(lk)
+                let _ = std.sync.Channel.send(req_ch, .LightWire {
+                    key: lk,
+                    cx: cx_v,
+                    cz: cz_v,
+                    sections: move secs_m,
+                    surface_hm: move hm_m,
+                    dim: 0,
+                    threshold: thr,
+                })
+            }
+        }
+    }
+    let _ = drain_bg_chunks(mut s, done_ch)
+}
+
+fn flush_ready_chunks_all(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    for i in 0..s.active_fds.len() {
+        let fd = s.active_fds[i]
+        let idx = fd.to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        let .Some(c) = held else { continue }
+        if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD && !c.awaiting_batch_ack && c.queue_head < c.chunk_queue.len() {
+            let b = c.chunks_per_tick.to_u64()
+            let batch = if b < 8u64 { 8u64 } else if b > 64u64 { 64u64 } else { b }
+            send_chunk_batch_ready(mut s, mut c, batch)
+            if c.outbox.len() > 0u64 {
+                let _ = flush_conn(mut poll, mut c)
+            }
+        }
+        let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
+    }
+}
+
+fn send_chunk_batch_ready(mut s: Server, mut c: Conn, max_batch: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if c.awaiting_batch_ack || c.queue_head >= c.chunk_queue.len() {
+        return
+    }
+    if c.dim != crimson.sim.DIM_OVERWORLD {
+        // Non-Overworld (Nether / End): prune forgotten keys and cap to 8/tick so event loop never stalls
+        while c.queue_head < c.chunk_queue.len() && !c.sent_chunks.contains(c.chunk_queue[c.queue_head]) {
+            c.queue_head += 1u64
+        }
+        let nb = if max_batch > 8u64 { 8u64 } else { max_batch }
+        send_chunk_batch(mut s, mut c, nb)
+        return
+    }
+    // Overworld: ZERO-BLOCKING send of ready chunks + ZERO resent (drops forgotten keys cleanly!)
+    let ready_keys: Vec<i64> = Vec.with_capacity(max_batch)
+    let pending_keys: Vec<i64> = []
+    let qi = c.queue_head
+    let scanned: u64 = 0u64
+    let skipped_stale: u64 = 0u64
+    let batch_seen: Set<i64> = Set.new()
+    while qi < c.chunk_queue.len() && ready_keys.len() < max_batch && scanned < 48u64 {
+        let key = c.chunk_queue[qi]
+        qi += 1u64
+        if !c.sent_chunks.contains(key) || c.delivered_chunks.contains(key) || batch_seen.contains(key) {
+            skipped_stale += 1u64
+            continue // Forgotten or already delivered — ZERO resent!
+        }
+        batch_seen.insert(key)
+        scanned += 1u64
+        let cx = crimson.chunk.chunk_key_x(key)
+        let cz = crimson.chunk.chunk_key_z(key)
+        let is_ready = if s.chunks.get_view(key) is .Some(ch) {
+            ch.decorated && !ch.wire_dirty && !s.pending_lw.contains(key) && ch.sections.len() > 0u64
+        } else { false }
+        if is_ready && chunk_neighbors_decorated(s, cx, cz) {
+            ready_keys.push(key)
+        } else {
+            pending_keys.push(key)
+        }
+    }
+    // Only compact queue when we actually sent ready chunks or pruned stale keys!
+    if ready_keys.len() > 0u64 || skipped_stale > 0u64 {
+        let tail_len = if qi < c.chunk_queue.len() { c.chunk_queue.len() - qi } else { 0u64 }
+        let new_q: Vec<i64> = Vec.with_capacity(pending_keys.len() + tail_len)
+        for pi in 0..pending_keys.len() { new_q.push(pending_keys[pi]) }
+        while qi < c.chunk_queue.len() {
+            let k = c.chunk_queue[qi]
+            if c.sent_chunks.contains(k) { new_q.push(k) }
+            qi += 1u64
+        }
+        c.chunk_queue = move new_q
+        c.queue_head = 0u64
+    }
+    if ready_keys.len() == 0u64 { return }
+    let thr = c.compression_threshold
+    crimson.packets.write_chunk_batch_start(mut c.outbox, mut s.tx, thr)
+    for ri in 0..ready_keys.len() {
+        let key = ready_keys[ri]
+        if s.chunks.get_view(key) is .Some(ch) {
+            c.delivered_chunks.insert(key)
+            c.outbox.push_bytes(ch.wire_cache.view_of())
+            s.total_chunks_sent += 1
+        }
+    }
+    crimson.packets.write_chunk_batch_finished(mut c.outbox, mut s.tx, thr, ready_keys.len().to_i32())
+    c.awaiting_batch_ack = true
+    if s.sign_keys.len() > 0u64 { send_signs_for_chunk_keys(mut s, mut c, ready_keys) }
+}
+
+fn evict_far_ow_chunks(mut s: Server) needs { std.sys.Fs } {
+    // Prune dead mob entries from auxiliary brain/path maps so long-running servers stay flat!
+    if s.tick_count % 100i64 == 0i64 && s.mob_paths.len() > 64u64 {
+        let live_eids: Set<i32> = Set.new()
+        for mi in 0u64..s.mobs.len() {
+            if !s.mobs[mi].dead { live_eids.insert(s.mobs[mi].eid) }
+        }
+        let dead_p: Vec<i32> = []
+        for k in s.mob_paths.keys_view() { if !live_eids.contains(k) { dead_p.push(k) } }
+        for i in 0u64..dead_p.len() {
+            let ek = dead_p[i]
+            let _ = s.mob_paths.remove(ek)
+            let _ = s.mob_path_idx.remove(ek)
+            let _ = s.mob_path_cd.remove(ek)
+            let _ = s.warden_brains.remove(ek)
+            let _ = s.villager_brains.remove(ek)
+            let _ = s.bee_brains.remove(ek)
+            let _ = s.sniffer_brains.remove(ek)
+            let _ = s.panda_genes.remove(ek)
+            let _ = s.fox_brains.remove(ek)
+            let _ = s.mob_tags.remove(ek)
+            let _ = s.mob_custom_names.remove(ek)
+            let _ = s.mob_ai_states.remove(ek)
+        }
+    }
+    // Also evict Nether/End chunks when far & idle!
+    if s.nether_chunks.len() > 192u64 {
+        let n_drop: Vec<i64> = []
+        for k in s.nether_chunks.keys_view() {
+            if n_drop.len() >= 64u64 { break }
+            let near_n = false
+            let cx = crimson.chunk.chunk_key_x(k); let cz = crimson.chunk.chunk_key_z(k)
+            for fi in 0..s.active_fds.len() {
+                if s.conns[s.active_fds[fi].to_u64()] is .Some(c) {
+                    if c.state == .Play && c.dim == crimson.sim.DIM_THE_NETHER {
+                        let dx = cx - c.center_cx; let dz = cz - c.center_cz
+                        let adx = if dx < 0 { -dx } else { dx }; let adz = if dz < 0 { -dz } else { dz }
+                        if adx <= s.cfg.view_distance + 2 && adz <= s.cfg.view_distance + 2 { near_n = true; break }
+                    }
+                }
+            }
+            if !near_n { n_drop.push(k) }
+        }
+        for i in 0u64..n_drop.len() {
+            if s.nether_chunks.remove(n_drop[i]) is .Some(ch) {
+                if ch.disk_dirty {
+                    let _ = crimson.persist.save_chunk_mca_dim(s.cfg.world_dir, crimson.sim.DIM_THE_NETHER, ch, s.anvil_lut, mut s.tx.cs, mut s.tx.cbuf)
+                }
+            }
+        }
+    }
+    if s.end_chunks.len() > 192u64 {
+        let e_drop: Vec<i64> = []
+        for k in s.end_chunks.keys_view() {
+            if e_drop.len() >= 64u64 { break }
+            let near_e = false
+            let cx = crimson.chunk.chunk_key_x(k); let cz = crimson.chunk.chunk_key_z(k)
+            for fi in 0..s.active_fds.len() {
+                if s.conns[s.active_fds[fi].to_u64()] is .Some(c) {
+                    if c.state == .Play && c.dim == crimson.sim.DIM_THE_END {
+                        let dx = cx - c.center_cx; let dz = cz - c.center_cz
+                        let adx = if dx < 0 { -dx } else { dx }; let adz = if dz < 0 { -dz } else { dz }
+                        if adx <= s.cfg.view_distance + 2 && adz <= s.cfg.view_distance + 2 { near_e = true; break }
+                    }
+                }
+            }
+            if !near_e { e_drop.push(k) }
+        }
+        for i in 0u64..e_drop.len() {
+            if s.end_chunks.remove(e_drop[i]) is .Some(ch) {
+                if ch.disk_dirty {
+                    let _ = crimson.persist.save_chunk_mca_dim(s.cfg.world_dir, crimson.sim.DIM_THE_END, ch, s.anvil_lut, mut s.tx.cs, mut s.tx.cbuf)
+                }
+            }
+        }
+    }
+    let ow_limit: u64 = if s.online_play == 0u64 { 96u64 } else { 320u64 }
+    if s.chunks.len() <= ow_limit { return }
+    let p_cx: Vec<i32> = []
+    let p_cz: Vec<i32> = []
+    let p_seen: Set<i64> = Set.new()
+    let keep_r = if s.online_play == 0u64 { 3 } else { s.cfg.view_distance + 2 }
+    let cell_sz = if keep_r > 0 { keep_r } else { 1 }
+    let p_cell_head: Map<i64, i64> = Map.new()
+    let p_cell_next: Vec<i64> = []
+    let scx = crimson.chunk.floor_div(s.spawn_x, 16)
+    let scz = crimson.chunk.floor_div(s.spawn_z, 16)
+    p_seen.insert(crimson.chunk.chunk_key(scx, scz))
+    p_cx.push(scx); p_cz.push(scz)
+    let sk_cell = crimson.chunk.chunk_key(crimson.chunk.floor_div(scx, cell_sz), crimson.chunk.floor_div(scz, cell_sz))
+    p_cell_next.push(-1i64)
+    p_cell_head.insert(sk_cell, 0i64)
+    let min_px: i32 = scx; let max_px: i32 = scx
+    let min_pz: i32 = scz; let max_pz: i32 = scz
+    for fi in 0..s.active_fds.len() {
+        let fd = s.active_fds[fi]
+        let idx = fd.to_u64()
+        if s.conns[idx] is .Some(c) {
+            if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD {
+                let pk = crimson.chunk.chunk_key(c.center_cx, c.center_cz)
+                if !p_seen.contains(pk) {
+                    p_seen.insert(pk)
+                    let pid = p_cx.len().to_i64()
+                    p_cx.push(c.center_cx)
+                    p_cz.push(c.center_cz)
+                    let cck = crimson.chunk.chunk_key(
+                        crimson.chunk.floor_div(c.center_cx, cell_sz),
+                        crimson.chunk.floor_div(c.center_cz, cell_sz),
+                    )
+                    let prev_pc = p_cell_head.get(cck) ?? -1i64
+                    p_cell_next.push(prev_pc)
+                    p_cell_head.insert(cck, pid)
+                    if c.center_cx < min_px { min_px = c.center_cx }
+                    if c.center_cx > max_px { max_px = c.center_cx }
+                    if c.center_cz < min_pz { min_pz = c.center_cz }
+                    if c.center_cz > max_pz { max_pz = c.center_cz }
+                }
+            }
+        }
+    }
+    let to_drop: Vec<i64> = []
+    for k in s.chunks.keys_view() {
+        if to_drop.len() >= 192u64 { break }
+        if s.pending_lw.contains(k) || s.decor_queued.contains(k) || s.decor_locked.contains(k) { continue }
+        let cx = crimson.chunk.chunk_key_x(k)
+        let cz = crimson.chunk.chunk_key_z(k)
+        let near = false
+        if cx >= min_px - keep_r && cx <= max_px + keep_r && cz >= min_pz - keep_r && cz <= max_pz + keep_r {
+            let bcx = crimson.chunk.floor_div(cx, cell_sz)
+            let bcz = crimson.chunk.floor_div(cz, cell_sz)
+            for ox in (-1i32)..=1i32 {
+                if near { break }
+                for oz in (-1i32)..=1i32 {
+                    let cur_pc = p_cell_head.get(crimson.chunk.chunk_key(bcx + ox, bcz + oz)) ?? -1i64
+                    while cur_pc >= 0i64 {
+                        let pi = cur_pc.to_u64()
+                        let dx = cx - p_cx[pi]
+                        let dz = cz - p_cz[pi]
+                        let adx = if dx < 0 { -dx } else { dx }
+                        let adz = if dz < 0 { -dz } else { dz }
+                        if adx <= keep_r && adz <= keep_r { near = true; break }
+                        cur_pc = p_cell_next[pi]
+                    }
+                    if near { break }
+                }
+            }
+        }
+        if !near {
+            if s.chunks.get_view(k) is .Some(ch) {
+                if ch.sections.len() > 0u64 { to_drop.push(k) }
+            }
+        }
+    }
+    for di in 0..to_drop.len() {
+        let dk = to_drop[di]
+        if s.chunks.remove(dk) is .Some(ch) {
+            if ch.disk_dirty {
+                let _ = crimson.persist.save_chunk_mca(s.cfg.world_dir, ch, s.anvil_lut, mut s.tx.cs, mut s.tx.cbuf)
+            }
+        }
+    }
+}
+
+fn update_player_chunks(mut s: Server, mut c: Conn, new_cx: i32, new_cz: i32) {
+    if new_cx == c.center_cx && new_cz == c.center_cz { return }
+    let thr = c.compression_threshold
+    let old_cx = c.center_cx
+    let old_cz = c.center_cz
+    let rad = c.view_dist
+    c.center_cx = new_cx
+    c.center_cz = new_cz
+    crimson.packets.write_chunk_cache_center(mut c.outbox, mut s.tx, thr, new_cx, new_cz)
+
+    // Exact MC 26.4.1 ChunkTrackingView.difference & TicketManager update
+    let _ = s.tickets.remove_with_radius(crimson.ws_spawn_chunks.TT_PLAYER_LOADING, old_cx, old_cz, rad)
+    let _ = s.tickets.add_with_radius(crimson.ws_spawn_chunks.TT_PLAYER_LOADING, new_cx, new_cz, rad)
+    let old_v = crimson.ws_spawn_chunks.ChunkTrackingView { center_x: old_cx, center_z: old_cz, view_distance: rad }
+    let new_v = crimson.ws_spawn_chunks.ChunkTrackingView { center_x: new_cx, center_z: new_cz, view_distance: rad }
+    let diff = crimson.ws_spawn_chunks.chunk_view_difference(old_v, new_v)
+    let ri: u64 = 0u64
+    while ri < diff.removed.len() {
+        let pos = diff.removed[ri]
+        let key = crimson.chunk.chunk_key(pos.cx, pos.cz)
+        if c.sent_chunks.contains(key) {
+            let _ = c.sent_chunks.remove(key)
+        }
+        if c.delivered_chunks.contains(key) {
+            let _ = c.delivered_chunks.remove(key)
+            crimson.packets.write_forget_chunk(mut c.outbox, mut s.tx, thr, pos.cx, pos.cz)
+        }
+        ri += 1u64
+    }
+    enqueue_chunks_around(s, mut c)
+}
+
+// ---- Dropped Item Entities ----
+

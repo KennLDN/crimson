@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.auth
+
+// Real Vanilla MC 26.4.1 Online-Mode Mojang Session Verification (`hasJoined`)
+// Supports official `https://sessionserver.mojang.com/session/minecraft/hasJoined`
+// as well as configurable `SESSION_SERVER_URL` / `session-server-url` for local testing.
+
+pub struct ProfileProperty {
+    pub name: str,
+    pub value: str,
+    pub signature: Option<str>,
+}
+
+pub struct VerifiedProfile {
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub name: str,
+    pub properties: Vec<ProfileProperty>,
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    -1i64
+}
+
+pub fn parse_uuid_hex(s: str) -> Option<(u64, u64)> {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 45u8 { continue } // '-'
+        let v = hex_val(b)
+        if v < 0i64 { return .None }
+        if digits < 16u64 {
+            hi = (hi << 4u64) | v.to_u64()
+        } else if digits < 32u64 {
+            lo = (lo << 4u64) | v.to_u64()
+        } else {
+            return .None
+        }
+        digits += 1u64
+    }
+    if digits != 32u64 { return .None }
+    .Some((hi, lo))
+}
+
+priv fn hex_char(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 46u8 || b == 45u8 || b == 95u8 || b == 42u8
+        if ok {
+            out.push_byte(b)
+        } else if b == 32u8 {
+            out.push_byte(43u8)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_char((b >> 4u8) & 15u8))
+            out.push_byte(hex_char(b & 15u8))
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn parse_has_joined_json(body: str) -> Option<VerifiedProfile> {
+    if body.len() < 2u64 { return .None }
+    let raw = std.bytes.Bytes.with_capacity(body.len())
+    for i in 0..body.len() { raw.push_byte(body.byte(i)) }
+    let parsed: Option<VerifiedProfile> = try {
+        let cur = std.json.Cursor.new(raw.view_of())
+        let id_str = cur.field("id")?.as_str()?
+        let .Some((uhi, ulo)) = parse_uuid_hex(id_str) else { return .None }
+        let pname = cur.str_or("name", "")?
+        let props: Vec<ProfileProperty> = Vec.new()
+        if cur.opt_field("properties")? is .Some(arr) {
+            let mut_arr = arr
+            loop {
+                match mut_arr.next_elem()? {
+                    .Some(elem) => {
+                        let pn = elem.str_or("name", "")?
+                        let pv = elem.str_or("value", "")?
+                        let psig: Option<str> = elem.opt_str("signature")?
+                        if pn.len() > 0u64 {
+                            props.push(ProfileProperty { name: pn, value: pv, signature: psig })
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        }
+        .Some(VerifiedProfile {
+            uuid_hi: uhi,
+            uuid_lo: ulo,
+            name: pname,
+            properties: props,
+        })
+    } catch { _ => .None }
+    parsed
+}
+
+pub fn verify_has_joined(base_url: str, username: str, server_hash: str) -> Option<VerifiedProfile> needs { std.sys.Process } {
+    let sep = if base_url.contains("?") { "&" } else { "?" }
+    let url = "${base_url}${sep}username=${url_encode(username)}&serverId=${url_encode(server_hash)}"
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "5")
+    std.sys.arg(mut cmd, url)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch { _ => .None }
+    let .Some(out) = out_opt else { return .None }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 { return .None }
+        },
+        _ => return .None,
+    }
+    parse_has_joined_json(out.stdout)
+}
+
+test "auth parse uuid and hasJoined json" {
+    let .Some((hi, lo)) = parse_uuid_hex("069a79f444e94726a5befca90e38aaf5") else { assert false }
+    assert hi == 0x069a79f444e94726u64
+    assert lo == 0xa5befca90e38aaf5u64
+    let .Some((hi2, lo2)) = parse_uuid_hex("069a79f4-44e9-4726-a5be-fca90e38aaf5") else { assert false }
+    assert hi2 == hi && lo2 == lo
+    assert url_encode("Steve+1") == "Steve%2B1"
+
+    let sample = "{\"id\":\"069a79f444e94726a5befca90e38aaf5\",\"name\":\"Notch\",\"properties\":[{\"name\":\"textures\",\"value\":\"e30=\",\"signature\":\"SIG123\"}]}"
+    let .Some(prof) = parse_has_joined_json(sample) else { assert false }
+    assert prof.uuid_hi == hi
+    assert prof.uuid_lo == lo
+    assert prof.name == "Notch"
+    assert prof.properties.len() == 1u64
+    assert prof.properties[0u64].name == "textures"
+    assert prof.properties[0u64].value == "e30="
+    assert prof.properties[0u64].signature is .Some(sg) && sg == "SIG123"
+    assert parse_has_joined_json("") is .None
+}

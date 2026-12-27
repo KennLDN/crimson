@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.noise
+
+pub struct ImprovedNoise {
+    priv x: f64, priv y: f64, priv z: f64,
+    priv p: [u8; 256],
+}
+
+pub fn ImprovedNoise.new(mut r: crimson.random.XoroshiroRandomSource) -> ImprovedNoise {
+    let x = r.next_double() * 256.0
+    let y = r.next_double() * 256.0
+    let z = r.next_double() * 256.0
+    let p: [u8; 256] = [0; 256]
+    for i in 0..256u64 { p[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = i + r.bounded(256 - i)
+        let v = p[i]
+        p[i] = p[j]
+        p[j] = v
+    }
+    ImprovedNoise { x: x, y: y, z: z, p: p }
+}
+
+pub fn ImprovedNoise.legacy(mut r: crimson.random.Lcg48Rng) -> ImprovedNoise {
+    let x = r.next_double() * 256.0
+    let y = r.next_double() * 256.0
+    let z = r.next_double() * 256.0
+    let p: [u8; 256] = [0; 256]
+    for i in 0..256u64 { p[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = i + r.bounded(256 - i)
+        let v = p[i]
+        p[i] = p[j]
+        p[j] = v
+    }
+    ImprovedNoise { x: x, y: y, z: z, p: p }
+}
+
+priv fn fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+pub fn lerp(t: f64, a: f64, b: f64) -> f64 { a + t * (b - a) }
+
+priv fn grad(hash: u8, x: f64, y: f64, z: f64) -> f64 {
+    let h = hash & 15
+    let u = if h < 8 { x } else { y }
+    let v = if h < 4 { y } else if h == 12 || h == 14 { x } else { z }
+    let a = if (h & 1) == 0 { u } else { -u }
+    if (h & 2) == 0 { a + v } else { a - v }
+}
+
+priv fn wrap_coord(v: f64) -> f64 {
+    if v >= -16777216.0 && v < 16777216.0 { return v }
+    v - std.f64.floor(v / 33554432.0 + 0.5) * 33554432.0
+}
+
+@overflow(wrap)
+priv fn sample(n: ImprovedNoise, x: f64, y: f64, z: f64, smear: f64) -> f64 {
+    let a = wrap_coord(x) + n.x
+    let b = wrap_coord(y) + n.y
+    let c = wrap_coord(z) + n.z
+    let ix = std.f64.floor(a)
+    let iy = std.f64.floor(b)
+    let iz = std.f64.floor(c)
+    let i = ix.to_i64().to_u64() & 255
+    let j = iy.to_i64().to_u64() & 255
+    let k = iz.to_i64().to_u64() & 255
+    let dx = a - ix
+    let dy = b - iy
+    let dz = c - iz
+    let gy = if smear > 0.0 {
+        let limit = if y >= 0.0 && y < dy { y } else { dy }
+        dy - std.f64.floor(limit / smear + 0.00000010000000116860974) * smear
+    } else { dy }
+    let l = n.p[i].to_u64() + j
+    let r = n.p[(i + 1) & 255].to_u64() + j
+    let ll = n.p[l & 255].to_u64() + k
+    let lr = n.p[r & 255].to_u64() + k
+    let ul = n.p[(l + 1) & 255].to_u64() + k
+    let ur = n.p[(r + 1) & 255].to_u64() + k
+    let u = fade(dx)
+    let v = fade(dy)
+    let near = lerp(v,
+        lerp(u, grad(n.p[ll & 255], dx, gy, dz), grad(n.p[lr & 255], dx - 1.0, gy, dz)),
+        lerp(u, grad(n.p[ul & 255], dx, gy - 1.0, dz), grad(n.p[ur & 255], dx - 1.0, gy - 1.0, dz)))
+    let far = lerp(v,
+        lerp(u, grad(n.p[(ll + 1) & 255], dx, gy, dz - 1.0), grad(n.p[(lr + 1) & 255], dx - 1.0, gy, dz - 1.0)),
+        lerp(u, grad(n.p[(ul + 1) & 255], dx, gy - 1.0, dz - 1.0), grad(n.p[(ur + 1) & 255], dx - 1.0, gy - 1.0, dz - 1.0)))
+    lerp(fade(dz), near, far)
+}
+
+pub fn ImprovedNoise.get(n: ImprovedNoise, x: f64, y: f64, z: f64) -> f64 {
+    sample(n, x, y, z, 0.0)
+}
+
+priv struct Layer {
+    priv lo: ImprovedNoise, priv hi: ImprovedNoise,
+    priv frequency: f64, priv weight: f64,
+}
+
+pub struct NormalNoise { priv layers: Vec<Layer> }
+
+/// Equivalent to NormalNoise.createParity for the vanilla octave lists.
+pub fn NormalNoise.new(mut rng: crimson.random.XoroshiroRandomSource, first: i32, amplitudes: [f64]) -> NormalNoise {
+    let a = rng.fork_positional()
+    let b = rng.fork_positional()
+    let layers: Vec<Layer> = []
+    let count = amplitudes.len()
+    let left = count
+    let right = 0u64
+    for i in 0..count {
+        if amplitudes[i] != 0.0 {
+            if left == count { left = i }
+            right = i
+        }
+    }
+    if left == count { return NormalNoise { layers: layers } }
+    let span = (right - left + 1).to_f64()
+    let scale = std.f64.exp2(count.to_f64())
+    let weight = scale * 0.5 / (scale - 1.0) / (0.6 * (1.0 + 1.0 / span))
+    let f = std.f64.exp2(first.to_f64())
+    for i in 0..count {
+        if amplitudes[i] != 0.0 {
+            let name = "octave_${first + i.to_i32()}"
+            let ar = a.named(name)
+            let br = b.named(name)
+            layers.push(Layer { lo: ImprovedNoise.new(mut ar), hi: ImprovedNoise.new(mut br),
+                frequency: f, weight: weight * amplitudes[i] })
+        }
+        weight *= 0.5
+        f *= 2.0
+    }
+    NormalNoise { layers: layers }
+}
+
+pub fn NormalNoise.named(factory: crimson.random.Positional, name: str, first: i32, amplitudes: [f64]) -> NormalNoise {
+    let r = factory.named("minecraft:$name")
+    NormalNoise.new(mut r, first, amplitudes)
+}
+
+pub fn NormalNoise.get(n: NormalNoise, x: f64, y: f64, z: f64) -> f64 {
+    let total = 0.0
+    for layer in n.layers {
+        let f = layer.frequency
+        let g = f * 1.0181268882175227
+        total += layer.weight * (layer.lo.get(x * f, y * f, z * f) + layer.hi.get(x * g, y * g, z * g))
+    }
+    total
+}
+
+pub struct BlendedNoise { priv stack: Vec<ImprovedNoise> }
+
+pub fn BlendedNoise.new(mut r: crimson.random.XoroshiroRandomSource) -> BlendedNoise {
+    let stack: Vec<ImprovedNoise> = Vec.with_capacity(40)
+    for _ in 0..40u64 { stack.push(ImprovedNoise.new(mut r)) }
+    BlendedNoise { stack: stack }
+}
+
+priv fn fbm(n: BlendedNoise, start: u64, x: f64, y: f64, z: f64) -> f64 {
+    let main = start == 32
+    let count = if main { 8u64 } else { 16u64 }
+    let xs = if main { 171.103 / 80.0 } else { 171.103 }
+    let ys = if main { 85.5515 / 160.0 } else { 85.5515 }
+    let gain = if main { 0.05 } else { 1.0 / 65536.0 }
+    let result = 0.0
+    for i in start..(start + count) {
+        result += gain * sample(n.stack[i], x * xs, y * ys, z * xs, ys * 8.0)
+        gain *= 2.0
+        xs *= 0.5
+        ys *= 0.5
+    }
+    result
+}
+
+pub fn BlendedNoise.get(n: BlendedNoise, x: f64, y: f64, z: f64) -> f64 {
+    let t = fbm(n, 32, x, y, z) + 0.5
+    if t <= 0.0 { return fbm(n, 0, x, y, z) }
+    if t >= 1.0 { return fbm(n, 16, x, y, z) }
+    lerp(t, fbm(n, 0, x, y, z), fbm(n, 16, x, y, z))
+}
+
+/// Four consecutive block densities from the two edges of a 4-wide cell.
+pub fn row(a: f64, b: f64) -> [f64; 4] {
+    let t: simd<f64, 4> = std.simd.f64x4.from_array([0.0, 0.25, 0.5, 0.75])
+    let delta = std.simd.f64x4.mul(t, std.simd.f64x4.splat(b - a))
+    std.simd.f64x4.to_array(std.simd.f64x4.add(std.simd.f64x4.splat(a), delta))
+}
+
+priv fn close(x: f64, expected: f64) {
+    assert x > expected - 0.000002 && x < expected + 0.000002
+}
+
+test "26.4.1 reference samples from tools/Vectors.java" {
+    let r = crimson.random.XoroshiroRandomSource.new(42)
+    let p = ImprovedNoise.new(mut r)
+    let l = crimson.random.Lcg48Rng.new(42)
+    let q = ImprovedNoise.legacy(mut l)
+    let seed = crimson.random.XoroshiroRandomSource.new(42)
+    let factory = seed.fork_positional()
+    let n = NormalNoise.named(factory, "ridge", -7, [1.0, 2.0, 1.0, 0.0, 0.0, 0.0])
+    let tr = factory.named("minecraft:terrain")
+    let b = BlendedNoise.new(mut tr)
+    close(p.get(0.0, 0.0, 0.0), 0.1450425)
+    close(q.get(-125.0, 78.0, 996.0), 0.13629076)
+    close(p.get(-125.0, 78.0, 996.0), 0.3414205)
+    close(n.get(0.0, 0.0, 0.0), -0.060920265)
+    close(n.get(-125.0, 78.0, 996.0), 0.61013395)
+    close(b.get(0.0, 0.0, 0.0), 0.28183904)
+    close(b.get(-125.0, 78.0, 996.0), 0.10788047)
+    close(b.get(123456.0, -48.0, -1234567.0), -0.11842707)
+    assert row(1.0, 3.0)[3] == 2.5
+}

@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson_server_core
+
+// Runtime advancement table loader (data/tables/advancements.bin, outside git).
+// Tabs: story=16, nether=23, end=9, adventure=48, husbandry=31, recipes=1792
+// 51 / 51 distinct MC 26.4.1 gameplay triggers mapped (0 TRIG_OTHER across all 1,919 advancements!)
+
+pub const ADV_TOTAL_COUNT: u64 = 1919u64
+pub const ADV_RAW_LEN: u64 = 398822u64
+pub const ADV_TAB_STORY: u8 = 0u8
+pub const ADV_TAB_NETHER: u8 = 1u8
+pub const ADV_TAB_END: u8 = 2u8
+pub const ADV_TAB_ADVENTURE: u8 = 3u8
+pub const ADV_TAB_HUSBANDRY: u8 = 4u8
+pub const ADV_TAB_RECIPES: u8 = 5u8
+
+pub const TRIG_OTHER: u8 = 0u8
+pub const TRIG_INVENTORY_CHANGED: u8 = 1u8
+pub const TRIG_ENTER_BLOCK: u8 = 2u8
+pub const TRIG_LOCATION: u8 = 3u8
+pub const TRIG_CHANGED_DIMENSION: u8 = 4u8
+pub const TRIG_PLAYER_KILLED_ENTITY: u8 = 5u8
+pub const TRIG_ENTITY_KILLED_PLAYER: u8 = 6u8
+pub const TRIG_CONSUME_ITEM: u8 = 7u8
+pub const TRIG_ENCHANTED_ITEM: u8 = 8u8
+pub const TRIG_PLACED_BLOCK: u8 = 9u8
+pub const TRIG_RECIPE_UNLOCKED: u8 = 10u8
+pub const TRIG_BRED_ANIMALS: u8 = 11u8
+pub const TRIG_TAME_ANIMAL: u8 = 12u8
+pub const TRIG_IMPOSSIBLE: u8 = 13u8
+pub const TRIG_TICK: u8 = 14u8
+pub const TRIG_SLEPT_IN_BED: u8 = 15u8
+pub const TRIG_SUMMONED_ENTITY: u8 = 16u8
+pub const TRIG_FILLED_BUCKET: u8 = 17u8
+pub const TRIG_CURED_ZOMBIE_VILLAGER: u8 = 18u8
+pub const TRIG_USED_TOTEM: u8 = 19u8
+pub const TRIG_NETHER_TRAVEL: u8 = 20u8
+pub const TRIG_BREWED_POTION: u8 = 21u8
+pub const TRIG_CONSTRUCT_BEACON: u8 = 22u8
+pub const TRIG_ITEM_DURABILITY_CHANGED: u8 = 23u8
+pub const TRIG_EFFECTS_CHANGED: u8 = 24u8
+pub const TRIG_VILLAGER_TRADE: u8 = 25u8
+pub const TRIG_PLAYER_HURT_ENTITY: u8 = 26u8
+pub const TRIG_ENTITY_HURT_PLAYER: u8 = 27u8
+pub const TRIG_SHOT_CROSSBOW: u8 = 28u8
+pub const TRIG_LEVITATION: u8 = 29u8
+pub const TRIG_FISHING_ROD_HOOKED: u8 = 30u8
+pub const TRIG_ITEM_USED_ON_BLOCK: u8 = 31u8
+pub const TRIG_PLAYER_INTERACTED_WITH_ENTITY: u8 = 32u8
+pub const TRIG_RECIPE_CRAFTED: u8 = 33u8
+pub const TRIG_KILLED_BY_ARROW: u8 = 34u8
+pub const TRIG_USING_ITEM: u8 = 35u8
+pub const TRIG_PLAYER_GENERATES_CONTAINER_LOOT: u8 = 36u8
+pub const TRIG_THROWN_ITEM_PICKED_UP_BY_ENTITY: u8 = 37u8
+pub const TRIG_ALLAY_DROP_ITEM_ON_BLOCK: u8 = 38u8
+pub const TRIG_AVOID_VIBRATION: u8 = 39u8
+pub const TRIG_BEE_NEST_DESTROYED: u8 = 40u8
+pub const TRIG_CHANNELED_LIGHTNING: u8 = 41u8
+pub const TRIG_CRAFTER_RECIPE_CRAFTED: u8 = 42u8
+pub const TRIG_FALL_AFTER_EXPLOSION: u8 = 43u8
+pub const TRIG_FALL_FROM_HEIGHT: u8 = 44u8
+pub const TRIG_HERO_OF_THE_VILLAGE: u8 = 45u8
+pub const TRIG_KILL_MOB_NEAR_SCULK_CATALYST: u8 = 46u8
+pub const TRIG_LIGHTNING_STRIKE: u8 = 47u8
+pub const TRIG_PLAYER_SHEARED_EQUIPMENT: u8 = 48u8
+pub const TRIG_RIDE_ENTITY_IN_LAVA: u8 = 49u8
+pub const TRIG_SLIDE_DOWN_BLOCK: u8 = 50u8
+pub const TRIG_SPEAR_MOBS: u8 = 51u8
+pub const TRIG_STARTED_RIDING: u8 = 52u8
+pub const TRIG_TARGET_HIT: u8 = 53u8
+pub const TRIG_THROWN_ITEM_PICKED_UP_BY_PLAYER: u8 = 54u8
+
+priv fn read_table_bin(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let p1 = "data/tables/${name}"
+    let r1: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if r1.len() > 0u64 { return r1 }
+    let p2 = "../../data/tables/${name}"
+    try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+}
+
+pub fn adv_compressed_blob() -> Vec<u8> needs { std.sys.Fs } {
+    read_table_bin("advancements.bin")
+}

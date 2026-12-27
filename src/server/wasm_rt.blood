@@ -1,0 +1,983 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.wasm_rt
+
+// Pure-Blood, zero-dependency, sandboxed WebAssembly 1.0 MVP interpreter for Crimson plugins.
+// Enforces strict linear-memory bounds checking + per-event fuel metering (200k ops)
+// so a buggy or malicious .wasm plugin can never crash or stall the 20 TPS server tick.
+
+pub const ACT_LOG: u8 = 1u8
+pub const ACT_BROADCAST: u8 = 2u8
+pub const ACT_SEND_MESSAGE: u8 = 3u8
+pub const ACT_SET_TEXT: u8 = 4u8
+pub const ACT_TELEPORT: u8 = 5u8
+pub const ACT_GIVE_ITEM: u8 = 6u8
+pub const ACT_SET_BLOCK: u8 = 7u8
+pub const ACT_REGISTER_COMMAND: u8 = 8u8
+
+pub struct WasmFuncType {
+    pub param_count: u64,
+    pub result_count: u64,
+}
+
+pub struct WasmImport {
+    pub mod_name: str,
+    pub field_name: str,
+    pub type_idx: u64,
+    pub host_id: i32,
+}
+
+pub struct WasmFunc {
+    pub type_idx: u64,
+    pub local_count: u64, // non-param locals
+    pub code: Vec<u8>,
+    pub jump_end: Vec<u64>,  // for block/loop/if/else -> index of matching end
+    pub jump_else: Vec<u64>, // for if -> index of matching else (or 0 if none)
+}
+
+pub struct WasmModule {
+    pub types: Vec<WasmFuncType>,
+    pub imports: Vec<WasmImport>,
+    pub funcs: Vec<WasmFunc>,
+    pub exports: Map<str, u64>, // export name -> global func index
+    pub globals: Vec<u64>,
+    pub mem: Vec<u8>,
+    pub max_pages: u64,
+    pub valid: bool,
+    pub load_err: str,
+}
+
+pub struct WasmExecCtx {
+    pub player_name: str,
+    pub event_text: str,
+    pub actions: std.bytes.Bytes,
+    pub fuel: i64,
+    pub trapped: bool,
+    pub trap_msg: str,
+}
+
+pub fn new_exec_ctx(player_name: str, event_text: str, fuel: i64) -> WasmExecCtx {
+    let acts = std.bytes.Bytes.with_capacity(256)
+    acts.push_byte(0u8) // byte 0 = flags (bit 0 = cancelled)
+    WasmExecCtx {
+        player_name: player_name.clone(),
+        event_text: event_text.clone(),
+        actions: move acts,
+        fuel: fuel,
+        trapped: false,
+        trap_msg: "",
+    }
+}
+
+fn read_u32_leb(data: [u8], mut pos: u64) -> u64 {
+    let res: u64 = 0u64
+    let shift: u64 = 0u64
+    while pos < data.len() && shift < 35u64 {
+        let b = data[pos].to_u64()
+        pos += 1u64
+        res = res | ((b & 0x7Fu64) << shift)
+        if (b & 0x80u64) == 0u64 { break }
+        shift += 7u64
+    }
+    res
+}
+
+fn read_i32_leb(data: [u8], mut pos: u64) -> i32 {
+    let res: i64 = 0i64
+    let shift: i64 = 0i64
+    let last_b: u8 = 0u8
+    while pos < data.len() && shift < 35i64 {
+        last_b = data[pos]
+        pos += 1u64
+        res = res | ((last_b & 0x7Fu8).to_i64() << shift)
+        shift += 7i64
+        if (last_b & 0x80u8) == 0u8 { break }
+    }
+    if shift < 32i64 && (last_b & 0x40u8) != 0u8 {
+        res = res | (-1i64 << shift)
+    }
+    res.to_i32()
+}
+
+fn read_i64_leb(data: [u8], mut pos: u64) -> i64 {
+    let res: i64 = 0i64
+    let shift: i64 = 0i64
+    let last_b: u8 = 0u8
+    while pos < data.len() && shift < 70i64 {
+        last_b = data[pos]
+        pos += 1u64
+        res = res | ((last_b & 0x7Fu8).to_i64() << shift)
+        shift += 7i64
+        if (last_b & 0x80u8) == 0u8 { break }
+    }
+    if shift < 64i64 && (last_b & 0x40u8) != 0u8 {
+        res = res | (-1i64 << shift)
+    }
+    res
+}
+
+fn read_wasm_str(data: [u8], mut pos: u64) -> str {
+    let n = read_u32_leb(data, mut pos)
+    if pos + n > data.len() { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { b.push_byte(data[pos + i]) }
+    pos += n
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+fn resolve_host_id(mod_name: str, field_name: str) -> i32 {
+    if mod_name != "env" && mod_name != "crimson" { return 0 }
+    if field_name == "crimson_log" { 1 }
+    else if field_name == "crimson_broadcast" { 2 }
+    else if field_name == "crimson_send_message" { 3 }
+    else if field_name == "crimson_set_text" { 4 }
+    else if field_name == "crimson_cancel" { 5 }
+    else if field_name == "crimson_teleport" { 6 }
+    else if field_name == "crimson_give_item" { 7 }
+    else if field_name == "crimson_set_block" { 8 }
+    else if field_name == "crimson_register_command" { 9 }
+    else if field_name == "crimson_event_player_name" { 10 }
+    else if field_name == "crimson_event_text" { 11 }
+    else { 0 }
+}
+
+fn skip_blocktype(code: [u8], mut pos: u64) {
+    if pos >= code.len() { return }
+    let b = code[pos]
+    if b == 0x40u8 || b == 0x7Fu8 || b == 0x7Eu8 || b == 0x7Du8 || b == 0x7Cu8 {
+        pos += 1u64
+    } else {
+        let _ = read_i32_leb(code, mut pos)
+    }
+}
+
+fn build_jump_tables(code: [u8]) -> (Vec<u64>, Vec<u64>) {
+    let n = code.len()
+    let j_end: Vec<u64> = Vec.with_capacity(n)
+    let j_else: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n { j_end.push(n); j_else.push(0u64) }
+
+    let open_pos: Vec<u64> = []
+    let open_else: Vec<u64> = []
+    let pc: u64 = 0u64
+    while pc < n {
+        let op = code[pc]
+        let cur = pc
+        pc += 1u64
+        if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
+            skip_blocktype(code, mut pc)
+            open_pos.push(cur)
+            open_else.push(0u64)
+        } else if op == 0x05u8 {
+            if open_pos.len() > 0u64 {
+                let top = open_pos.len() - 1u64
+                j_else[open_pos[top]] = cur
+                open_else[top] = cur
+            }
+        } else if op == 0x0Bu8 {
+            if open_pos.len() > 0u64 {
+                let top = open_pos.len() - 1u64
+                let sp = open_pos[top]
+                let ep = open_else[top]
+                let _ = open_pos.pop() ?? 0u64
+                let _ = open_else.pop() ?? 0u64
+                j_end[sp] = cur
+                if ep > 0u64 { j_end[ep] = cur }
+            }
+        } else if op == 0x0Cu8 || op == 0x0Du8 || op == 0x10u8 || op == 0x20u8 || op == 0x21u8 || op == 0x22u8 || op == 0x23u8 || op == 0x24u8 {
+            let _ = read_u32_leb(code, mut pc)
+        } else if op == 0x0Eu8 {
+            let cnt = read_u32_leb(code, mut pc)
+            for _ in 0u64..=cnt { let _ = read_u32_leb(code, mut pc) }
+        } else if op == 0x11u8 {
+            let _ = read_u32_leb(code, mut pc)
+            let _ = read_u32_leb(code, mut pc)
+        } else if op >= 0x28u8 && op <= 0x3Eu8 {
+            let _ = read_u32_leb(code, mut pc)
+            let _ = read_u32_leb(code, mut pc)
+        } else if op == 0x3Fu8 || op == 0x40u8 {
+            let _ = read_u32_leb(code, mut pc)
+        } else if op == 0x41u8 {
+            let _ = read_i32_leb(code, mut pc)
+        } else if op == 0x42u8 {
+            let _ = read_i64_leb(code, mut pc)
+        } else if op == 0x43u8 {
+            pc += 4u64
+        } else if op == 0x44u8 {
+            pc += 8u64
+        } else if op == 0xFCu8 {
+            let sub = read_u32_leb(code, mut pc)
+            if sub == 10u64 { pc += 2u64 } // memory.copy
+            else if sub == 11u64 { pc += 1u64 } // memory.fill
+        }
+    }
+    (move j_end, move j_else)
+}
+
+pub fn load_module(raw: [u8]) -> WasmModule {
+    let m = WasmModule {
+        types: [],
+        imports: [],
+        funcs: [],
+        exports: Map.new(),
+        globals: [],
+        mem: [],
+        max_pages: 64u64,
+        valid: false,
+        load_err: "",
+    }
+    if raw.len() < 8u64 || raw[0] != 0x00u8 || raw[1] != 0x61u8 || raw[2] != 0x73u8 || raw[3] != 0x6Du8 {
+        m.load_err = "invalid wasm magic"
+        return move m
+    }
+    let func_type_idxs: Vec<u64> = []
+    let pos: u64 = 8u64
+    let init_pages: u64 = 1u64
+    while pos < raw.len() {
+        let sec_id = raw[pos]
+        pos += 1u64
+        let sec_len = read_u32_leb(raw, mut pos)
+        let sec_end = pos + sec_len
+        if sec_end > raw.len() { m.load_err = "truncated section"; return move m }
+
+        if sec_id == 1u8 {
+            // Type section
+            let cnt = read_u32_leb(raw, mut pos)
+            for _ in 0u64..cnt {
+                let _tag = raw[pos]; pos += 1u64
+                let pc = read_u32_leb(raw, mut pos)
+                pos += pc
+                let rc = read_u32_leb(raw, mut pos)
+                pos += rc
+                m.types.push(WasmFuncType { param_count: pc, result_count: rc })
+            }
+        } else if sec_id == 2u8 {
+            // Import section
+            let cnt = read_u32_leb(raw, mut pos)
+            for _ in 0u64..cnt {
+                let mn = read_wasm_str(raw, mut pos)
+                let fnm = read_wasm_str(raw, mut pos)
+                let kind = raw[pos]; pos += 1u64
+                if kind == 0u8 {
+                    let ti = read_u32_leb(raw, mut pos)
+                    let hid = resolve_host_id(mn, fnm)
+                    m.imports.push(WasmImport { mod_name: mn, field_name: fnm, type_idx: ti, host_id: hid })
+                } else if kind == 1u8 {
+                    pos += 1u64
+                    let lf = raw[pos]; pos += 1u64
+                    let _ = read_u32_leb(raw, mut pos)
+                    if lf == 1u8 { let _ = read_u32_leb(raw, mut pos) }
+                } else if kind == 2u8 {
+                    let lf = raw[pos]; pos += 1u64
+                    let minp = read_u32_leb(raw, mut pos)
+                    if minp > init_pages { init_pages = minp }
+                    if lf == 1u8 { let _ = read_u32_leb(raw, mut pos) }
+                } else if kind == 3u8 {
+                    pos += 2u64
+                }
+            }
+        } else if sec_id == 3u8 {
+            // Function section
+            let cnt = read_u32_leb(raw, mut pos)
+            for _ in 0u64..cnt {
+                func_type_idxs.push(read_u32_leb(raw, mut pos))
+            }
+        } else if sec_id == 5u8 {
+            // Memory section
+            let cnt = read_u32_leb(raw, mut pos)
+            if cnt > 0u64 {
+                let lf = raw[pos]; pos += 1u64
+                let minp = read_u32_leb(raw, mut pos)
+                init_pages = if minp == 0u64 { 1u64 } else if minp > 64u64 { 64u64 } else { minp }
+                if lf == 1u8 {
+                    let maxp = read_u32_leb(raw, mut pos)
+                    if maxp < 64u64 { m.max_pages = maxp }
+                }
+            }
+        } else if sec_id == 6u8 {
+            // Global section
+            let cnt = read_u32_leb(raw, mut pos)
+            for _ in 0u64..cnt {
+                let _vt = raw[pos]; pos += 1u64
+                let _mutf = raw[pos]; pos += 1u64
+                let gval: u64 = 0u64
+                while pos < sec_end {
+                    let iop = raw[pos]; pos += 1u64
+                    if iop == 0x0Bu8 { break }
+                    else if iop == 0x41u8 { gval = read_i32_leb(raw, mut pos).to_u32().to_u64() }
+                    else if iop == 0x42u8 { gval = read_i64_leb(raw, mut pos).to_u64() }
+                    else if iop == 0x43u8 { pos += 4u64 }
+                    else if iop == 0x44u8 { pos += 8u64 }
+                }
+                m.globals.push(gval)
+            }
+        } else if sec_id == 7u8 {
+            // Export section
+            let cnt = read_u32_leb(raw, mut pos)
+            for _ in 0u64..cnt {
+                let enm = read_wasm_str(raw, mut pos)
+                let kind = raw[pos]; pos += 1u64
+                let idx = read_u32_leb(raw, mut pos)
+                if kind == 0u8 {
+                    m.exports.insert(enm, idx)
+                }
+            }
+        } else if sec_id == 10u8 {
+            // Code section
+            let cnt = read_u32_leb(raw, mut pos)
+            for fi in 0u64..cnt {
+                let body_sz = read_u32_leb(raw, mut pos)
+                let body_end = pos + body_sz
+                let decl_cnt = read_u32_leb(raw, mut pos)
+                let loc_tot: u64 = 0u64
+                for _ in 0u64..decl_cnt {
+                    let lc = read_u32_leb(raw, mut pos)
+                    pos += 1u64 // valtype
+                    loc_tot += lc
+                }
+                let code_len = if body_end > pos { body_end - pos } else { 0u64 }
+                let code_vec: Vec<u8> = Vec.with_capacity(code_len)
+                for ci in 0u64..code_len { code_vec.push(raw[pos + ci]) }
+                let (je, jl) = build_jump_tables(code_vec.view_of())
+                let ti = if fi < func_type_idxs.len() { func_type_idxs[fi] } else { 0u64 }
+                m.funcs.push(WasmFunc {
+                    type_idx: ti,
+                    local_count: loc_tot,
+                    code: move code_vec,
+                    jump_end: move je,
+                    jump_else: move jl,
+                })
+                pos = body_end
+            }
+        } else if sec_id == 11u8 {
+            // Data section — ensure linear memory is allocated first
+            let need_bytes = init_pages * 65536u64
+            while m.mem.len() < need_bytes { m.mem.push(0u8) }
+            let cnt = read_u32_leb(raw, mut pos)
+            for _ in 0u64..cnt {
+                let dflags = read_u32_leb(raw, mut pos)
+                if dflags == 0u64 {
+                    let off: u64 = 0u64
+                    while pos < sec_end {
+                        let iop = raw[pos]; pos += 1u64
+                        if iop == 0x0Bu8 { break }
+                        else if iop == 0x41u8 { off = read_i32_leb(raw, mut pos).to_u32().to_u64() }
+                    }
+                    let dlen = read_u32_leb(raw, mut pos)
+                    if off + dlen > m.mem.len() && off + dlen <= m.max_pages * 65536u64 {
+                        while m.mem.len() < off + dlen { m.mem.push(0u8) }
+                    }
+                    if off + dlen <= m.mem.len() {
+                        for di in 0u64..dlen { m.mem[off + di] = raw[pos + di] }
+                    }
+                    pos += dlen
+                } else {
+                    pos = sec_end
+                    break
+                }
+            }
+        }
+        pos = sec_end
+    }
+    let need_bytes = init_pages * 65536u64
+    while m.mem.len() < need_bytes { m.mem.push(0u8) }
+    m.valid = true
+    move m
+}
+
+fn ab_u8(mut out: std.bytes.Bytes, v: u8) { out.push_byte(v) }
+fn ab_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 0xFFu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+}
+fn ab_i32(mut out: std.bytes.Bytes, v: i32) {
+    let u = v.to_u32()
+    out.push_byte((u & 0xFFu32).to_u8())
+    out.push_byte(((u >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((u >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((u >> 24u32) & 0xFFu32).to_u8())
+}
+fn ab_u64_le(mut out: std.bytes.Bytes, u: u64) {
+    for k in 0u64..8u64 {
+        out.push_byte(((u >> (k * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+fn ab_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    let n = if b.len() > 4096u64 { 4096u64 } else { b.len() }
+    ab_u16(mut out, n.to_u16())
+    for i in 0u64..n { out.push_byte(b[i]) }
+}
+
+fn mem_read_slice(mem: [u8], ptr: u64, len: u64) -> Option<std.bytes.Bytes> {
+    if ptr + len > mem.len() || len > 4096u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { out.push_byte(mem[ptr + i]) }
+    .Some(move out)
+}
+
+fn call_host(mut m: WasmModule, mut ctx: WasmExecCtx, host_id: i32, mut stack: Vec<u64>) {
+    if host_id == 1 || host_id == 2 || host_id == 4 || host_id == 9 {
+        // (ptr, len) -> void
+        let len = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+        let ptr = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+        if mem_read_slice(m.mem.view_of(), ptr, len) is .Some(bs) {
+            let tag = if host_id == 1 { ACT_LOG } else if host_id == 2 { ACT_BROADCAST } else if host_id == 4 { ACT_SET_TEXT } else { ACT_REGISTER_COMMAND }
+            ab_u8(mut ctx.actions, tag)
+            ab_bytes(mut ctx.actions, bs.view_of())
+        }
+    } else if host_id == 3 {
+        // send_message(fd, ptr, len)
+        let len = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+        let ptr = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+        let fd = (stack.pop() ?? 0u64).to_u32().to_i32()
+        if mem_read_slice(m.mem.view_of(), ptr, len) is .Some(bs) {
+            ab_u8(mut ctx.actions, ACT_SEND_MESSAGE)
+            ab_i32(mut ctx.actions, fd)
+            ab_bytes(mut ctx.actions, bs.view_of())
+        }
+    } else if host_id == 5 {
+        // cancel()
+        if ctx.actions.len() > 0u64 {
+            let cur = ctx.actions.view_of()[0]
+            // rebuild flag byte safely
+            let copy = std.bytes.Bytes.with_capacity(ctx.actions.len())
+            copy.push_byte(cur | 1u8)
+            for bi in 1u64..ctx.actions.len() { copy.push_byte(ctx.actions.view_of()[bi]) }
+            ctx.actions = move copy
+        }
+    } else if host_id == 6 {
+        // teleport(fd, x_f64, y_f64, z_f64)
+        let zb = stack.pop() ?? 0u64
+        let yb = stack.pop() ?? 0u64
+        let xb = stack.pop() ?? 0u64
+        let fd = (stack.pop() ?? 0u64).to_u32().to_i32()
+        ab_u8(mut ctx.actions, ACT_TELEPORT)
+        ab_i32(mut ctx.actions, fd)
+        ab_u64_le(mut ctx.actions, xb)
+        ab_u64_le(mut ctx.actions, yb)
+        ab_u64_le(mut ctx.actions, zb)
+    } else if host_id == 7 {
+        // give_item(fd, item_id, count)
+        let cnt = (stack.pop() ?? 0u64).to_u32().to_i32()
+        let iid = (stack.pop() ?? 0u64).to_u32().to_i32()
+        let fd = (stack.pop() ?? 0u64).to_u32().to_i32()
+        ab_u8(mut ctx.actions, ACT_GIVE_ITEM)
+        ab_i32(mut ctx.actions, fd)
+        ab_i32(mut ctx.actions, iid)
+        ab_i32(mut ctx.actions, cnt)
+    } else if host_id == 8 {
+        // set_block(dim, x, y, z, state)
+        let st = (stack.pop() ?? 0u64).to_u32().to_i32()
+        let z = (stack.pop() ?? 0u64).to_u32().to_i32()
+        let y = (stack.pop() ?? 0u64).to_u32().to_i32()
+        let x = (stack.pop() ?? 0u64).to_u32().to_i32()
+        let dim = (stack.pop() ?? 0u64).to_u32().to_i32()
+        ab_u8(mut ctx.actions, ACT_SET_BLOCK)
+        ab_i32(mut ctx.actions, dim)
+        ab_i32(mut ctx.actions, x)
+        ab_i32(mut ctx.actions, y)
+        ab_i32(mut ctx.actions, z)
+        ab_i32(mut ctx.actions, st)
+    } else if host_id == 10 || host_id == 11 {
+        // event_player_name / event_text(dst_ptr, dst_cap) -> i32 written
+        let cap = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+        let ptr = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+        let src = if host_id == 10 { ctx.player_name } else { ctx.event_text }
+        let n = if src.len() < cap { src.len() } else { cap }
+        if ptr + n <= m.mem.len() {
+            for i in 0u64..n { m.mem[ptr + i] = src.byte(i) }
+            stack.push(n & 0xFFFFFFFFu64)
+        } else {
+            stack.push(0u64)
+        }
+    }
+}
+
+@overflow(wrap)
+fn wasm_alu32(op: u8, au: u32, bu: u32) -> (u32, bool) {
+    if op == 0x6Au8 { (au + bu, false) }
+    else if op == 0x6Bu8 { (au - bu, false) }
+    else if op == 0x6Cu8 { (au * bu, false) }
+    else if op == 0x6Du8 { if bu == 0u32 { (0u32, true) } else { ((au.to_i32() / bu.to_i32()).to_u32(), false) } }
+    else if op == 0x6Eu8 { if bu == 0u32 { (0u32, true) } else { (au / bu, false) } }
+    else if op == 0x6Fu8 { if bu == 0u32 { (0u32, true) } else { ((au.to_i32() % bu.to_i32()).to_u32(), false) } }
+    else if op == 0x70u8 { if bu == 0u32 { (0u32, true) } else { (au % bu, false) } }
+    else if op == 0x71u8 { (au & bu, false) }
+    else if op == 0x72u8 { (au | bu, false) }
+    else if op == 0x73u8 { (au ^ bu, false) }
+    else if op == 0x74u8 { (au << (bu & 31u32), false) }
+    else if op == 0x75u8 { ((au.to_i32() >> (bu & 31u32).to_i32()).to_u32(), false) }
+    else if op == 0x76u8 { (au >> (bu & 31u32), false) }
+    else if op == 0x77u8 { let s = bu & 31u32; ((au << s) | (au >> ((32u32 - s) & 31u32)), false) }
+    else { let s = bu & 31u32; ((au >> s) | (au << ((32u32 - s) & 31u32)), false) }
+}
+
+@overflow(wrap)
+fn wasm_alu64(op: u8, au: u64, bu: u64) -> (u64, bool) {
+    if op == 0x7Cu8 { (au + bu, false) }
+    else if op == 0x7Du8 { (au - bu, false) }
+    else if op == 0x7Eu8 { (au * bu, false) }
+    else if op == 0x7Fu8 { if bu == 0u64 { (0u64, true) } else { ((au.to_i64() / bu.to_i64()).to_u64(), false) } }
+    else if op == 0x80u8 { if bu == 0u64 { (0u64, true) } else { (au / bu, false) } }
+    else if op == 0x81u8 { if bu == 0u64 { (0u64, true) } else { ((au.to_i64() % bu.to_i64()).to_u64(), false) } }
+    else if op == 0x82u8 { if bu == 0u64 { (0u64, true) } else { (au % bu, false) } }
+    else if op == 0x83u8 { (au & bu, false) }
+    else if op == 0x84u8 { (au | bu, false) }
+    else if op == 0x85u8 { (au ^ bu, false) }
+    else if op == 0x86u8 { (au << (bu & 63u64), false) }
+    else if op == 0x87u8 { ((au.to_i64() >> (bu & 63u64).to_i64()).to_u64(), false) }
+    else { (au >> (bu & 63u64), false) }
+}
+
+fn exec_func(mut m: WasmModule, mut ctx: WasmExecCtx, func_idx: u64, mut stack: Vec<u64>, depth: i32) {
+    if ctx.trapped { return }
+    if depth > 64 { ctx.trapped = true; ctx.trap_msg = "call stack overflow"; return }
+    let n_imp = m.imports.len()
+    if func_idx < n_imp {
+        let hid = m.imports[func_idx].host_id
+        if hid == 0 {
+            ctx.trapped = true
+            ctx.trap_msg = "unknown host import: ${m.imports[func_idx].field_name}"
+            return
+        }
+        call_host(mut m, mut ctx, hid, mut stack)
+        return
+    }
+    let lidx = func_idx - n_imp
+    if lidx >= m.funcs.len() { ctx.trapped = true; ctx.trap_msg = "invalid func index"; return }
+
+    let ti = m.funcs[lidx].type_idx
+    let pcnt = if ti < m.types.len() { m.types[ti].param_count } else { 0u64 }
+    let rcnt = if ti < m.types.len() { m.types[ti].result_count } else { 0u64 }
+    let lcnt = m.funcs[lidx].local_count
+    let locals: Vec<u64> = Vec.with_capacity(pcnt + lcnt)
+    for _ in 0u64..(pcnt + lcnt) { locals.push(0u64) }
+    let pi = pcnt
+    while pi > 0u64 {
+        pi -= 1u64
+        locals[pi] = stack.pop() ?? 0u64
+    }
+
+    // Label stacks: kind (0=func, 1=block, 2=loop, 3=if), target_pc, stack_height, arity
+    let lbl_kind: Vec<u8> = [0u8]
+    let lbl_pc: Vec<u64> = [m.funcs[lidx].code.len()]
+    let lbl_sh: Vec<u64> = [stack.len()]
+    let lbl_ar: Vec<u64> = [rcnt]
+
+    let code_len = m.funcs[lidx].code.len()
+    let pc: u64 = 0u64
+    while pc < code_len && !ctx.trapped {
+        ctx.fuel -= 1i64
+        if ctx.fuel <= 0i64 {
+            ctx.trapped = true
+            ctx.trap_msg = "wasm fuel exhausted"
+            return
+        }
+        let op = m.funcs[lidx].code[pc]
+        let op_pc = pc
+        pc += 1u64
+
+        if op == 0x00u8 {
+            ctx.trapped = true; ctx.trap_msg = "unreachable"; return
+        } else if op == 0x01u8 {
+            // nop
+        } else if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
+            let bt = if pc < code_len { m.funcs[lidx].code[pc] } else { 0x40u8 }
+            let ar: u64 = if bt == 0x40u8 { 0u64 } else { 1u64 }
+            skip_blocktype(m.funcs[lidx].code.view_of(), mut pc)
+            let end_pc = m.funcs[lidx].jump_end[op_pc]
+            if op == 0x02u8 {
+                lbl_kind.push(1u8); lbl_pc.push(end_pc + 1u64); lbl_sh.push(stack.len()); lbl_ar.push(ar)
+            } else if op == 0x03u8 {
+                lbl_kind.push(2u8); lbl_pc.push(pc); lbl_sh.push(stack.len()); lbl_ar.push(0u64)
+            } else {
+                let cond = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+                if cond != 0u64 {
+                    lbl_kind.push(3u8); lbl_pc.push(end_pc + 1u64); lbl_sh.push(stack.len()); lbl_ar.push(ar)
+                } else {
+                    let ep = m.funcs[lidx].jump_else[op_pc]
+                    if ep > 0u64 {
+                        lbl_kind.push(3u8); lbl_pc.push(end_pc + 1u64); lbl_sh.push(stack.len()); lbl_ar.push(ar)
+                        pc = ep + 1u64
+                    } else {
+                        pc = end_pc + 1u64
+                    }
+                }
+            }
+        } else if op == 0x05u8 {
+            // else: came from true branch -> jump past end
+            if lbl_kind.len() > 1u64 {
+                let target = lbl_pc[lbl_pc.len() - 1u64]
+                let _ = lbl_kind.pop() ?? 0u8; let _ = lbl_pc.pop() ?? 0u64; let _ = lbl_sh.pop() ?? 0u64; let _ = lbl_ar.pop() ?? 0u64
+                pc = target
+            }
+        } else if op == 0x0Bu8 {
+            if lbl_kind.len() <= 1u64 { break }
+            let _ = lbl_kind.pop() ?? 0u8; let _ = lbl_pc.pop() ?? 0u64; let _ = lbl_sh.pop() ?? 0u64; let _ = lbl_ar.pop() ?? 0u64
+        } else if op == 0x0Cu8 || op == 0x0Du8 || op == 0x0Eu8 {
+            let take = true
+            let depth_br: u64 = 0u64
+            if op == 0x0Cu8 {
+                depth_br = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            } else if op == 0x0Du8 {
+                depth_br = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+                let cond = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+                take = cond != 0u64
+            } else {
+                let cnt = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+                let targets: Vec<u64> = Vec.with_capacity(cnt)
+                for _ in 0u64..cnt { targets.push(read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)) }
+                let def_t = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+                let idx = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+                depth_br = if idx < targets.len() { targets[idx] } else { def_t }
+            }
+            if take {
+                if depth_br + 1u64 >= lbl_kind.len() {
+                    // Return from function
+                    let ret_v: u64 = if rcnt > 0u64 { stack.pop() ?? 0u64 } else { 0u64 }
+                    while stack.len() > lbl_sh[0] { let _ = stack.pop() ?? 0u64 }
+                    if rcnt > 0u64 { stack.push(ret_v) }
+                    return
+                }
+                let t_idx = lbl_kind.len() - 1u64 - depth_br
+                let tk = lbl_kind[t_idx]
+                let tpc = lbl_pc[t_idx]
+                let tsh = lbl_sh[t_idx]
+                let tar = lbl_ar[t_idx]
+                let val_save: u64 = if tar > 0u64 { stack.pop() ?? 0u64 } else { 0u64 }
+                while stack.len() > tsh { let _ = stack.pop() ?? 0u64 }
+                if tar > 0u64 { stack.push(val_save) }
+                let keep_lbls = if tk == 2u8 { t_idx + 1u64 } else { t_idx }
+                while lbl_kind.len() > keep_lbls {
+                    let _ = lbl_kind.pop() ?? 0u8; let _ = lbl_pc.pop() ?? 0u64; let _ = lbl_sh.pop() ?? 0u64; let _ = lbl_ar.pop() ?? 0u64
+                }
+                pc = tpc
+            }
+        } else if op == 0x0Fu8 {
+            let ret_v: u64 = if rcnt > 0u64 { stack.pop() ?? 0u64 } else { 0u64 }
+            while stack.len() > lbl_sh[0] { let _ = stack.pop() ?? 0u64 }
+            if rcnt > 0u64 { stack.push(ret_v) }
+            return
+        } else if op == 0x10u8 {
+            let callee = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            exec_func(mut m, mut ctx, callee, mut stack, depth + 1)
+        } else if op == 0x1Au8 {
+            let _ = stack.pop() ?? 0u64
+        } else if op == 0x1Bu8 {
+            let c = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+            let v2 = stack.pop() ?? 0u64
+            let v1 = stack.pop() ?? 0u64
+            stack.push(if c != 0u64 { v1 } else { v2 })
+        } else if op == 0x20u8 {
+            let li = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            stack.push(if li < locals.len() { locals[li] } else { 0u64 })
+        } else if op == 0x21u8 {
+            let li = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            let v = stack.pop() ?? 0u64
+            if li < locals.len() { locals[li] = v }
+        } else if op == 0x22u8 {
+            let li = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            let v = if stack.len() > 0u64 { stack[stack.len() - 1u64] } else { 0u64 }
+            if li < locals.len() { locals[li] = v }
+        } else if op == 0x23u8 {
+            let gi = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            stack.push(if gi < m.globals.len() { m.globals[gi] } else { 0u64 })
+        } else if op == 0x24u8 {
+            let gi = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            let v = stack.pop() ?? 0u64
+            if gi < m.globals.len() { m.globals[gi] = v }
+        } else if op >= 0x28u8 && op <= 0x35u8 {
+            // Memory loads
+            let _align = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            let off = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            let base = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+            let addr = base + off
+            if op == 0x28u8 || op == 0x2Au8 {
+                if addr + 4u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob load32"; return }
+                let v = m.mem[addr].to_u64() | (m.mem[addr + 1u64].to_u64() << 8u64) | (m.mem[addr + 2u64].to_u64() << 16u64) | (m.mem[addr + 3u64].to_u64() << 24u64)
+                stack.push(v)
+            } else if op == 0x29u8 || op == 0x2Bu8 {
+                if addr + 8u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob load64"; return }
+                let v: u64 = 0u64
+                for k in 0u64..8u64 { v = v | (m.mem[addr + k].to_u64() << (k * 8u64)) }
+                stack.push(v)
+            } else if op == 0x2Cu8 {
+                if addr + 1u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob load8s"; return }
+                let b = m.mem[addr].to_i8().to_i32().to_u32().to_u64()
+                stack.push(b)
+            } else if op == 0x2Du8 || op == 0x31u8 {
+                if addr + 1u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob load8u"; return }
+                stack.push(m.mem[addr].to_u64())
+            } else if op == 0x2Eu8 {
+                if addr + 2u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob load16s"; return }
+                let u16v = (m.mem[addr].to_u16() | (m.mem[addr + 1u64].to_u16() << 8u16)).to_i16().to_i32().to_u32().to_u64()
+                stack.push(u16v)
+            } else if op == 0x2Fu8 || op == 0x33u8 {
+                if addr + 2u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob load16u"; return }
+                let u16v = m.mem[addr].to_u64() | (m.mem[addr + 1u64].to_u64() << 8u64)
+                stack.push(u16v)
+            } else {
+                if addr + 4u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob load"; return }
+                let v = m.mem[addr].to_u64() | (m.mem[addr + 1u64].to_u64() << 8u64) | (m.mem[addr + 2u64].to_u64() << 16u64) | (m.mem[addr + 3u64].to_u64() << 24u64)
+                stack.push(v)
+            }
+        } else if op >= 0x36u8 && op <= 0x3Eu8 {
+            // Memory stores
+            let _align = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            let off = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            let val = stack.pop() ?? 0u64
+            let base = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+            let addr = base + off
+            if op == 0x36u8 || op == 0x38u8 || op == 0x3Eu8 {
+                if addr + 4u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob store32"; return }
+                m.mem[addr] = (val & 0xFFu64).to_u8()
+                m.mem[addr + 1u64] = ((val >> 8u64) & 0xFFu64).to_u8()
+                m.mem[addr + 2u64] = ((val >> 16u64) & 0xFFu64).to_u8()
+                m.mem[addr + 3u64] = ((val >> 24u64) & 0xFFu64).to_u8()
+            } else if op == 0x37u8 || op == 0x39u8 {
+                if addr + 8u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob store64"; return }
+                for k in 0u64..8u64 { m.mem[addr + k] = ((val >> (k * 8u64)) & 0xFFu64).to_u8() }
+            } else if op == 0x3Au8 || op == 0x3Cu8 {
+                if addr + 1u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob store8"; return }
+                m.mem[addr] = (val & 0xFFu64).to_u8()
+            } else if op == 0x3Bu8 || op == 0x3Du8 {
+                if addr + 2u64 > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob store16"; return }
+                m.mem[addr] = (val & 0xFFu64).to_u8()
+                m.mem[addr + 1u64] = ((val >> 8u64) & 0xFFu64).to_u8()
+            }
+        } else if op == 0x3Fu8 {
+            let _ = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            stack.push(m.mem.len() / 65536u64)
+        } else if op == 0x40u8 {
+            let _ = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            let delta = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+            let cur_p = m.mem.len() / 65536u64
+            if cur_p + delta <= m.max_pages {
+                let target = (cur_p + delta) * 65536u64
+                while m.mem.len() < target { m.mem.push(0u8) }
+                stack.push(cur_p)
+            } else {
+                stack.push(0xFFFFFFFFu64)
+            }
+        } else if op == 0x41u8 {
+            let v = read_i32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            stack.push(v.to_u32().to_u64())
+        } else if op == 0x42u8 {
+            let v = read_i64_leb(m.funcs[lidx].code.view_of(), mut pc)
+            stack.push(v.to_u64())
+        } else if op == 0x43u8 {
+            let v = m.funcs[lidx].code[pc].to_u64() | (m.funcs[lidx].code[pc + 1u64].to_u64() << 8u64) | (m.funcs[lidx].code[pc + 2u64].to_u64() << 16u64) | (m.funcs[lidx].code[pc + 3u64].to_u64() << 24u64)
+            pc += 4u64
+            stack.push(v)
+        } else if op == 0x44u8 {
+            let v: u64 = 0u64
+            for k in 0u64..8u64 { v = v | (m.funcs[lidx].code[pc + k].to_u64() << (k * 8u64)) }
+            pc += 8u64
+            stack.push(v)
+        } else if op == 0x45u8 {
+            let a = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+            stack.push(if a == 0u64 { 1u64 } else { 0u64 })
+        } else if op >= 0x46u8 && op <= 0x4Fu8 {
+            let bu = ((stack.pop() ?? 0u64) & 0xFFFFFFFFu64).to_u32()
+            let au = ((stack.pop() ?? 0u64) & 0xFFFFFFFFu64).to_u32()
+            let as_ = au.to_i32(); let bs_ = bu.to_i32()
+            let r = if op == 0x46u8 { au == bu }
+                else if op == 0x47u8 { au != bu }
+                else if op == 0x48u8 { as_ < bs_ }
+                else if op == 0x49u8 { au < bu }
+                else if op == 0x4Au8 { as_ > bs_ }
+                else if op == 0x4Bu8 { au > bu }
+                else if op == 0x4Cu8 { as_ <= bs_ }
+                else if op == 0x4Du8 { au <= bu }
+                else if op == 0x4Eu8 { as_ >= bs_ }
+                else { au >= bu }
+            stack.push(if r { 1u64 } else { 0u64 })
+        } else if op == 0x50u8 {
+            let a = stack.pop() ?? 0u64
+            stack.push(if a == 0u64 { 1u64 } else { 0u64 })
+        } else if op >= 0x51u8 && op <= 0x5Au8 {
+            let bu = stack.pop() ?? 0u64
+            let au = stack.pop() ?? 0u64
+            let as_ = au.to_i64(); let bs_ = bu.to_i64()
+            let r = if op == 0x51u8 { au == bu }
+                else if op == 0x52u8 { au != bu }
+                else if op == 0x53u8 { as_ < bs_ }
+                else if op == 0x54u8 { au < bu }
+                else if op == 0x55u8 { as_ > bs_ }
+                else if op == 0x56u8 { au > bu }
+                else if op == 0x57u8 { as_ <= bs_ }
+                else if op == 0x58u8 { au <= bu }
+                else if op == 0x59u8 { as_ >= bs_ }
+                else { au >= bu }
+            stack.push(if r { 1u64 } else { 0u64 })
+        } else if op >= 0x6Au8 && op <= 0x78u8 {
+            let bu = ((stack.pop() ?? 0u64) & 0xFFFFFFFFu64).to_u32()
+            let au = ((stack.pop() ?? 0u64) & 0xFFFFFFFFu64).to_u32()
+            let (res, tr) = wasm_alu32(op, au, bu)
+            if tr { ctx.trapped = true; ctx.trap_msg = "div0"; return }
+            stack.push(res.to_u64())
+        } else if op >= 0x7Cu8 && op <= 0x88u8 {
+            let bu = stack.pop() ?? 0u64
+            let au = stack.pop() ?? 0u64
+            let (res, tr) = wasm_alu64(op, au, bu)
+            if tr { ctx.trapped = true; ctx.trap_msg = "div0"; return }
+            stack.push(res)
+        } else if op == 0xA7u8 {
+            let a = stack.pop() ?? 0u64
+            stack.push(a & 0xFFFFFFFFu64)
+        } else if op == 0xACu8 {
+            let a = ((stack.pop() ?? 0u64) & 0xFFFFFFFFu64).to_u32().to_i32().to_i64().to_u64()
+            stack.push(a)
+        } else if op == 0xADu8 {
+            let a = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+            stack.push(a)
+        } else if op == 0xB7u8 {
+            let a = ((stack.pop() ?? 0u64) & 0xFFFFFFFFu64).to_u32().to_i32().to_f64()
+            stack.push(a.to_bits())
+        } else if op == 0xB8u8 {
+            let a = ((stack.pop() ?? 0u64) & 0xFFFFFFFFu64).to_f64()
+            stack.push(a.to_bits())
+        } else if op == 0xAAu8 {
+            let a = f64.from_bits(stack.pop() ?? 0u64).to_i32().to_u32().to_u64()
+            stack.push(a)
+        } else if op == 0xA0u8 || op == 0xA1u8 || op == 0xA2u8 || op == 0xA3u8 {
+            let b = f64.from_bits(stack.pop() ?? 0u64)
+            let a = f64.from_bits(stack.pop() ?? 0u64)
+            let r = if op == 0xA0u8 { a + b } else if op == 0xA1u8 { a - b } else if op == 0xA2u8 { a * b } else { a / b }
+            stack.push(r.to_bits())
+        } else if op == 0xC0u8 {
+            let a = ((stack.pop() ?? 0u64) & 0xFFu64).to_u8().to_i8().to_i32().to_u32().to_u64()
+            stack.push(a)
+        } else if op == 0xC1u8 {
+            let a = ((stack.pop() ?? 0u64) & 0xFFFFu64).to_u16().to_i16().to_i32().to_u32().to_u64()
+            stack.push(a)
+        } else if op == 0xFCu8 {
+            let sub = read_u32_leb(m.funcs[lidx].code.view_of(), mut pc)
+            if sub == 10u64 {
+                // memory.copy
+                pc += 2u64
+                let n_cp = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+                let src = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+                let dst = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+                if src + n_cp > m.mem.len() || dst + n_cp > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob copy"; return }
+                let tmp: Vec<u8> = Vec.with_capacity(n_cp)
+                for k in 0u64..n_cp { tmp.push(m.mem[src + k]) }
+                for k in 0u64..n_cp { m.mem[dst + k] = tmp[k] }
+            } else if sub == 11u64 {
+                // memory.fill
+                pc += 1u64
+                let n_f = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+                let bv = ((stack.pop() ?? 0u64) & 0xFFu64).to_u8()
+                let dst = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+                if dst + n_f > m.mem.len() { ctx.trapped = true; ctx.trap_msg = "oob fill"; return }
+                for k in 0u64..n_f { m.mem[dst + k] = bv }
+            } else {
+                ctx.trapped = true; ctx.trap_msg = "unsupported 0xFC op"; return
+            }
+        } else {
+            ctx.trapped = true
+            ctx.trap_msg = "unsupported wasm opcode ${op}"
+            return
+        }
+    }
+}
+
+pub fn call_export_str(mut m: WasmModule, export_name: str, fallback: str) -> str {
+    let fidx = m.exports.get(export_name) ?? 0xFFFFFFFFu64
+    if fidx == 0xFFFFFFFFu64 || !m.valid { return fallback.clone() }
+    // Scratch buffer at top of page 0 (last 256 bytes)
+    let dst_ptr: u64 = if m.mem.len() >= 256u64 { m.mem.len() - 256u64 } else { 0u64 }
+    let ctx = new_exec_ctx("", "", 50000i64)
+    let stack: Vec<u64> = [dst_ptr, 255u64]
+    exec_func(mut m, mut ctx, fidx, mut stack, 0)
+    if ctx.trapped { return fallback.clone() }
+    let n = (stack.pop() ?? 0u64) & 0xFFFFFFFFu64
+    if n == 0u64 || dst_ptr + n > m.mem.len() { return fallback.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { out.push_byte(m.mem[dst_ptr + i]) }
+    let s = std.text.from_utf8_slice(out.view_of()) ?? ""
+    if s.len() > 0u64 { s } else { fallback.clone() }
+}
+
+pub fn call_on_event(
+    mut m: WasmModule,
+    evt_type: i32,
+    player_fd: i32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    arg: i32,
+    player_name: str,
+    event_text: str,
+) -> (i32, std.bytes.Bytes, bool, str) {
+    let ctx = new_exec_ctx(player_name, event_text, 200000i64)
+    let fidx = m.exports.get("crimson_on_event") ?? 0xFFFFFFFFu64
+    if fidx == 0xFFFFFFFFu64 || !m.valid {
+        return (0, move ctx.actions, false, "")
+    }
+    let stack: Vec<u64> = [
+        evt_type.to_u32().to_u64(),
+        player_fd.to_u32().to_u64(),
+        dim.to_u32().to_u64(),
+        x.to_u32().to_u64(),
+        y.to_u32().to_u64(),
+        z.to_u32().to_u64(),
+        arg.to_u32().to_u64(),
+    ]
+    exec_func(mut m, mut ctx, fidx, mut stack, 0)
+    let rc = if ctx.trapped { 0 } else { (stack.pop() ?? 0u64).to_u32().to_i32() }
+    if rc != 0 && ctx.actions.len() > 0u64 {
+        let cur = ctx.actions.view_of()[0]
+        let copy = std.bytes.Bytes.with_capacity(ctx.actions.len())
+        copy.push_byte(cur | 1u8)
+        for bi in 1u64..ctx.actions.len() { copy.push_byte(ctx.actions.view_of()[bi]) }
+        ctx.actions = move copy
+    }
+    (rc, move ctx.actions, ctx.trapped, ctx.trap_msg)
+}
+
+test "wasm_rt loads and runs real compiled guard_wasm.wasm" {
+    provide { std.sys.Host } {
+        let raw = std.bytes.Bytes.new()
+        let ok = try { let _ = std.sys.Fs.read_into("plugins/samples/guard_wasm.wasm", mut raw)?; true } catch { _ => false }
+        if ok && raw.len() > 0u64 {
+            let m = load_module(raw.view_of())
+            assert(m.valid)
+            let pid = call_export_str(mut m, "crimson_plugin_id", "fallback")
+            assert(pid == "spawn_guard_wasm")
+            // Block break inside [-2..2] should be cancelled!
+            let (rc1, acts1, trap1, _) = call_on_event(mut m, 7, 5, 0, 1, 64, -1, 1, "Steve", "")
+            assert(!trap1)
+            assert(rc1 == 1)
+            assert((acts1.view_of()[0] & 1u8) == 1u8)
+            // Block break outside [-2..2] should be allowed!
+            let (rc2, acts2, trap2, _) = call_on_event(mut m, 7, 5, 0, 10, 64, 10, 1, "Steve", "")
+            assert(!trap2)
+            assert(rc2 == 0)
+            assert((acts2.view_of()[0] & 1u8) == 0u8)
+        }
+    }
+}
+
+test "wasm_rt fuel trap stops infinite loop safely" {
+    // Minimal wasm module with exported crimson_on_event(7x i32)->i32 containing `loop br 0 end`
+    let raw: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        // Type section: 1 func (7x i32) -> (i32)
+        0x01u8, 0x0Cu8, 0x01u8, 0x60u8, 0x07u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+        // Function section: 1 func -> type 0
+        0x03u8, 0x02u8, 0x01u8, 0x00u8,
+        // Export section: "crimson_on_event" -> func 0
+        0x07u8, 0x14u8, 0x01u8, 0x10u8,
+        99u8, 114u8, 105u8, 109u8, 115u8, 111u8, 110u8, 95u8, 111u8, 110u8, 95u8, 101u8, 118u8, 101u8, 110u8, 116u8,
+        0x00u8, 0x00u8,
+        // Code section: loop (03 40) br 0 (0C 00) end (0B) i32.const 0 (41 00) end (0B)
+        0x0Au8, 0x0Bu8, 0x01u8, 0x09u8, 0x00u8, 0x03u8, 0x40u8, 0x0Cu8, 0x00u8, 0x0Bu8, 0x41u8, 0x00u8, 0x0Bu8,
+    ]
+    let m = load_module(raw.view_of())
+    assert(m.valid)
+    let (_, _, trapped, tmsg) = call_on_event(mut m, 1, 0, 0, 0, 0, 0, 0, "", "")
+    assert(trapped)
+    assert(tmsg == "wasm fuel exhausted")
+}

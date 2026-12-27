@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.villager_economy
+
+priv const VE_TOTAL_INTS: u64 = 5155u64
+priv const OFF_TRADEABLE_ENCHS: u64 = 0u64
+priv const OFF_ENCH_MAX_LVL_TBL: u64 = 40u64
+priv const OFF_ENCH_DOUBLE_PRICE: u64 = 83u64
+priv const OFF_TIPPED_ARROW_POTIONS: u64 = 126u64
+priv const OFF_BUCKET_OFF: u64 = 163u64
+priv const OFF_BUCKET_LEN: u64 = 231u64
+priv const OFF_BUCKET_AMT: u64 = 299u64
+priv const OFF_TRADE_ROWS: u64 = 367u64
+
+priv fn read_i32_table(fname: str, expected: u64) -> Vec<i32> needs { std.sys.Fs } {
+    let p1 = "data/tables/${fname}"
+    let raw: Vec<u8> = try { std.sys.Fs.read(p1)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    if raw.len() == 0u64 {
+        let p2 = "../../data/tables/${fname}"
+        raw = try { std.sys.Fs.read(p2)? } catch { std.sys.IoError { .. } => Vec.new(), }
+    }
+    let out: Vec<i32> = Vec.with_capacity(expected)
+    if raw.len() < expected * 4u64 {
+        for _ in 0..expected { out.push(0) }
+        return out
+    }
+    let i: u64 = 0u64
+    while i < expected {
+        let b = i * 4u64
+        let u = raw[b].to_u32()
+            | (raw[b + 1u64].to_u32() << 8u32)
+            | (raw[b + 2u64].to_u32() << 16u32)
+            | (raw[b + 3u64].to_u32() << 24u32)
+        out.push(u.to_i32())
+        i += 1u64
+    }
+    out
+}
+
+
+// ---- MC 26.4.1 Protocol Constants ----
+pub const ITEM_EMERALD: i32 = 1036
+pub const ITEM_BOOK: i32 = 1170
+pub const ITEM_ENCHANTED_BOOK: i32 = 1420
+pub const ITEM_COMPASS: i32 = 1175
+
+// Villager professions (minecraft:villager_profession protocol_ids)
+pub const PROF_NONE: i32 = 0
+pub const PROF_ARMORER: i32 = 1
+pub const PROF_BUTCHER: i32 = 2
+pub const PROF_CARTOGRAPHER: i32 = 3
+pub const PROF_CLERIC: i32 = 4
+pub const PROF_FARMER: i32 = 5
+pub const PROF_FISHERMAN: i32 = 6
+pub const PROF_FLETCHER: i32 = 7
+pub const PROF_LEATHERWORKER: i32 = 8
+pub const PROF_LIBRARIAN: i32 = 9
+pub const PROF_MASON: i32 = 10
+pub const PROF_NITWIT: i32 = 11
+pub const PROF_SHEPHERD: i32 = 12
+pub const PROF_TOOLSMITH: i32 = 13
+pub const PROF_WEAPONSMITH: i32 = 14
+
+// Villager biome variants (minecraft:villager_type protocol_ids)
+pub const VTYPE_DESERT: i32 = 0
+pub const VTYPE_JUNGLE: i32 = 1
+pub const VTYPE_PLAINS: i32 = 2
+pub const VTYPE_SAVANNA: i32 = 3
+pub const VTYPE_SNOW: i32 = 4
+pub const VTYPE_SWAMP: i32 = 5
+pub const VTYPE_TAIGA: i32 = 6
+
+// ============================================================================
+// 1. OFFICIAL MC 26.4.1 VILLAGER GOSSIP SYSTEM
+// ============================================================================
+
+pub const GOSSIP_MAJOR_NEGATIVE: i32 = 0
+pub const GOSSIP_MINOR_NEGATIVE: i32 = 1
+pub const GOSSIP_MINOR_POSITIVE: i32 = 2
+pub const GOSSIP_MAJOR_POSITIVE: i32 = 3
+pub const GOSSIP_TRADING: i32 = 4
+
+pub const GOSSIP_MAX: [i32; 5] = [100, 200, 200, 100, 25]
+pub const GOSSIP_WEIGHT: [i32; 5] = [-5, -1, 1, 5, 1]
+pub const GOSSIP_DECAY: [i32; 5] = [10, 20, 1, 0, 2]
+pub const GOSSIP_TRANSFER_DEC: [i32; 5] = [10, 20, 5, 100, 20]
+
+@derive(Copy, Eq)
+pub struct PlayerGossipEntry {
+    pub player_id: u64,
+    pub vals: [i32; 5],
+}
+
+pub struct VillagerGossips {
+    pub entries: Vec<PlayerGossipEntry>,
+}
+
+pub fn VillagerGossips.new() -> VillagerGossips {
+    VillagerGossips { entries: Vec.new() }
+}
+
+pub fn gossip_add(mut g: VillagerGossips, player_id: u64, gossip_type: i32, amount: i32) {
+    if gossip_type < 0 || gossip_type >= 5 { return }
+    let gi = gossip_type.to_u64()
+    let mx = GOSSIP_MAX[gi]
+    for i in 0u64..g.entries.len() {
+        if g.entries[i].player_id == player_id {
+            let e = g.entries[i]
+            let nv = e.vals[gi] + amount
+            e.vals[gi] = if nv < 0 { 0 } else if nv > mx { mx } else { nv }
+            g.entries[i] = e
+            return
+        }
+    }
+    if amount <= 0 { return }
+    let e = PlayerGossipEntry { player_id: player_id, vals: [0, 0, 0, 0, 0] }
+    e.vals[gi] = if amount > mx { mx } else { amount }
+    g.entries.push(e)
+}
+
+pub fn gossip_get(g: VillagerGossips, player_id: u64, gossip_type: i32) -> i32 {
+    if gossip_type < 0 || gossip_type >= 5 { return 0 }
+    for i in 0u64..g.entries.len() {
+        if g.entries[i].player_id == player_id {
+            return g.entries[i].vals[gossip_type.to_u64()]
+        }
+    }
+    0
+}
+
+/// Exact Vanilla GossipContainer.decay(): subtracts per-type decay, removes empty entries.
+pub fn gossip_decay(mut g: VillagerGossips) {
+    let kept: Vec<PlayerGossipEntry> = Vec.with_capacity(g.entries.len())
+    for i in 0u64..g.entries.len() {
+        let e = g.entries[i]
+        let any = false
+        for t in 0u64..5u64 {
+            let nv = e.vals[t] - GOSSIP_DECAY[t]
+            e.vals[t] = if nv > 0 { nv } else { 0 }
+            if e.vals[t] > 0 { any = true }
+        }
+        if any { kept.push(e) }
+    }
+    g.entries = kept
+}
+
+/// Exact Vanilla GossipContainer.transferFrom(): shares gossip from `src` to `dst`
+/// applying per-type transfer decay (major_positive transfer_dec=100 never spreads).
+pub fn gossip_share(src: VillagerGossips, mut dst: VillagerGossips) {
+    for i in 0u64..src.entries.len() {
+        let se = src.entries[i]
+        for t in 0u64..5u64 {
+            let transferred = se.vals[t] - GOSSIP_TRANSFER_DEC[t]
+            if transferred > 0 {
+                let cur = gossip_get(dst, se.player_id, t.to_i32())
+                if transferred > cur {
+                    gossip_add(mut dst, se.player_id, t.to_i32(), transferred - cur)
+                }
+            }
+        }
+    }
+}
+
+/// Exact Vanilla player reputation: sum(value[t] * weight[t]) across all 5 gossip types.
+pub fn player_reputation(g: VillagerGossips, player_id: u64) -> i32 {
+    for i in 0u64..g.entries.len() {
+        if g.entries[i].player_id == player_id {
+            let e = g.entries[i]
+            let rep: i32 = 0
+            for t in 0u64..5u64 {
+                rep += e.vals[t] * GOSSIP_WEIGHT[t]
+            }
+            return rep
+        }
+    }
+    0
+}
+
+// ============================================================================
+// 2. EXACT VANILLA DEMAND, REPUTATION & HERO OF THE VILLAGE PRICING
+// ============================================================================
+
+priv fn floor_f64(x: f64) -> i32 {
+    let i = x.to_i32()
+    if x < i.to_f64() { i - 1 } else { i }
+}
+
+/// Exact Vanilla Hero of the Village discount: floor(base * (0.3 + 0.0625 * amp)),
+/// minimum 1 when hotv_amp >= 0 (amp=0 is Level I). Returns 0 when hotv_amp < 0.
+pub fn hero_of_the_village_discount(base_cost: i32, hotv_amp: i32) -> i32 {
+    if hotv_amp < 0 || base_cost <= 0 { return 0 }
+    let pct = 0.3 + 0.0625 * hotv_amp.to_f64()
+    let d = floor_f64(base_cost.to_f64() * pct)
+    if d < 1 { 1 } else { d }
+}
+
+/// Exact Vanilla demand & reputation price formula:
+///   clamp(base + max(0, floor(demand * price_mult * base)) - floor(rep * price_mult) - hotv_discount, 1, 64)
+/// Pass hotv_amp = -1 when the player does not have Hero of the Village.
+pub fn compute_trade_price(base_cost: i32, demand: i32, price_mult: f32, reputation: i32, hotv_amp: i32) -> i32 {
+    let pm = price_mult.to_f64()
+    let demand_raw = floor_f64(demand.to_f64() * pm * base_cost.to_f64())
+    let demand_add = if demand_raw > 0 { demand_raw } else { 0 }
+    let rep_disc = floor_f64(reputation.to_f64() * pm)
+    let hotv_disc = hero_of_the_village_discount(base_cost, hotv_amp)
+    let price = base_cost + demand_add - rep_disc - hotv_disc
+    if price < 1 { 1 } else if price > 64 { 64 } else { price }
+}
+
+/// Exact Vanilla MerchantOffer.updateDemand() on villager restock.
+pub fn update_trade_demand(cur_demand: i32, uses_since_restock: i32, max_uses: i32) -> i32 {
+    cur_demand + uses_since_restock - (max_uses - uses_since_restock)
+}
+
+/// Exact Vanilla villager level XP thresholds (1=Novice .. 5=Master).
+pub fn villager_level_xp_threshold(level: i32) -> i32 {
+    match level {
+        1 => 0,
+        2 => 10,
+        3 => 70,
+        4 => 150,
+        5 => 250,
+        _ => 250,
+    }
+}
+
+pub fn villager_level_for_xp(xp: i32) -> i32 {
+    if xp >= 250 { 5 }
+    else if xp >= 150 { 4 }
+    else if xp >= 70 { 3 }
+    else if xp >= 10 { 2 }
+    else { 1 }
+}
+
+// ============================================================================
+// 3. 13-PROFESSION x 5-TIER + WANDERING TRADER OFFICIAL MC 26.4.1 TRADE TABLES
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct MerchantOffer {
+    pub cost_a_id: i32,
+    pub cost_a_count: i32,
+    pub cost_b_id: i32,
+    pub cost_b_count: i32,
+    pub result_id: i32,
+    pub result_count: i32,
+    pub max_uses: i32,
+    pub uses: i32,
+    pub xp: i32,
+    pub price_mult: f32,
+    pub demand: i32,
+    pub result_ench_id: i16,
+    pub result_ench_lvl: u8,
+    pub result_potion_id: i16,
+    pub is_explorer_map: bool,
+}
+
+@derive(Copy)
+priv struct EconRng { state: u64 }
+
+@overflow(wrap)
+priv fn EconRng.new(seed: u64) -> EconRng {
+    let s = seed ^ 0x9E3779B97F4A7C15u64
+    if s == 0u64 { EconRng { state: 0xBF58476D1CE4E5B9u64 } } else { EconRng { state: s } }
+}
+
+@overflow(wrap)
+priv fn EconRng.next_u64(mut r: EconRng) -> u64 {
+    r.state = r.state + 0x9E3779B97F4A7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn EconRng.next_int(mut r: EconRng, bound: i32) -> i32 {
+    if bound <= 1 { return 0 }
+    (r.next_u64() % bound.to_u64()).to_i32()
+}
+
+
+
+
+pub fn profession_count() -> i32 { 13 }
+
+pub fn profession_to_bucket_base(prof_id: i32) -> i32 {
+    match prof_id {
+        1 => 0, // armorer
+        2 => 5, // butcher
+        3 => 10, // cartographer
+        4 => 15, // cleric
+        5 => 20, // farmer
+        6 => 25, // fisherman
+        7 => 30, // fletcher
+        8 => 35, // leatherworker
+        9 => 40, // librarian
+        10 => 45, // mason
+        12 => 50, // shepherd
+        13 => 55, // toolsmith
+        14 => 60, // weaponsmith
+        _ => -1,
+    }
+}
+
+priv fn materialize_trade(tbl: Vec<i32>, row_idx: i32, mut rng: EconRng) -> MerchantOffer {
+    let b = (row_idx * 12).to_u64()
+    let ca_id = tbl[OFF_TRADE_ROWS + (b)]
+    let ca_cnt = tbl[OFF_TRADE_ROWS + (b + 1u64)]
+    let cb_id = tbl[OFF_TRADE_ROWS + (b + 2u64)]
+    let cb_cnt = tbl[OFF_TRADE_ROWS + (b + 3u64)]
+    let g_id = tbl[OFF_TRADE_ROWS + (b + 4u64)]
+    let g_cnt = tbl[OFF_TRADE_ROWS + (b + 5u64)]
+    let max_uses = tbl[OFF_TRADE_ROWS + (b + 6u64)]
+    let xp = tbl[OFF_TRADE_ROWS + (b + 7u64)]
+    let pm = tbl[OFF_TRADE_ROWS + (b + 8u64)].to_f32() / 100.0f32
+    let mod_kind = tbl[OFF_TRADE_ROWS + (b + 10u64)]
+    let mod_arg = tbl[OFF_TRADE_ROWS + (b + 11u64)]
+    let ench_id: i16 = -1i16
+    let ench_lvl: u8 = 0u8
+    let pot_id: i16 = -1i16
+    let is_map = false
+    if mod_kind == 1 {
+        // Librarian enchanted book: cost = 2 + rand(5 + 10*L) + 3*L, doubled for treasure
+        let eid = tbl[OFF_TRADEABLE_ENCHS + (rng.next_int(40).to_u64())]
+        let ml = tbl[OFF_ENCH_MAX_LVL_TBL + (eid.to_u64())]
+        let lvl = 1 + rng.next_int(ml)
+        let price = 2 + rng.next_int(5 + lvl * 10) + 3 * lvl
+        if tbl[OFF_ENCH_DOUBLE_PRICE + (eid.to_u64())] != 0 { price = price * 2 }
+        if price > 64 { price = 64 }
+        ca_cnt = price
+        ench_id = eid.to_i16()
+        ench_lvl = lvl.to_u8()
+    } else if mod_kind == 2 {
+        // Enchanted gear (Armorer/Toolsmith/Weaponsmith/Fisherman): +5..19 emerald cost
+        let elvl = 5 + rng.next_int(15)
+        let price = ca_cnt + elvl
+        ca_cnt = if price > 64 { 64 } else { price }
+        ench_id = 40i16 // unbreaking / gear enchant marker
+        ench_lvl = if elvl >= 15 { 3u8 } else if elvl >= 10 { 2u8 } else { 1u8 }
+    } else if mod_kind == 3 {
+        is_map = true
+    } else if mod_kind == 4 {
+        pot_id = tbl[OFF_TIPPED_ARROW_POTIONS + (rng.next_int(37).to_u64())].to_i16()
+    } else if mod_kind == 5 {
+        pot_id = mod_arg.to_i16()
+    }
+    if ca_cnt < 1 { ca_cnt = 1 }
+    MerchantOffer {
+        cost_a_id: ca_id, cost_a_count: ca_cnt,
+        cost_b_id: cb_id, cost_b_count: cb_cnt,
+        result_id: g_id, result_count: g_cnt,
+        max_uses: max_uses, uses: 0, xp: xp,
+        price_mult: pm, demand: 0,
+        result_ench_id: ench_id, result_ench_lvl: ench_lvl,
+        result_potion_id: pot_id, is_explorer_map: is_map,
+    }
+}
+
+priv fn sample_bucket(tbl: Vec<i32>, bucket_idx: i32, biome_type: i32, want_count: i32, mut rng: EconRng, mut out: Vec<MerchantOffer>) {
+    if bucket_idx < 0 || bucket_idx >= 68 { return }
+    let off = tbl[OFF_BUCKET_OFF + (bucket_idx.to_u64())]
+    let len = tbl[OFF_BUCKET_LEN + (bucket_idx.to_u64())]
+    let bbit = if biome_type >= 0 && biome_type < 7 { 1 << biome_type } else { 0x7F }
+    let cands: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < len {
+        let ridx = off + i
+        let bmask = tbl[OFF_TRADE_ROWS + ((ridx * 12 + 9).to_u64())]
+        if (bmask & bbit) != 0 {
+            cands.push(ridx)
+        }
+        i += 1
+    }
+    if cands.len() == 0u64 { return }
+    // Fisher-Yates partial shuffle without replacement
+    let take = if want_count < cands.len().to_i32() { want_count } else { cands.len().to_i32() }
+    let k: i32 = 0
+    while k < take {
+        let rem = cands.len().to_i32() - k
+        let pick = k + rng.next_int(rem)
+        let tmp = cands[k.to_u64()]
+        cands[k.to_u64()] = cands[pick.to_u64()]
+        cands[pick.to_u64()] = tmp
+        out.push(materialize_trade(tbl, cands[k.to_u64()], mut rng))
+        k += 1
+    }
+}
+
+/// Returns all eligible Vanilla trade templates for (prof_id, tier 1..5, biome_type 0..6).
+pub fn villager_tier_pool_size(prof_id: i32, tier: i32, biome_type: i32) -> i32 needs { std.sys.Fs } {
+    let tbl = read_i32_table("villager_trades.bin", VE_TOTAL_INTS)
+    let base = profession_to_bucket_base(prof_id)
+    if base < 0 || tier < 1 || tier > 5 { return 0 }
+    let bi = base + (tier - 1)
+    let off = tbl[OFF_BUCKET_OFF + (bi.to_u64())]
+    let len = tbl[OFF_BUCKET_LEN + (bi.to_u64())]
+    let bbit = if biome_type >= 0 && biome_type < 7 { 1 << biome_type } else { 0x7F }
+    let cnt: i32 = 0
+    let i: i32 = 0
+    while i < len {
+        if (tbl[OFF_TRADE_ROWS + (((off + i) * 12 + 9).to_u64())] & bbit) != 0 { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
+/// Generates Vanilla offers unlocked at `tier` (1=Novice..5=Master) for `prof_id` and `biome_type`.
+pub fn generate_villager_tier_offers(prof_id: i32, tier: i32, biome_type: i32, seed: u64) -> Vec<MerchantOffer> needs { std.sys.Fs } {
+    let tbl = read_i32_table("villager_trades.bin", VE_TOTAL_INTS)
+    let out: Vec<MerchantOffer> = Vec.new()
+    let base = profession_to_bucket_base(prof_id)
+    if base < 0 || tier < 1 || tier > 5 { return out }
+    let bi = base + (tier - 1)
+    let amt = tbl[OFF_BUCKET_AMT + (bi.to_u64())]
+    let rng = EconRng.new(seed ^ (prof_id.to_u64() * 0x10001u64) ^ (tier.to_u64() * 0x9E37u64))
+    sample_bucket(tbl, bi, biome_type, amt, mut rng, mut out)
+    out
+}
+
+/// Generates classic Wandering Trader offers: 5 ordinary (common) + 1 rare (uncommon) = 6 offers.
+pub fn generate_wandering_trader_offers(seed: u64) -> Vec<MerchantOffer> needs { std.sys.Fs } {
+    let tbl = read_i32_table("villager_trades.bin", VE_TOTAL_INTS)
+    let out: Vec<MerchantOffer> = Vec.new()
+    let rng = EconRng.new(seed ^ 0x57414E444552u64)
+    sample_bucket(tbl, 66, -1, 5, mut rng, mut out) // 5 ordinary/common
+    sample_bucket(tbl, 67, -1, 1, mut rng, mut out) // 1 rare/uncommon
+    out
+}
+
+/// Generates full MC 26.4.1 Wandering Trader offers: 2 buying + 5 common + 2 uncommon = 9 offers.
+pub fn generate_wandering_trader_offers_26_4(seed: u64) -> Vec<MerchantOffer> needs { std.sys.Fs } {
+    let tbl = read_i32_table("villager_trades.bin", VE_TOTAL_INTS)
+    let out: Vec<MerchantOffer> = Vec.new()
+    let rng = EconRng.new(seed ^ 0x57414E4445522641u64)
+    sample_bucket(tbl, 65, -1, 2, mut rng, mut out) // 2 buying
+    sample_bucket(tbl, 66, -1, 5, mut rng, mut out) // 5 common
+    sample_bucket(tbl, 67, -1, 2, mut rng, mut out) // 2 uncommon
+    out
+}
+
+// ============================================================================
+// 4. VILLAGE CAT SPAWNING, IRON GOLEM PANIC/GOSSIP SPAWNING & BELL RAIDER HIGHLIGHT
+// ============================================================================
+
+pub const CAT_BEDS_PER_CAT: i32 = 4
+pub const CAT_VILLAGE_CAP: i32 = 5
+
+/// Vanilla Village Cat cap: 1 cat per 4 valid beds, capped at 5.
+pub fn village_cat_spawn_cap(bed_count: i32) -> i32 {
+    if bed_count < 4 { return 0 }
+    let c = bed_count / 4
+    if c > CAT_VILLAGE_CAP { CAT_VILLAGE_CAP } else { c }
+}
+
+/// Returns true if a new village cat may spawn given bed count & nearby cat counts.
+pub fn can_spawn_village_cat(bed_count: i32, cats_within_48: i32, cats_within_8: i32) -> bool {
+    let cap = village_cat_spawn_cap(bed_count)
+    cap > 0 && cats_within_48 < cap && cats_within_8 == 0
+}
+
+pub const GOLEM_PANIC_VILLAGERS: i32 = 3
+pub const GOLEM_GOSSIP_VILLAGERS: i32 = 5
+pub const GOLEM_COOLDOWN_TICKS: i64 = 600i64  // 30 seconds
+pub const GOLEM_DETECT_RADIUS: i32 = 16
+
+/// Exact Vanilla Iron Golem village spawning condition:
+///   - >= 3 panicked villagers OR >= 5 gossiping villagers
+///   - >= 600 ticks (30s) since last golem spawn
+///   - 0 existing Iron Golems within 16 blocks
+///   - villagers have slept within last 24000 ticks
+pub fn can_spawn_iron_golem(
+    panicked_villagers: i32,
+    gossiping_villagers: i32,
+    ticks_since_last_golem: i64,
+    golems_within_16: i32,
+    all_slept_recently: bool,
+) -> bool {
+    if !all_slept_recently { return false }
+    if golems_within_16 > 0 { return false }
+    if ticks_since_last_golem < GOLEM_COOLDOWN_TICKS { return false }
+    panicked_villagers >= GOLEM_PANIC_VILLAGERS || gossiping_villagers >= GOLEM_GOSSIP_VILLAGERS
+}
+
+pub const BELL_HIGHLIGHT_RADIUS: f64 = 48.0
+pub const BELL_GLOWING_DURATION_TICKS: i32 = 60
+pub const EFFECT_GLOWING: i32 = 23  // MC 26.4.1 minecraft:glowing protocol_id
+
+@derive(Copy, Eq)
+pub struct BellHighlight {
+    pub entity_id: i32,
+    pub effect_id: i32,
+    pub duration_ticks: i32,
+}
+
+/// Exact Vanilla Bell Raider highlight: every raider within 48 blocks gets Glowing for 60 ticks.
+pub fn bell_highlight_raiders(
+    bell_x: f64, bell_y: f64, bell_z: f64,
+    raider_ids: Vec<i32>,
+    raider_xs: Vec<f64>, raider_ys: Vec<f64>, raider_zs: Vec<f64>,
+) -> Vec<BellHighlight> {
+    let out: Vec<BellHighlight> = Vec.new()
+    let r2 = BELL_HIGHLIGHT_RADIUS * BELL_HIGHLIGHT_RADIUS
+    let n = raider_ids.len()
+    for i in 0u64..n {
+        let dx = raider_xs[i] - bell_x
+        let dy = raider_ys[i] - bell_y
+        let dz = raider_zs[i] - bell_z
+        if dx * dx + dy * dy + dz * dz <= r2 {
+            out.push(BellHighlight {
+                entity_id: raider_ids[i],
+                effect_id: EFFECT_GLOWING,
+                duration_ticks: BELL_GLOWING_DURATION_TICKS,
+            })
+        }
+    }
+    out
+}
+
+// ============================================================================
+// UNIT TESTS
+// ============================================================================
+
+test "villager_economy gossip types, decay, sharing and reputation" {
+    provide { std.sys.Host } {
+    let g1 = VillagerGossips.new()
+    let pid = 42u64
+    // Cure zombie villager: +20 major_positive (+100 rep) and +25 minor_positive (+25 rep)
+    gossip_add(mut g1, pid, GOSSIP_MAJOR_POSITIVE, 20)
+    gossip_add(mut g1, pid, GOSSIP_MINOR_POSITIVE, 25)
+    gossip_add(mut g1, pid, GOSSIP_TRADING, 10)
+    assert player_reputation(g1, pid) == 20 * 5 + 25 * 1 + 10 * 1
+    // Max caps enforced
+    gossip_add(mut g1, pid, GOSSIP_TRADING, 50)
+    assert gossip_get(g1, pid, GOSSIP_TRADING) == 25
+    // Negative gossips subtract reputation
+    gossip_add(mut g1, pid, GOSSIP_MAJOR_NEGATIVE, 10)
+    gossip_add(mut g1, pid, GOSSIP_MINOR_NEGATIVE, 25)
+    assert player_reputation(g1, pid) == 100 + 25 + 25 - 50 - 25
+
+    // Gossip sharing: major_positive never spreads (transfer_dec=100), minor_positive spreads -5, trading spreads -20
+    let g2 = VillagerGossips.new()
+    gossip_share(g1, mut g2)
+    assert gossip_get(g2, pid, GOSSIP_MAJOR_POSITIVE) == 0
+    assert gossip_get(g2, pid, GOSSIP_MINOR_POSITIVE) == 20
+    assert gossip_get(g2, pid, GOSSIP_TRADING) == 5
+    assert gossip_get(g2, pid, GOSSIP_MINOR_NEGATIVE) == 5
+    assert gossip_get(g2, pid, GOSSIP_MAJOR_NEGATIVE) == 0
+
+    // Gossip decay: major_positive decay=0, minor_positive decay=1, trading decay=2, minor_neg decay=20, major_neg decay=10
+    gossip_decay(mut g1)
+    assert gossip_get(g1, pid, GOSSIP_MAJOR_POSITIVE) == 20
+    assert gossip_get(g1, pid, GOSSIP_MINOR_POSITIVE) == 24
+    assert gossip_get(g1, pid, GOSSIP_TRADING) == 23
+    assert gossip_get(g1, pid, GOSSIP_MINOR_NEGATIVE) == 5
+    assert gossip_get(g1, pid, GOSSIP_MAJOR_NEGATIVE) == 0
+    }
+}
+
+test "villager_economy exact pricing formula and Hero of the Village" {
+    provide { std.sys.Host } {
+    // Base=20, demand=2, mult=0.05 -> demand_add = floor(2*0.05*20)=2; rep=100 -> rep_disc=floor(100*0.05)=5 => 20+2-5=17
+    assert compute_trade_price(20, 2, 0.05f32, 100, -1) == 17
+    // Negative reputation raises price, clamped to 64
+    assert compute_trade_price(20, 0, 0.2f32, -300, -1) == 64
+    // Huge positive reputation clamps to 1
+    assert compute_trade_price(10, 0, 0.2f32, 100, -1) == 1
+    // Hero of the Village Level I (amp=0): floor(20 * 0.3) = 6 -> 20 - 6 = 14
+    assert hero_of_the_village_discount(20, 0) == 6
+    assert compute_trade_price(20, 0, 0.05f32, 0, 0) == 14
+    // Hero of the Village Level V (amp=4): floor(20 * (0.3 + 0.25)) = floor(11.0) = 11 -> 9
+    assert hero_of_the_village_discount(20, 4) == 11
+    assert compute_trade_price(20, 0, 0.05f32, 0, 4) == 9
+    // Demand update on restock
+    assert update_trade_demand(0, 12, 12) == 12
+    assert update_trade_demand(12, 0, 12) == 0
+    // Level XP curve
+    assert villager_level_for_xp(0) == 1
+    assert villager_level_for_xp(10) == 2
+    assert villager_level_for_xp(70) == 3
+    assert villager_level_for_xp(150) == 4
+    assert villager_level_for_xp(250) == 5
+    }
+}
+
+test "villager_economy all 13 professions x 5 tiers + wandering trader" {
+    provide { std.sys.Host } {
+    assert profession_count() == 13
+    let profs: [i32; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14]
+    for pi in 0u64..13u64 {
+        let prof = profs[pi]
+        let tier: i32 = 1
+        while tier <= 5 {
+            assert villager_tier_pool_size(prof, tier, VTYPE_PLAINS) > 0
+            let offers = generate_villager_tier_offers(prof, tier, VTYPE_PLAINS, 999u64 + pi * 17u64 + tier.to_u64())
+            assert offers.len() >= 1u64
+            for k in 0u64..offers.len() {
+                let o = offers[k]
+                assert o.cost_a_id > 0 && o.cost_a_count >= 1 && o.cost_a_count <= 64
+                assert o.result_id > 0 && o.result_count >= 1
+                assert o.max_uses >= 1
+            }
+            tier += 1
+        }
+    }
+    // Wandering Trader classic 5+1=6 and 26.4.1 2+5+2=9
+    let wt6 = generate_wandering_trader_offers(12345u64)
+    assert wt6.len() == 6u64
+    let wt9 = generate_wandering_trader_offers_26_4(12345u64)
+    assert wt9.len() == 9u64
+    }
+}
+
+test "villager_economy village cats, iron golem spawning, and bell raider highlight" {
+    provide { std.sys.Host } {
+    // Village cats: 1 per 4 beds, max 5
+    assert village_cat_spawn_cap(3) == 0
+    assert village_cat_spawn_cap(4) == 1
+    assert village_cat_spawn_cap(12) == 3
+    assert village_cat_spawn_cap(40) == 5
+    assert can_spawn_village_cat(8, 1, 0)
+    assert !can_spawn_village_cat(8, 2, 0)
+    assert !can_spawn_village_cat(8, 1, 1)
+
+    // Iron Golem: 3 panicked or 5 gossiping, 600t cooldown, 0 golems within 16, slept recently
+    assert can_spawn_iron_golem(3, 0, 600i64, 0, true)
+    assert can_spawn_iron_golem(0, 5, 600i64, 0, true)
+    assert !can_spawn_iron_golem(2, 4, 600i64, 0, true)
+    assert !can_spawn_iron_golem(3, 5, 599i64, 0, true)
+    assert !can_spawn_iron_golem(3, 5, 600i64, 1, true)
+    assert !can_spawn_iron_golem(3, 5, 600i64, 0, false)
+
+    // Bell Raider highlight within 48 blocks -> Glowing (23) for 60 ticks
+    let rids: Vec<i32> = [101, 102, 103]
+    let rxs: Vec<f64> = [10.0, 48.0, 48.1]
+    let rys: Vec<f64> = [64.0, 64.0, 64.0]
+    let rzs: Vec<f64> = [0.0, 0.0, 0.0]
+    let hl = bell_highlight_raiders(0.0, 64.0, 0.0, rids, rxs, rys, rzs)
+    assert hl.len() == 2u64
+    assert hl[0u64].entity_id == 101 && hl[0u64].effect_id == 23 && hl[0u64].duration_ticks == 60
+    assert hl[1u64].entity_id == 102
+    }
+}

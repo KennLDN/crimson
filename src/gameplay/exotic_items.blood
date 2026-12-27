@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Crimson MC 26.4.1 Exotic Data Components & Items (Wave 12 / L4)
+// Implements:
+//   - Bundles (pack up to 64 weight units of mixed ItemStacks, pop LIFO)
+//   - Goat Horn sound selection & 140-tick cooldown
+//   - Filled Map 128x128 terrain color sampler (Vanilla MC map color palette)
+//   - Armor Trim Smithing Table matching (templates 1608..1625 + trim materials)
+//   - Loom Banner Pattern crafting (banners 1442..1457 + dyes + pattern items)
+namespace crimson.exotic_items
+
+pub const ITEM_FIREWORK_ROCKET: i32 = 1418
+pub const ITEM_BUNDLE: i32 = 1177
+pub const ITEM_GOAT_HORN: i32 = 1530
+pub const ITEM_EMPTY_MAP: i32 = 1407
+pub const ITEM_FILLED_MAP: i32 = 1262
+pub const GOAT_HORN_COOLDOWN_TICKS: i64 = 140i64
+
+// ---- 1. Bundles ----
+
+pub fn is_bundle_item(item_id: i32) -> bool {
+    // bundle = 1177, dyed bundles = 1178..1193
+    item_id >= 1177 && item_id <= 1193
+}
+
+pub fn bundle_weight(contents: Vec<crimson.survival.ItemStack>) -> i32 {
+    let w: i32 = 0
+    for i in 0u64..contents.len() {
+        let it = contents[i]
+        if !it.is_empty() {
+            w += it.count.to_i32()
+        }
+    }
+    w
+}
+
+/// Inserts as much of `item` as fits (up to 64 total weight) into `contents`.
+/// Returns the leftover ItemStack (empty if fully packed).
+pub fn bundle_insert(mut contents: Vec<crimson.survival.ItemStack>, item: crimson.survival.ItemStack) -> crimson.survival.ItemStack {
+    if item.is_empty() || is_bundle_item(item.item_id) { return item }
+    let used = bundle_weight(contents)
+    let free = 64 - used
+    if free <= 0 { return item }
+    let take = if item.count.to_i32() <= free { item.count.to_i32() } else { free }
+    // Try stacking with existing matching entry first
+    let merged = false
+    for i in 0u64..contents.len() {
+        if contents[i].item_id == item.item_id && contents[i].damage == item.damage && contents[i].potion_id == item.potion_id {
+            let cur = contents[i]
+            cur.count = (cur.count.to_i32() + take).to_u8()
+            contents[i] = cur
+            merged = true
+            break
+        }
+    }
+    if !merged {
+        let ins = item
+        ins.count = take.to_u8()
+        contents.push(ins)
+    }
+    let rem = item.count.to_i32() - take
+    if rem <= 0 {
+        crimson.survival.ItemStack.empty()
+    } else {
+        let out = item
+        out.count = rem.to_u8()
+        out
+    }
+}
+
+/// Pops the most recently added item stack from `contents` (LIFO, Vanilla behavior).
+pub fn bundle_pop(mut contents: Vec<crimson.survival.ItemStack>) -> crimson.survival.ItemStack {
+    contents.pop() ?? crimson.survival.ItemStack.empty()
+}
+
+// ---- 2. Armor Trims & Banner Patterns ----
+
+pub fn is_trim_template(item_id: i32) -> bool {
+    item_id >= 1608 && item_id <= 1625
+}
+
+pub fn is_trim_material(item_id: i32) -> bool {
+    item_id == 1035 // diamond
+        || item_id == 1036 // emerald
+        || item_id == 1045 // gold_ingot
+        || item_id == 1041 // iron_ingot
+        || item_id == 1046 // netherite_ingot
+        || item_id == 1043 // copper_ingot
+        || item_id == 1038 // quartz
+        || item_id == 847  // redstone
+        || item_id == 1037 // lapis_lazuli
+        || item_id == 1039 // amethyst_shard
+}
+
+pub fn is_armor_item(item_id: i32) -> bool {
+    // Leather..Netherite armor + Turtle Helmet
+    (item_id >= 1091 && item_id <= 1118) || item_id == 1024
+}
+
+pub fn smithing_armor_trim_result(tmpl: crimson.survival.ItemStack, base: crimson.survival.ItemStack, mat: crimson.survival.ItemStack) -> crimson.survival.ItemStack {
+    if tmpl.is_empty() || base.is_empty() || mat.is_empty() { return crimson.survival.ItemStack.empty() }
+    if !is_trim_template(tmpl.item_id) || !is_armor_item(base.item_id) || !is_trim_material(mat.item_id) {
+        return crimson.survival.ItemStack.empty()
+    }
+    // Preserve item + enchantments + set real MC 26.4.1 minecraft:trim Holder IDs (1..N)
+    let out = base
+    out.count = 1u8
+    let mat_idx: u8 = if mat.item_id == 1039 { 1u8 }
+        else if mat.item_id == 1043 { 2u8 }
+        else if mat.item_id == 1035 { 3u8 }
+        else if mat.item_id == 1036 { 4u8 }
+        else if mat.item_id == 1045 { 5u8 }
+        else if mat.item_id == 1041 { 6u8 }
+        else if mat.item_id == 1037 { 7u8 }
+        else if mat.item_id == 1046 { 8u8 }
+        else if mat.item_id == 1038 { 9u8 }
+        else { 10u8 }
+    let pat_idx: u8 = (tmpl.item_id - 1607).to_u8() // 1..=18
+    out.trim_material = mat_idx
+    out.trim_pattern = if pat_idx >= 1u8 && pat_idx <= 18u8 { pat_idx } else { 1u8 }
+    out
+}
+
+pub fn is_banner_item(item_id: i32) -> bool {
+    item_id >= 1442 && item_id <= 1457
+}
+
+pub fn is_dye_item(item_id: i32) -> bool {
+    item_id >= 1223 && item_id <= 1238
+}
+
+pub fn loom_banner_result(banner: crimson.survival.ItemStack, dye: crimson.survival.ItemStack, pat: crimson.survival.ItemStack) -> crimson.survival.ItemStack {
+    if banner.is_empty() || dye.is_empty() { return crimson.survival.ItemStack.empty() }
+    if !is_banner_item(banner.item_id) || !is_dye_item(dye.item_id) { return crimson.survival.ItemStack.empty() }
+    let out = banner
+    out.count = 1u8
+    let pat_code: u8 = if pat.is_empty() { 1u8 } else { ((pat.item_id % 30) + 2).to_u8() }
+    out.banner_pattern = pat_code
+    out.banner_color = (dye.item_id - 1223).to_u8()
+    out
+}
+
+// ---- 3. Filled Map 128x128 Color Palette ----
+
+/// Maps a block name to an authentic Vanilla MC map color byte (color_id * 4 + shade).
+pub fn block_name_to_map_color(bn: str, shade: u8) -> u8 {
+    let base: u8 = if bn == "minecraft:water" || bn == "minecraft:bubble_column" { 12u8 }
+        else if bn == "minecraft:grass_block" || bn == "minecraft:slime_block" { 1u8 }
+        else if bn == "minecraft:sand" || bn == "minecraft:sandstone" || bn == "minecraft:birch_planks" { 2u8 }
+        else if bn == "minecraft:lava" || bn == "minecraft:tnt" || bn == "minecraft:fire" { 4u8 }
+        else if bn == "minecraft:ice" || bn == "minecraft:packed_ice" || bn == "minecraft:blue_ice" { 5u8 }
+        else if bn.ends_with("_leaves") || bn == "minecraft:oak_sapling" || bn == "minecraft:fern" { 7u8 }
+        else if bn == "minecraft:snow" || bn == "minecraft:snow_block" || bn == "minecraft:powder_snow" { 8u8 }
+        else if bn == "minecraft:dirt" || bn == "minecraft:coarse_dirt" || bn == "minecraft:farmland" { 10u8 }
+        else if bn == "minecraft:stone" || bn == "minecraft:cobblestone" || bn == "minecraft:andesite" || bn == "minecraft:deepslate" { 11u8 }
+        else if bn.ends_with("_log") || bn.ends_with("_planks") || bn.ends_with("_wood") { 13u8 }
+        else if bn == "minecraft:netherrack" || bn == "minecraft:crimson_nylium" { 35u8 }
+        else if bn == "minecraft:end_stone" { 2u8 }
+        else { 11u8 }
+    let sh = if shade > 2u8 { 2u8 } else { shade }
+    (base * 4u8) + sh
+}
+
+pub fn goat_horn_sound(variant: i32) -> str {
+    let v = variant % 8
+    if v == 1 { "minecraft:item.goat_horn.sound.1" }
+    else if v == 2 { "minecraft:item.goat_horn.sound.2" }
+    else if v == 3 { "minecraft:item.goat_horn.sound.3" }
+    else if v == 4 { "minecraft:item.goat_horn.sound.4" }
+    else if v == 5 { "minecraft:item.goat_horn.sound.5" }
+    else if v == 6 { "minecraft:item.goat_horn.sound.6" }
+    else if v == 7 { "minecraft:item.goat_horn.sound.7" }
+    else { "minecraft:item.goat_horn.sound.0" }
+}
+
+test "exotic_items bundle, armor trim, loom banner, map colors, goat horn" {
+    // 1. Bundle pack & LIFO pop
+    let bc: Vec<crimson.survival.ItemStack> = []
+    let rem1 = bundle_insert(mut bc, crimson.survival.ItemStack.of(1035, 32u8))
+    assert rem1.is_empty() && bundle_weight(bc) == 32
+    let rem2 = bundle_insert(mut bc, crimson.survival.ItemStack.of(1036, 40u8))
+    assert !rem2.is_empty() && rem2.count == 8u8 && bundle_weight(bc) == 64
+    let top = bundle_pop(mut bc)
+    assert top.item_id == 1036 && top.count == 32u8
+    let top2 = bundle_pop(mut bc)
+    assert top2.item_id == 1035 && top2.count == 32u8
+
+    // 2. Armor Trim Smithing Table
+    let trimmed = smithing_armor_trim_result(
+        crimson.survival.ItemStack.of(1608, 1u8), // sentry trim template
+        crimson.survival.ItemStack.of(1104, 1u8), // iron chestplate
+        crimson.survival.ItemStack.of(1035, 1u8), // diamond
+    )
+    assert !trimmed.is_empty() && trimmed.item_id == 1104 && trimmed.trim_material == 3u8 && trimmed.trim_pattern == 1u8
+
+    // 3. Loom Banner Pattern
+    let pat_b = loom_banner_result(
+        crimson.survival.ItemStack.of(1442, 1u8), // white banner
+        crimson.survival.ItemStack.of(1223, 1u8), // white_dye
+        crimson.survival.ItemStack.of(1520, 1u8), // flower banner pattern
+    )
+    assert !pat_b.is_empty() && pat_b.item_id == 1442 && pat_b.banner_pattern > 0u8 && pat_b.banner_color == 0u8
+
+    // 4. Filled Map color palette & Goat Horn
+    assert block_name_to_map_color("minecraft:grass_block", 1u8) == 5u8
+    assert block_name_to_map_color("minecraft:water", 2u8) == 50u8
+    assert goat_horn_sound(0) == "minecraft:item.goat_horn.sound.0"
+}

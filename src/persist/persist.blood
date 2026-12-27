@@ -1,0 +1,3566 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+namespace crimson.persist
+
+pub const DATA_VERSION: i32 = 5141
+
+@derive(Copy)
+pub struct LevelData {
+    pub seed: u64,
+    pub game_time: i64,
+    pub day_time: i64,
+    pub spawn_x: i32,
+    pub spawn_y: i32,
+    pub spawn_z: i32,
+    pub difficulty: i32,
+    pub raining: bool,
+    pub border_cx: f64,
+    pub border_cz: f64,
+    pub border_size: f64,
+}
+
+pub struct PlayerData {
+    pub dim: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub gamemode: i32,
+    pub health: f32,
+    pub food: i32,
+    pub saturation: f32,
+    pub held_slot: u64,
+    pub xp_level: i32,
+    pub xp_total: i32,
+    pub xp_progress: f32,
+    pub has_respawn: bool,
+    pub respawn_x: i32,
+    pub respawn_y: i32,
+    pub respawn_z: i32,
+    pub slots: Vec<crimson.survival.ItemStack>,
+}
+
+pub fn ensure_world_dirs(world_dir: str) needs { std.sys.Fs } {
+    // Official Vanilla MC 26.4.1 (DataVersion 5141) world directory layout!
+    std.sys.Fs.make_dir_all("$world_dir/dimensions/minecraft/overworld/region") ?? ()
+    std.sys.Fs.make_dir_all("$world_dir/dimensions/minecraft/the_nether/region") ?? ()
+    std.sys.Fs.make_dir_all("$world_dir/dimensions/minecraft/the_end/region") ?? ()
+    std.sys.Fs.make_dir_all("$world_dir/players/data") ?? ()
+    std.sys.Fs.make_dir_all("$world_dir/data/minecraft") ?? ()
+    std.sys.Fs.make_dir_all("$world_dir/containers") ?? ()
+}
+
+@overflow(wrap)
+pub fn uuid_hex(hi: u64, lo: u64) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(hex[((hi >> shift) & 0xFu64)])
+    }
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(hex[((lo >> shift) & 0xFu64)])
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? "00000000000000000000000000000000"
+}
+
+@overflow(wrap)
+pub fn uuid_hyphenated(hi: u64, lo: u64) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16u64 {
+        if i == 8u64 || i == 12u64 { out.push_byte(45u8) } // '-'
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(hex[((hi >> shift) & 0xFu64)])
+    }
+    out.push_byte(45u8)
+    for i in 0..16u64 {
+        if i == 4u64 { out.push_byte(45u8) }
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(hex[((lo >> shift) & 0xFu64)])
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? "00000000-0000-0000-0000-000000000000"
+}
+
+priv fn write_zlib_file(
+    path: str,
+    nbt_bytes: [u8],
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    // True Vanilla MC 26.4.1 GZIP-compressed NBT (RFC 1952) via verified nbt_anvil!
+    let _ = cs
+    let _ = cbuf
+    let src: Vec<u8> = Vec.with_capacity(nbt_bytes.len())
+    for i in 0..nbt_bytes.len() { src.push(nbt_bytes[i]) }
+    let gz = crimson_server_core.nbt_anvil.gzip_compress(src)
+    try {
+        std.sys.Fs.write_atomic(path, gz.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn read_zlib_file(
+    path: str,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut out: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let ok = try {
+        let _ = std.sys.Fs.read_into(path, mut raw)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok || raw.len() < 2u64 {
+        return false
+    }
+    out.clear()
+    let rv = raw.view_of()
+    // Standard Vanilla GZIP header (0x1F 0x8B)
+    if rv[0u64] == 0x1Fu8 && rv[1u64] == 0x8Bu8 {
+        let src: Vec<u8> = Vec.with_capacity(rv.len())
+        for i in 0..rv.len() { src.push(rv[i]) }
+        let dec = crimson_server_core.nbt_anvil.gzip_decompress(src, 4_194_304u64)
+        if dec.len() == 0u64 { return false }
+        for i in 0..dec.len() { out.push(dec[i]) }
+        return true
+    }
+    // Fallback: legacy zlib file
+    let opts = std.compress.deflate.Options {
+        max_out: 4_194_304u64,
+        max_blocks: 200_000u64,
+        size_hint: raw.len() * 3,
+    }
+    try {
+        let _ = std.compress.deflate.inflate_zlib_with_scratch_into(raw, opts, mut isc, mut out)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn difficulty_name(d: i32) -> str {
+    if d == 0 { "peaceful" }
+    else if d == 1 { "easy" }
+    else if d == 3 { "hard" }
+    else { "normal" }
+}
+
+priv fn difficulty_from_name(s: str) -> i32 {
+    if s == "peaceful" { 0 }
+    else if s == "easy" { 1 }
+    else if s == "hard" { 3 }
+    else { 2 }
+}
+
+priv fn dim_name(dim: i32) -> str {
+    if dim == crimson.sim.DIM_THE_NETHER || dim == -1 { "minecraft:the_nether" }
+    else if dim == crimson.sim.DIM_THE_END || dim == 1 { "minecraft:the_end" }
+    else { "minecraft:overworld" }
+}
+
+priv fn dim_from_name(s: str) -> i32 {
+    if s == "minecraft:the_nether" { crimson.sim.DIM_THE_NETHER }
+    else if s == "minecraft:the_end" { crimson.sim.DIM_THE_END }
+    else { crimson.sim.DIM_OVERWORLD }
+}
+
+// ---- level.dat + MC 26.4.1 data/minecraft/{world_gen_settings,world_clocks,weather}.dat ----
+
+
+pub fn save_nested_pool(
+    world_dir: str,
+    pool: [Vec<crimson.survival.ItemStack>],
+    is_bundle: [bool],
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    if pool.len() == 0u64 { return true }
+    let b = std.bytes.Bytes.with_capacity(4096)
+    crimson.nbt.begin_root(mut b, "")
+    crimson.nbt.begin_list(mut b, "Pools", crimson.nbt.TAG_COMPOUND, pool.len().to_i32())
+    for pi in 0u64..pool.len() {
+        let ib: i8 = if pi < is_bundle.len() && is_bundle[pi] { 1i8 } else { 0i8 }
+        crimson.nbt.put_byte(mut b, "is_bundle", ib)
+        let items = pool[pi]
+        crimson.nbt.begin_list(mut b, "Items", crimson.nbt.TAG_COMPOUND, items.len().to_i32())
+        for ii in 0u64..items.len() {
+            let st = items[ii]
+            crimson.nbt.put_int(mut b, "id", st.item_id)
+            crimson.nbt.put_byte(mut b, "count", st.count.to_i8())
+            if !st.is_empty() && crimson.survival.ItemStack.has_any_components(st) {
+                crimson.nbt.begin_compound(mut b, "components")
+                write_item_components_nbt(mut b, st)
+                crimson.nbt.end_compound(mut b)
+            }
+            crimson.nbt.end_compound(mut b)
+        }
+        crimson.nbt.end_compound(mut b)
+    }
+    crimson.nbt.end_compound(mut b)
+    write_zlib_file("$world_dir/crimson_nested.dat", b.view_of(), mut cs, mut cbuf)
+}
+
+pub fn load_nested_pool(
+    world_dir: str,
+    mut out_pool: Vec<Vec<crimson.survival.ItemStack>>,
+    mut out_is_bundle: Vec<bool>,
+) -> bool needs { std.sys.Fs } {
+    let isc = std.compress.deflate.InflateScratch.new()
+    let data: Vec<u8> = []
+    if !read_zlib_file("$world_dir/crimson_nested.dat", mut isc, mut data) { return false }
+    let r = crimson.proto.Reader.new()
+    let parsed = try {
+        let rt = crimson.proto.read_u8(data, mut r)?
+        if rt != crimson.nbt.TAG_COMPOUND { return false }
+        let _rname = crimson.nbt.read_nbt_str(data, mut r)?
+        while true {
+            let t = crimson.proto.read_u8(data, mut r)?
+            if t == crimson.nbt.TAG_END { break }
+            let nm = crimson.nbt.read_nbt_str(data, mut r)?
+            if nm == "Pools" && t == crimson.nbt.TAG_LIST {
+                let et = crimson.proto.read_u8(data, mut r)?
+                let cnt = crimson.proto.read_i32_be(data, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && cnt > 0 {
+                    for _ in 0..cnt {
+                        let is_b = false
+                        let p_items: Vec<crimson.survival.ItemStack> = []
+                        while true {
+                            let t2 = crimson.proto.read_u8(data, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            let n2 = crimson.nbt.read_nbt_str(data, mut r)?
+                            if n2 == "is_bundle" && t2 == crimson.nbt.TAG_BYTE {
+                                is_b = crimson.proto.read_u8(data, mut r)? != 0u8
+                            } else if n2 == "Items" && t2 == crimson.nbt.TAG_LIST {
+                                let et3 = crimson.proto.read_u8(data, mut r)?
+                                let cnt3 = crimson.proto.read_i32_be(data, mut r)?
+                                if et3 == crimson.nbt.TAG_COMPOUND && cnt3 > 0 {
+                                    for _ in 0..cnt3 {
+                                        let st = crimson.survival.ItemStack.empty()
+                                        let iid_v: i32 = 0
+                                        let cnt_v: u8 = 0u8
+                                        while true {
+                                            let t4 = crimson.proto.read_u8(data, mut r)?
+                                            if t4 == crimson.nbt.TAG_END { break }
+                                            let n4 = crimson.nbt.read_nbt_str(data, mut r)?
+                                            if n4 == "id" && t4 == crimson.nbt.TAG_INT {
+                                                iid_v = crimson.proto.read_i32_be(data, mut r)?
+                                            } else if n4 == "count" && t4 == crimson.nbt.TAG_BYTE {
+                                                cnt_v = crimson.proto.read_u8(data, mut r)?
+                                            } else if n4 == "components" && t4 == crimson.nbt.TAG_COMPOUND {
+                                                read_item_components_nbt(data, mut r, mut st)?
+                                            } else {
+                                                crimson.nbt.skip_payload(data, mut r, t4)?
+                                            }
+                                        }
+                                        st.item_id = iid_v
+                                        st.count = cnt_v
+                                        p_items.push(st)
+                                    }
+                                }
+                            } else {
+                                crimson.nbt.skip_payload(data, mut r, t2)?
+                            }
+                        }
+                        out_pool.push(move p_items)
+                        out_is_bundle.push(is_b)
+                    }
+                }
+            } else {
+                crimson.nbt.skip_payload(data, mut r, t)?
+            }
+        }
+        true
+    } catch { _ => false }
+    parsed
+}
+
+pub fn save_level(
+    world_dir: str,
+    lvl: LevelData,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$world_dir/data/minecraft") ?? ()
+
+    // 1. Official MC 26.4.1 level.dat
+    let b = std.bytes.Bytes.with_capacity(512)
+    crimson.nbt.begin_root(mut b, "")
+    crimson.nbt.begin_compound(mut b, "Data")
+    crimson.nbt.put_int(mut b, "DataVersion", DATA_VERSION)
+    crimson.nbt.put_int(mut b, "version", 19133)
+    crimson.nbt.put_string(mut b, "LevelName", "world")
+    crimson.nbt.put_long(mut b, "Time", lvl.game_time)
+    crimson.nbt.put_int(mut b, "GameType", 0)
+    crimson.nbt.put_byte(mut b, "initialized", 1i8)
+    crimson.nbt.put_byte(mut b, "WasModded", 0i8)
+    crimson.nbt.put_byte(mut b, "allowCommands", 0i8)
+    crimson.nbt.put_long(mut b, "LastPlayed", 1798278000000i64)
+    crimson.nbt.put_int_array(mut b, "version_history", [DATA_VERSION])
+    crimson.nbt.begin_list(mut b, "ServerBrands", crimson.nbt.TAG_STRING, 1)
+    crimson.nbt.push_nbt_str(mut b, "crimson")
+    crimson.nbt.begin_compound(mut b, "Version")
+    crimson.nbt.put_int(mut b, "Id", DATA_VERSION)
+    crimson.nbt.put_string(mut b, "Name", "26.4.1")
+    crimson.nbt.put_string(mut b, "Series", "main")
+    crimson.nbt.put_byte(mut b, "Snapshot", 0i8)
+    crimson.nbt.end_compound(mut b)
+    crimson.nbt.begin_compound(mut b, "difficulty_settings")
+    crimson.nbt.put_string(mut b, "difficulty", difficulty_name(lvl.difficulty))
+    crimson.nbt.put_byte(mut b, "hardcore", 0i8)
+    crimson.nbt.put_byte(mut b, "locked", 0i8)
+    crimson.nbt.end_compound(mut b)
+    crimson.nbt.begin_compound(mut b, "spawn")
+    crimson.nbt.put_string(mut b, "dimension", "minecraft:overworld")
+    crimson.nbt.put_int_array(mut b, "pos", [lvl.spawn_x, lvl.spawn_y, lvl.spawn_z])
+    crimson.nbt.put_float(mut b, "yaw", 0.0f32)
+    crimson.nbt.put_float(mut b, "pitch", 0.0f32)
+    crimson.nbt.end_compound(mut b)
+    crimson.nbt.begin_compound(mut b, "DataPacks")
+    crimson.nbt.begin_list(mut b, "Enabled", crimson.nbt.TAG_STRING, 1)
+    crimson.nbt.push_nbt_str(mut b, "vanilla")
+    crimson.nbt.begin_list(mut b, "Disabled", crimson.nbt.TAG_END, 0)
+    crimson.nbt.end_compound(mut b)
+    crimson.nbt.put_double(mut b, "BorderCenterX", lvl.border_cx)
+    crimson.nbt.put_double(mut b, "BorderCenterZ", lvl.border_cz)
+    crimson.nbt.put_double(mut b, "BorderSize", lvl.border_size)
+    crimson.nbt.end_compound(mut b)
+    crimson.nbt.end_compound(mut b)
+    let ok1 = write_zlib_file("$world_dir/level.dat", b, mut cs, mut cbuf)
+
+    // 2. Official MC 26.4.1 data/minecraft/world_gen_settings.dat
+    let wg = std.bytes.Bytes.with_capacity(512)
+    crimson.nbt.begin_root(mut wg, "")
+    crimson.nbt.put_int(mut wg, "DataVersion", DATA_VERSION)
+    crimson.nbt.begin_compound(mut wg, "data")
+    crimson.nbt.put_long(mut wg, "seed", lvl.seed.to_i64())
+    crimson.nbt.put_byte(mut wg, "bonus_chest", 0i8)
+    crimson.nbt.put_byte(mut wg, "generate_structures", 1i8)
+    crimson.nbt.begin_compound(mut wg, "dimensions")
+    // minecraft:overworld
+    crimson.nbt.begin_compound(mut wg, "minecraft:overworld")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:overworld")
+    crimson.nbt.begin_compound(mut wg, "generator")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:noise")
+    crimson.nbt.put_string(mut wg, "settings", "minecraft:overworld")
+    crimson.nbt.begin_compound(mut wg, "biome_source")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:multi_noise")
+    crimson.nbt.put_string(mut wg, "preset", "minecraft:overworld")
+    crimson.nbt.end_compound(mut wg)
+    crimson.nbt.end_compound(mut wg)
+    crimson.nbt.end_compound(mut wg)
+    // minecraft:the_nether
+    crimson.nbt.begin_compound(mut wg, "minecraft:the_nether")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:the_nether")
+    crimson.nbt.begin_compound(mut wg, "generator")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:noise")
+    crimson.nbt.put_string(mut wg, "settings", "minecraft:nether")
+    crimson.nbt.begin_compound(mut wg, "biome_source")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:multi_noise")
+    crimson.nbt.put_string(mut wg, "preset", "minecraft:nether")
+    crimson.nbt.end_compound(mut wg)
+    crimson.nbt.end_compound(mut wg)
+    crimson.nbt.end_compound(mut wg)
+    // minecraft:the_end
+    crimson.nbt.begin_compound(mut wg, "minecraft:the_end")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:the_end")
+    crimson.nbt.begin_compound(mut wg, "generator")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:noise")
+    crimson.nbt.put_string(mut wg, "settings", "minecraft:end")
+    crimson.nbt.begin_compound(mut wg, "biome_source")
+    crimson.nbt.put_string(mut wg, "type", "minecraft:the_end")
+    crimson.nbt.end_compound(mut wg)
+    crimson.nbt.end_compound(mut wg)
+    crimson.nbt.end_compound(mut wg)
+    crimson.nbt.end_compound(mut wg) // dimensions
+    crimson.nbt.end_compound(mut wg) // data
+    crimson.nbt.end_compound(mut wg) // root
+    let _ = write_zlib_file("$world_dir/data/minecraft/world_gen_settings.dat", wg, mut cs, mut cbuf)
+
+    // 3. Official MC 26.4.1 data/minecraft/world_clocks.dat
+    let wc = std.bytes.Bytes.with_capacity(160)
+    crimson.nbt.begin_root(mut wc, "")
+    crimson.nbt.put_int(mut wc, "DataVersion", DATA_VERSION)
+    crimson.nbt.begin_compound(mut wc, "data")
+    crimson.nbt.begin_compound(mut wc, "minecraft:overworld")
+    crimson.nbt.put_long(mut wc, "total_ticks", lvl.day_time)
+    crimson.nbt.end_compound(mut wc)
+    crimson.nbt.begin_compound(mut wc, "minecraft:the_end")
+    crimson.nbt.put_long(mut wc, "total_ticks", lvl.day_time)
+    crimson.nbt.end_compound(mut wc)
+    crimson.nbt.end_compound(mut wc)
+    crimson.nbt.end_compound(mut wc)
+    let _ = write_zlib_file("$world_dir/data/minecraft/world_clocks.dat", wc, mut cs, mut cbuf)
+
+    // 4. Official MC 26.4.1 data/minecraft/weather.dat
+    let wt = std.bytes.Bytes.with_capacity(128)
+    crimson.nbt.begin_root(mut wt, "")
+    crimson.nbt.put_int(mut wt, "DataVersion", DATA_VERSION)
+    crimson.nbt.begin_compound(mut wt, "data")
+    crimson.nbt.put_byte(mut wt, "raining", if lvl.raining { 1i8 } else { 0i8 })
+    crimson.nbt.put_byte(mut wt, "thundering", 0i8)
+    crimson.nbt.put_int(mut wt, "rain_time", 120000)
+    crimson.nbt.put_int(mut wt, "thunder_time", 120000)
+    crimson.nbt.put_int(mut wt, "clear_weather_time", 0)
+    crimson.nbt.end_compound(mut wt)
+    crimson.nbt.end_compound(mut wt)
+    let _ = write_zlib_file("$world_dir/data/minecraft/weather.dat", wt, mut cs, mut cbuf)
+
+    ok1
+}
+
+pub fn load_level(
+    world_dir: str,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+) -> Option<LevelData> needs { std.sys.Fs } {
+    if !read_zlib_file("$world_dir/level.dat", mut isc, mut ibuf) {
+        return .None
+    }
+    let lvl = LevelData {
+        seed: 12345u64,
+        game_time: 0i64,
+        day_time: 6000i64,
+        spawn_x: 0,
+        spawn_y: 80,
+        spawn_z: 0,
+        difficulty: 2,
+        raining: false,
+        border_cx: 0.0,
+        border_cz: 0.0,
+        border_size: 59999968.0,
+    }
+    let parsed_ok = try {
+        let r = crimson.proto.Reader.new()
+        if !crimson.nbt.read_root_compound(ibuf, mut r)? { return .None }
+        loop {
+            let (tag, name) = crimson.nbt.read_entry_header(ibuf, mut r)?
+            if tag == crimson.nbt.TAG_END { break }
+            if name == "Data" && tag == crimson.nbt.TAG_COMPOUND {
+                loop {
+                    let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                    if t2 == crimson.nbt.TAG_END { break }
+                    if n2 == "RandomSeed" && t2 == crimson.nbt.TAG_LONG {
+                        lvl.seed = crimson.proto.read_i64_be(ibuf, mut r)?.to_u64()
+                    } else if n2 == "WorldGenSettings" && t2 == crimson.nbt.TAG_COMPOUND {
+                        loop {
+                            let (t3, n3) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t3 == crimson.nbt.TAG_END { break }
+                            if n3 == "seed" && t3 == crimson.nbt.TAG_LONG {
+                                lvl.seed = crimson.proto.read_i64_be(ibuf, mut r)?.to_u64()
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t3)?
+                            }
+                        }
+                    } else if n2 == "Time" && t2 == crimson.nbt.TAG_LONG {
+                        lvl.game_time = crimson.proto.read_i64_be(ibuf, mut r)?
+                    } else if n2 == "DayTime" && t2 == crimson.nbt.TAG_LONG {
+                        lvl.day_time = crimson.proto.read_i64_be(ibuf, mut r)?
+                    } else if n2 == "SpawnX" && t2 == crimson.nbt.TAG_INT {
+                        lvl.spawn_x = crimson.proto.read_i32_be(ibuf, mut r)?
+                    } else if n2 == "SpawnY" && t2 == crimson.nbt.TAG_INT {
+                        lvl.spawn_y = crimson.proto.read_i32_be(ibuf, mut r)?
+                    } else if n2 == "SpawnZ" && t2 == crimson.nbt.TAG_INT {
+                        lvl.spawn_z = crimson.proto.read_i32_be(ibuf, mut r)?
+                    } else if n2 == "spawn" && t2 == crimson.nbt.TAG_COMPOUND {
+                        loop {
+                            let (t3, n3) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t3 == crimson.nbt.TAG_END { break }
+                            if n3 == "pos" && t3 == crimson.nbt.TAG_INT_ARRAY {
+                                let cnt = crimson.proto.read_i32_be(ibuf, mut r)?
+                                if cnt >= 3 {
+                                    lvl.spawn_x = crimson.proto.read_i32_be(ibuf, mut r)?
+                                    lvl.spawn_y = crimson.proto.read_i32_be(ibuf, mut r)?
+                                    lvl.spawn_z = crimson.proto.read_i32_be(ibuf, mut r)?
+                                    for _ in 3..cnt { let _ = crimson.proto.read_i32_be(ibuf, mut r)? }
+                                } else {
+                                    for _ in 0..cnt { let _ = crimson.proto.read_i32_be(ibuf, mut r)? }
+                                }
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t3)?
+                            }
+                        }
+                    } else if n2 == "Difficulty" && t2 == crimson.nbt.TAG_BYTE {
+                        lvl.difficulty = crimson.proto.read_u8(ibuf, mut r)?.to_i32()
+                    } else if n2 == "difficulty_settings" && t2 == crimson.nbt.TAG_COMPOUND {
+                        loop {
+                            let (t3, n3) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t3 == crimson.nbt.TAG_END { break }
+                            if n3 == "difficulty" && t3 == crimson.nbt.TAG_STRING {
+                                let ds = crimson.nbt.read_nbt_str(ibuf, mut r)?
+                                lvl.difficulty = difficulty_from_name(ds)
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t3)?
+                            }
+                        }
+                    } else if n2 == "raining" && t2 == crimson.nbt.TAG_BYTE {
+                        lvl.raining = crimson.proto.read_u8(ibuf, mut r)? != 0u8
+                    } else if n2 == "BorderCenterX" && t2 == crimson.nbt.TAG_DOUBLE {
+                        lvl.border_cx = crimson.proto.read_f64_be(ibuf, mut r)?
+                    } else if n2 == "BorderCenterZ" && t2 == crimson.nbt.TAG_DOUBLE {
+                        lvl.border_cz = crimson.proto.read_f64_be(ibuf, mut r)?
+                    } else if n2 == "BorderSize" && t2 == crimson.nbt.TAG_DOUBLE {
+                        lvl.border_size = crimson.proto.read_f64_be(ibuf, mut r)?
+                    } else {
+                        crimson.nbt.skip_payload(ibuf, mut r, t2)?
+                    }
+                }
+            } else {
+                crimson.nbt.skip_payload(ibuf, mut r, tag)?
+            }
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if !parsed_ok { return .None }
+
+    // Read MC 26.4.1 data/minecraft/world_gen_settings.dat (seed)
+    if read_zlib_file("$world_dir/data/minecraft/world_gen_settings.dat", mut isc, mut ibuf) {
+        try {
+            let r = crimson.proto.Reader.new()
+            if crimson.nbt.read_root_compound(ibuf, mut r)? {
+                loop {
+                    let (tag, name) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                    if tag == crimson.nbt.TAG_END { break }
+                    if name == "data" && tag == crimson.nbt.TAG_COMPOUND {
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "seed" && t2 == crimson.nbt.TAG_LONG {
+                                lvl.seed = crimson.proto.read_i64_be(ibuf, mut r)?.to_u64()
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t2)?
+                            }
+                        }
+                    } else {
+                        crimson.nbt.skip_payload(ibuf, mut r, tag)?
+                    }
+                }
+            }
+        } catch { _ => () }
+    }
+
+    // Read MC 26.4.1 data/minecraft/world_clocks.dat (day_time)
+    if read_zlib_file("$world_dir/data/minecraft/world_clocks.dat", mut isc, mut ibuf) {
+        try {
+            let r = crimson.proto.Reader.new()
+            if crimson.nbt.read_root_compound(ibuf, mut r)? {
+                loop {
+                    let (tag, name) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                    if tag == crimson.nbt.TAG_END { break }
+                    if name == "data" && tag == crimson.nbt.TAG_COMPOUND {
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "minecraft:overworld" && t2 == crimson.nbt.TAG_COMPOUND {
+                                loop {
+                                    let (t3, n3) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                                    if t3 == crimson.nbt.TAG_END { break }
+                                    if n3 == "total_ticks" && t3 == crimson.nbt.TAG_LONG {
+                                        lvl.day_time = crimson.proto.read_i64_be(ibuf, mut r)?
+                                    } else {
+                                        crimson.nbt.skip_payload(ibuf, mut r, t3)?
+                                    }
+                                }
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t2)?
+                            }
+                        }
+                    } else {
+                        crimson.nbt.skip_payload(ibuf, mut r, tag)?
+                    }
+                }
+            }
+        } catch { _ => () }
+    }
+
+    // Read MC 26.4.1 data/minecraft/weather.dat (raining)
+    if read_zlib_file("$world_dir/data/minecraft/weather.dat", mut isc, mut ibuf) {
+        try {
+            let r = crimson.proto.Reader.new()
+            if crimson.nbt.read_root_compound(ibuf, mut r)? {
+                loop {
+                    let (tag, name) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                    if tag == crimson.nbt.TAG_END { break }
+                    if name == "data" && tag == crimson.nbt.TAG_COMPOUND {
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "raining" && t2 == crimson.nbt.TAG_BYTE {
+                                lvl.raining = crimson.proto.read_u8(ibuf, mut r)? != 0u8
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t2)?
+                            }
+                        }
+                    } else {
+                        crimson.nbt.skip_payload(ibuf, mut r, tag)?
+                    }
+                }
+            }
+        } catch { _ => () }
+    }
+
+    .Some(lvl)
+}
+
+// ---- players/data/<uuid-hyphenated>.dat (MC 26.4.1 Vanilla + legacy fallback) ----
+
+priv fn crimson_slot_to_vanilla(sl: i32) -> i32 {
+    if sl >= 36 && sl <= 44 { sl - 36 }       // hotbar 0..8
+    else if sl >= 9 && sl <= 35 { sl }        // main 9..35
+    else if sl == 5 { 103 }                   // helmet
+    else if sl == 6 { 102 }                   // chestplate
+    else if sl == 7 { 101 }                   // leggings
+    else if sl == 8 { 100 }                   // boots
+    else if sl == 45 { -106 }                 // offhand
+    else { -1 }
+}
+
+priv fn vanilla_slot_to_crimson(vsl: i32) -> i32 {
+    if vsl >= 0 && vsl <= 8 { vsl + 36 }
+    else if vsl >= 9 && vsl <= 35 { vsl }
+    else if vsl == 103 { 5 }
+    else if vsl == 102 { 6 }
+    else if vsl == 101 { 7 }
+    else if vsl == 100 { 8 }
+    else if vsl == -106 { 45 }
+    else { -1 }
+}
+
+@overflow(wrap)
+pub fn save_player(
+    world_dir: str,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    p: PlayerData,
+    lut: crimson.anvil_lut.AnvilLut,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$world_dir/players/data") ?? ()
+    let b = std.bytes.Bytes.with_capacity(1024)
+    crimson.nbt.begin_root(mut b, "")
+    crimson.nbt.put_int(mut b, "DataVersion", DATA_VERSION)
+    let u0 = ((uuid_hi >> 32u64) & 0xFFFF_FFFFu64).to_u32().to_i32()
+    let u1 = (uuid_hi & 0xFFFF_FFFFu64).to_u32().to_i32()
+    let u2 = ((uuid_lo >> 32u64) & 0xFFFF_FFFFu64).to_u32().to_i32()
+    let u3 = (uuid_lo & 0xFFFF_FFFFu64).to_u32().to_i32()
+    crimson.nbt.put_int_array(mut b, "UUID", [u0, u1, u2, u3])
+    crimson.nbt.put_string(mut b, "Dimension", dim_name(p.dim))
+    crimson.nbt.begin_list(mut b, "Pos", crimson.nbt.TAG_DOUBLE, 3)
+    crimson.proto.push_f64_be(mut b, p.x)
+    crimson.proto.push_f64_be(mut b, p.y)
+    crimson.proto.push_f64_be(mut b, p.z)
+    crimson.nbt.begin_list(mut b, "Rotation", crimson.nbt.TAG_FLOAT, 2)
+    crimson.proto.push_f32_be(mut b, p.yaw)
+    crimson.proto.push_f32_be(mut b, p.pitch)
+    crimson.nbt.begin_list(mut b, "Motion", crimson.nbt.TAG_DOUBLE, 3)
+    crimson.proto.push_f64_be(mut b, 0.0)
+    crimson.proto.push_f64_be(mut b, 0.0)
+    crimson.proto.push_f64_be(mut b, 0.0)
+    crimson.nbt.put_byte(mut b, "OnGround", 1i8)
+    crimson.nbt.put_short(mut b, "Air", 300i16)
+    crimson.nbt.put_short(mut b, "Fire", -20i16)
+    crimson.nbt.put_short(mut b, "HurtTime", 0i16)
+    crimson.nbt.put_short(mut b, "DeathTime", 0i16)
+    crimson.nbt.put_byte(mut b, "FallFlying", 0i8)
+    crimson.nbt.put_byte(mut b, "Invulnerable", 0i8)
+    crimson.nbt.put_int(mut b, "PortalCooldown", 0)
+    crimson.nbt.put_float(mut b, "AbsorptionAmount", 0.0f32)
+    crimson.nbt.put_int(mut b, "Score", 0)
+    crimson.nbt.put_int(mut b, "playerGameType", p.gamemode)
+    crimson.nbt.put_float(mut b, "Health", p.health)
+    crimson.nbt.put_int(mut b, "foodLevel", p.food)
+    crimson.nbt.put_float(mut b, "foodSaturationLevel", p.saturation)
+    crimson.nbt.put_float(mut b, "foodExhaustionLevel", 0.0f32)
+    crimson.nbt.put_int(mut b, "foodTickTimer", 0)
+    crimson.nbt.put_int(mut b, "SelectedItemSlot", p.held_slot.to_i32())
+    crimson.nbt.put_int(mut b, "XpLevel", p.xp_level)
+    crimson.nbt.put_int(mut b, "XpTotal", p.xp_total)
+    crimson.nbt.put_float(mut b, "XpP", p.xp_progress)
+    if p.has_respawn {
+        crimson.nbt.begin_compound(mut b, "respawn")
+        crimson.nbt.put_string(mut b, "dimension", "minecraft:overworld")
+        crimson.nbt.put_int_array(mut b, "pos", [p.respawn_x, p.respawn_y, p.respawn_z])
+        crimson.nbt.put_float(mut b, "yaw", 0.0f32)
+        crimson.nbt.put_float(mut b, "pitch", 0.0f32)
+        crimson.nbt.end_compound(mut b)
+    }
+
+    let non_empty: i32 = 0
+    for i in 0..p.slots.len() {
+        let vsl = crimson_slot_to_vanilla(i.to_i32())
+        if !p.slots[i].is_empty() && vsl >= 0 && vsl <= 35 { non_empty += 1 }
+    }
+    crimson.nbt.begin_list(mut b, "Inventory", crimson.nbt.TAG_COMPOUND, non_empty)
+    for i in 0..p.slots.len() {
+        let st = p.slots[i]
+        let vsl = crimson_slot_to_vanilla(i.to_i32())
+        if !st.is_empty() && vsl >= 0 && vsl <= 35 {
+            crimson.nbt.put_byte(mut b, "Slot", vsl.to_i8())
+            crimson.nbt.put_string(mut b, "id", lut.item_name(st.item_id))
+            crimson.nbt.put_int(mut b, "count", st.count.to_i32())
+            write_item_components_nbt(mut b, st)
+            crimson.nbt.end_compound(mut b)
+        }
+    }
+    crimson.nbt.begin_list(mut b, "EnderItems", crimson.nbt.TAG_END, 0)
+    crimson.nbt.end_compound(mut b)
+    let uh = uuid_hyphenated(uuid_hi, uuid_lo)
+    write_zlib_file("$world_dir/players/data/$uh.dat", b, mut cs, mut cbuf)
+}
+
+pub fn write_item_components_nbt(mut b: std.bytes.Bytes, st: crimson.survival.ItemStack) {
+    if !crimson.survival.ItemStack.has_any_components(st) { return }
+    crimson.nbt.begin_compound(mut b, "components")
+    if st.damage > 0 { crimson.nbt.put_int(mut b, "minecraft:damage", st.damage) }
+    if st.repair_cost > 0 { crimson.nbt.put_int(mut b, "minecraft:repair_cost", st.repair_cost) }
+    if st.unbreakable {
+        crimson.nbt.begin_compound(mut b, "minecraft:unbreakable")
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.name_len > 0u8 {
+        crimson.nbt.put_string(mut b, "minecraft:custom_name", crimson.survival.ItemStack.name_str(st))
+    }
+    if st.lore_len > 0u8 {
+        let lc = crimson.survival.ItemStack.lore_count(st)
+        crimson.nbt.begin_list(mut b, "minecraft:lore", crimson.nbt.TAG_STRING, lc.to_i32())
+        for li in 0..lc.to_u64() {
+            crimson.nbt.push_nbt_str(mut b, crimson.survival.ItemStack.lore_line(st, li.to_u8()))
+        }
+    }
+    if st.dyed_color >= 0 {
+        crimson.nbt.put_int(mut b, "minecraft:dyed_color", st.dyed_color)
+    }
+    if st.map_id >= 0 {
+        crimson.nbt.put_int(mut b, "minecraft:map_id", st.map_id)
+    }
+    if st.max_stack_size > 0u8 { crimson.nbt.put_int(mut b, "minecraft:max_stack_size", st.max_stack_size.to_i32()) }
+    if st.max_damage > 0 { crimson.nbt.put_int(mut b, "minecraft:max_damage", st.max_damage) }
+    if st.item_name_len > 0u8 { crimson.nbt.put_string(mut b, "minecraft:item_name", crimson.survival.ItemStack.item_name_str(st)) }
+    if st.item_model_len > 0u8 { crimson.nbt.put_string(mut b, "minecraft:item_model", crimson.survival.ItemStack.item_model_str(st)) }
+    if st.tooltip_style_len > 0u8 { crimson.nbt.put_string(mut b, "minecraft:tooltip_style", crimson.survival.ItemStack.tooltip_style_str(st)) }
+    if st.nb_sound_len > 0u8 { crimson.nbt.put_string(mut b, "minecraft:note_block_sound", crimson.survival.ItemStack.nb_sound_str(st)) }
+    if st.glint_override >= 0i8 { crimson.nbt.put_byte(mut b, "minecraft:enchantment_glint_override", st.glint_override) }
+    if st.glider {
+        crimson.nbt.begin_compound(mut b, "minecraft:glider")
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.waxed {
+        crimson.nbt.begin_compound(mut b, "minecraft:waxed")
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.creative_slot_lock {
+        crimson.nbt.begin_compound(mut b, "minecraft:creative_slot_lock")
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.ominous_amp >= 0i8 {
+        crimson.nbt.put_int(mut b, "minecraft:ominous_bottle_amplifier", st.ominous_amp.to_i32())
+    }
+    if st.firework_flight > 0u8 || st.fw_exps_cnt > 0u8 {
+        crimson.nbt.begin_compound(mut b, "minecraft:fireworks")
+        if st.firework_flight > 0u8 {
+            crimson.nbt.put_byte(mut b, "flight_duration", st.firework_flight.to_i8())
+        }
+        if st.fw_exps_cnt > 0u8 {
+            let fc = if st.fw_exps_cnt > 4u8 { 4u64 } else { st.fw_exps_cnt.to_u64() }
+            crimson.nbt.begin_list(mut b, "explosions", crimson.nbt.TAG_COMPOUND, fc.to_i32())
+            for fi in 0..fc {
+                crimson.nbt.put_byte(mut b, "shape_id", st.fw_exps_shape[fi])
+                crimson.nbt.put_int(mut b, "color0", st.fw_exps_color[fi])
+                crimson.nbt.put_byte(mut b, "has_trail", if (st.fw_exps_flags[fi] & 1u8) != 0u8 { 1i8 } else { 0i8 })
+                crimson.nbt.put_byte(mut b, "has_twinkle", if (st.fw_exps_flags[fi] & 2u8) != 0u8 { 1i8 } else { 0i8 })
+                crimson.nbt.end_compound(mut b)
+            }
+        }
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.intangible_proj {
+        crimson.nbt.begin_compound(mut b, "minecraft:intangible_projectile")
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.dispense_beh_len > 0u8 {
+        crimson.nbt.put_string(mut b, "minecraft:dispense_behavior", crimson.survival.ItemStack.dispense_beh_str(st))
+    }
+    if st.map_dec_len > 0u8 {
+        crimson.nbt.begin_compound(mut b, "minecraft:map_decorations")
+        crimson.nbt.begin_compound(mut b, "pin")
+        crimson.nbt.put_string(mut b, "type", crimson.survival.ItemStack.map_dec_str(st))
+        crimson.nbt.put_double(mut b, "x", st.map_dec_x.to_f64())
+        crimson.nbt.put_double(mut b, "z", st.map_dec_z.to_f64())
+        crimson.nbt.put_float(mut b, "rotation", st.map_dec_rot.to_f32())
+        crimson.nbt.end_compound(mut b)
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.debug_stick_len > 0u8 {
+        crimson.nbt.begin_compound(mut b, "minecraft:debug_stick_state")
+        let dstr = crimson.survival.ItemStack.debug_stick_str(st)
+        let dn = dstr.len()
+        let deq: i64 = for di in 0..dn {
+            if dstr.byte(di) == 61u8 { break di.to_i64() }
+        } else { -1i64 }
+        if deq > 0i64 && (deq + 1i64).to_u64() < dn {
+            let kb = std.bytes.Bytes.with_capacity(deq.to_u64())
+            for di in 0..deq.to_u64() { kb.push_byte(dstr.byte(di)) }
+            let vb = std.bytes.Bytes.with_capacity(dn - deq.to_u64() - 1u64)
+            for di in (deq.to_u64() + 1u64)..dn { vb.push_byte(dstr.byte(di)) }
+            let dk = std.text.from_utf8_slice(kb.view_of()) ?? "minecraft:oak_log"
+            let dv = std.text.from_utf8_slice(vb.view_of()) ?? ""
+            crimson.nbt.put_string(mut b, dk, dv)
+        } else {
+            crimson.nbt.put_string(mut b, "minecraft:oak_log", dstr)
+        }
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.recipe_len > 0u8 {
+        let rc = crimson.survival.ItemStack.recipe_count(st)
+        crimson.nbt.begin_list(mut b, "minecraft:recipes", crimson.nbt.TAG_STRING, rc.to_i32())
+        for ri in 0..rc.to_u64() {
+            crimson.nbt.push_nbt_str(mut b, crimson.survival.ItemStack.recipe_at(st, ri.to_u8()))
+        }
+    }
+    if st.lock_len > 0u8 {
+        crimson.nbt.begin_compound(mut b, "minecraft:lock")
+        crimson.nbt.put_string(mut b, "items", crimson.survival.ItemStack.lock_str(st))
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.loot_table_len > 0u8 {
+        crimson.nbt.begin_compound(mut b, "minecraft:container_loot")
+        crimson.nbt.put_string(mut b, "loot_table", crimson.survival.ItemStack.loot_table_str(st))
+        if st.loot_seed != 0i64 { crimson.nbt.put_long(mut b, "seed", st.loot_seed) }
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.sign_front_len > 0u8 {
+        crimson.nbt.begin_compound(mut b, "minecraft:sign_text_front")
+        crimson.nbt.begin_list(mut b, "messages", crimson.nbt.TAG_STRING, 4)
+        crimson.nbt.push_nbt_str(mut b, crimson.survival.ItemStack.sign_front_str(st))
+        crimson.nbt.push_nbt_str(mut b, "")
+        crimson.nbt.push_nbt_str(mut b, "")
+        crimson.nbt.push_nbt_str(mut b, "")
+        crimson.nbt.put_byte(mut b, "color_id", st.sign_front_color.to_i8())
+        crimson.nbt.put_byte(mut b, "has_glowing_text", if st.sign_front_glow { 1i8 } else { 0i8 })
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.sign_back_len > 0u8 {
+        crimson.nbt.begin_compound(mut b, "minecraft:sign_text_back")
+        crimson.nbt.begin_list(mut b, "messages", crimson.nbt.TAG_STRING, 4)
+        crimson.nbt.push_nbt_str(mut b, crimson.survival.ItemStack.sign_back_str(st))
+        crimson.nbt.push_nbt_str(mut b, "")
+        crimson.nbt.push_nbt_str(mut b, "")
+        crimson.nbt.push_nbt_str(mut b, "")
+        crimson.nbt.put_byte(mut b, "color_id", st.sign_back_color.to_i8())
+        crimson.nbt.put_byte(mut b, "has_glowing_text", if st.sign_back_glow { 1i8 } else { 0i8 })
+        crimson.nbt.end_compound(mut b)
+    }
+    if st.custom_model_data != 0 {
+        crimson.nbt.begin_compound(mut b, "minecraft:custom_model_data")
+        crimson.nbt.begin_list(mut b, "floats", crimson.nbt.TAG_FLOAT, 1)
+        crimson.proto.push_f32_be(mut b, st.custom_model_data.to_f32())
+        crimson.nbt.end_compound(mut b)
+    }
+    let has_cd = st.potion_id >= 0i16 || st.ench_count > 0u8 || st.is_stored_ench
+        || (st.trim_material > 0u8 && st.trim_pattern > 0u8)
+        || st.banner_pattern > 0u8 || st.instrument_id > 0u8
+        || st.rarity >= 0i8 || st.hide_tooltip || st.food_nutrition >= 0i8 || st.cooldown_ds > 0u16
+        || st.weapon_dmg > 0u8 || st.weapon_dis_blk_ds > 0u8 || st.enchantable > 0u8
+        || st.extra_trade_cost > 0i16 || st.dye_color >= 0i8 || st.map_post_proc >= 0i8
+        || st.charged_item_id > 0i16 || st.bundle_item_id > 0i16 || st.bundle_extra_len > 0u8 || st.has_cont_slots || st.pot_dur_scale_x100 > 0i16
+        || st.stew_eff_id >= 0i8 || st.book_len > 0u8 || st.jukebox_song > 0u8 || st.has_lodestone
+        || st.fw_exp_shape >= 0i8 || st.base_color >= 0i8 || st.cont_item_id > 0i16
+        || st.cushion_color >= 0i8 || st.variant_comp_id > 0u8 || st.min_atk_chg_x100 >= 0i16
+        || st.custom_data_len > 0u8 || st.can_place_block_id >= 0i16 || st.can_break_block_id >= 0i16
+        || st.attr_id >= 0i8 || st.consume_ds > 0u16 || st.use_rem_item_id > 0i16
+        || st.tool_speed_x10 > 0u16 || st.equip_slot >= 0i8 || st.death_prot
+        || st.blocks_atk_delay_ds >= 0i16 || st.pot_custom_color >= 0 || st.pot_eff_id >= 0i8
+        || st.ent_data_type >= 0i16 || st.bucket_ent_var >= 0 || st.be_data_type >= 0i16
+        || st.recipe_len > 0u8 || st.profile_len > 0u8
+        || st.pot_sherds[0] > 0i16 || st.pot_sherds[1] > 0i16 || st.pot_sherds[2] > 0i16 || st.pot_sherds[3] > 0i16
+        || st.bstate_len > 0u8 || st.bees_count > 0u8 || st.break_sound_id >= 0i16
+        || st.use_eff_speed_x100 >= 0i16 || st.damage_type_id >= 0i16
+        || st.dmg_resist_id >= 0i16 || st.atk_range_max_x10 >= 0i16 || st.repairable_item_id >= 0i16
+        || (st.pierce_flags & 0x80u8) != 0u8 || st.kinetic_delay >= 0i16
+        || st.atk_anim_type >= 0i8 || st.int_anim_type >= 0i8
+        || st.block_transformer_id >= 0i16 || st.villager_food_nutr >= 0i16
+        || st.prov_trim_mat > 0u8 || st.prov_banner_pat >= 0i16 || st.sulfur_item_id > 0i16
+        || st.compost_layers >= 0i16 || st.cook_fuel_ticks >= 0i16 || st.brew_fuel_uses >= 0i16
+        || st.mob_vis_ent_id >= 0i16 || st.prov_pottery_pat >= 0i16
+    if has_cd {
+        crimson.nbt.begin_compound(mut b, "minecraft:custom_data")
+        if st.potion_id >= 0i16 { crimson.nbt.put_short(mut b, "crimson_pot", st.potion_id) }
+        if st.ench_count > 0u8 {
+            crimson.nbt.put_byte(mut b, "crimson_ench_cnt", st.ench_count.to_i8())
+            crimson.nbt.put_long(mut b, "crimson_ench_pk", crimson.survival.ItemStack.pack_enchs(st))
+            if st.ench_count > 4u8 {
+                crimson.nbt.put_int(mut b, "crimson_ench_hi", crimson.survival.ItemStack.pack_enchs_hi(st))
+            }
+        }
+        if st.is_stored_ench { crimson.nbt.put_byte(mut b, "crimson_stored", 1i8) }
+        if st.trim_material > 0u8 && st.trim_pattern > 0u8 {
+            crimson.nbt.put_byte(mut b, "crimson_trim_m", st.trim_material.to_i8())
+            crimson.nbt.put_byte(mut b, "crimson_trim_p", st.trim_pattern.to_i8())
+        }
+        if st.banner_pattern > 0u8 {
+            crimson.nbt.put_byte(mut b, "crimson_ban_p", st.banner_pattern.to_i8())
+            crimson.nbt.put_byte(mut b, "crimson_ban_c", st.banner_color.to_i8())
+        }
+        if st.instrument_id > 0u8 {
+            crimson.nbt.put_byte(mut b, "crimson_inst", st.instrument_id.to_i8())
+        }
+        if st.min_atk_chg_x100 >= 0i16 { crimson.nbt.put_short(mut b, "c_mac", st.min_atk_chg_x100) }
+        if st.rarity >= 0i8 { crimson.nbt.put_byte(mut b, "c_rar", st.rarity) }
+        if st.hide_tooltip { crimson.nbt.put_byte(mut b, "c_htt", 1i8) }
+        if st.food_nutrition >= 0i8 {
+            crimson.nbt.put_byte(mut b, "c_fn", st.food_nutrition)
+            crimson.nbt.put_byte(mut b, "c_fs", st.food_sat_x10.to_i8())
+            crimson.nbt.put_byte(mut b, "c_fa", if st.food_always_eat { 1i8 } else { 0i8 })
+        }
+        if st.cooldown_ds > 0u16 { crimson.nbt.put_short(mut b, "c_cd", st.cooldown_ds.to_i16()) }
+        if st.weapon_dmg > 0u8 { crimson.nbt.put_byte(mut b, "c_wd", st.weapon_dmg.to_i8()) }
+        if st.weapon_dis_blk_ds > 0u8 { crimson.nbt.put_byte(mut b, "c_wdb", st.weapon_dis_blk_ds.to_i8()) }
+        if st.enchantable > 0u8 { crimson.nbt.put_byte(mut b, "c_ench", st.enchantable.to_i8()) }
+        if st.extra_trade_cost > 0i16 { crimson.nbt.put_short(mut b, "c_etc", st.extra_trade_cost) }
+        if st.dye_color >= 0i8 { crimson.nbt.put_byte(mut b, "c_dye", st.dye_color) }
+        if st.map_post_proc >= 0i8 { crimson.nbt.put_byte(mut b, "c_mpp", st.map_post_proc) }
+        if st.charged_item_id > 0i16 { crimson.nbt.put_short(mut b, "c_chg", st.charged_item_id) }
+        if st.bundle_item_id > 0i16 {
+            crimson.nbt.put_short(mut b, "c_bnd", st.bundle_item_id)
+            crimson.nbt.put_byte(mut b, "c_bndc", st.bundle_item_cnt.to_i8())
+            if st.bundle_extra_len > 0u8 {
+                let bex_s = ""
+                let bl = if st.bundle_extra_len > 15u8 { 15u64 } else { st.bundle_extra_len.to_u64() }
+                for bi in 0u64..bl {
+                    let sep = if bi > 0u64 { "," } else { "" }
+                    bex_s = "$bex_s$sep${st.bundle_extra_ids[bi]}:${st.bundle_extra_cnts[bi]}"
+                }
+                crimson.nbt.put_string(mut b, "c_bex", bex_s)
+            }
+        }
+        if st.pot_dur_scale_x100 > 0i16 { crimson.nbt.put_short(mut b, "c_pds", st.pot_dur_scale_x100) }
+        if st.stew_eff_id >= 0i8 {
+            crimson.nbt.put_byte(mut b, "c_ste", st.stew_eff_id)
+            crimson.nbt.put_short(mut b, "c_stt", st.stew_eff_ticks)
+        }
+        if st.book_len > 0u8 {
+            crimson.nbt.put_string(mut b, "c_bk", crimson.survival.ItemStack.book_str(st))
+            crimson.nbt.put_byte(mut b, "c_bks", if st.book_signed { 1i8 } else { 0i8 })
+        }
+        if st.jukebox_song > 0u8 { crimson.nbt.put_byte(mut b, "c_jb", st.jukebox_song.to_i8()) }
+        if st.has_lodestone {
+            crimson.nbt.put_byte(mut b, "c_ls", 1i8)
+            crimson.nbt.put_int(mut b, "c_lsx", st.lode_x)
+            crimson.nbt.put_short(mut b, "c_lsy", st.lode_y)
+            crimson.nbt.put_int(mut b, "c_lsz", st.lode_z)
+            crimson.nbt.put_byte(mut b, "c_lsd", st.lode_dim)
+        }
+        if st.fw_exp_shape >= 0i8 {
+            crimson.nbt.put_byte(mut b, "c_fws", st.fw_exp_shape)
+            crimson.nbt.put_int(mut b, "c_fwc", st.fw_exp_color)
+        }
+        if st.base_color >= 0i8 { crimson.nbt.put_byte(mut b, "c_bc", st.base_color) }
+        if st.cont_item_id > 0i16 {
+            crimson.nbt.put_short(mut b, "c_ci", st.cont_item_id)
+            crimson.nbt.put_byte(mut b, "c_cc", st.cont_item_cnt.to_i8())
+        }
+        if st.has_cont_slots {
+            let cs_s = ""
+            let first_cs = true
+            for csi in 0u64..27u64 {
+                if st.cont_slot_ids[csi] > 0i16 && st.cont_slot_cnts[csi] > 0u8 {
+                    let sep = if !first_cs { "," } else { "" }
+                    cs_s = "$cs_s$sep$csi:${st.cont_slot_ids[csi]}:${st.cont_slot_cnts[csi]}"
+                    first_cs = false
+                }
+            }
+            if cs_s.len() > 0u64 { crimson.nbt.put_string(mut b, "c_cslots", cs_s) }
+        }
+        if st.nested_id > 0u32 { crimson.nbt.put_int(mut b, "c_nid", st.nested_id.to_i32()) }
+        if st.cushion_color >= 0i8 { crimson.nbt.put_byte(mut b, "c_cush", st.cushion_color) }
+        if st.variant_comp_id > 0u8 {
+            crimson.nbt.put_byte(mut b, "c_vc", st.variant_comp_id.to_i8())
+            crimson.nbt.put_byte(mut b, "c_vv", st.variant_val.to_i8())
+        }
+        if st.custom_data_len > 0u8 { crimson.nbt.put_string(mut b, "c_cdata", crimson.survival.ItemStack.custom_data_str(st)) }
+        if st.can_place_block_id >= 0i16 { crimson.nbt.put_short(mut b, "c_cpo", st.can_place_block_id) }
+        if st.can_break_block_id >= 0i16 { crimson.nbt.put_short(mut b, "c_cbk", st.can_break_block_id) }
+        if st.attr_id >= 0i8 {
+            crimson.nbt.put_byte(mut b, "c_aid", st.attr_id)
+            crimson.nbt.put_short(mut b, "c_aam", st.attr_amt_x100)
+            crimson.nbt.put_byte(mut b, "c_aop", st.attr_op.to_i8())
+            crimson.nbt.put_byte(mut b, "c_asl", st.attr_slot.to_i8())
+        }
+        if st.consume_ds > 0u16 {
+            crimson.nbt.put_short(mut b, "c_cds", st.consume_ds.to_i16())
+            crimson.nbt.put_byte(mut b, "c_can", st.consume_anim.to_i8())
+            crimson.nbt.put_byte(mut b, "c_cpt", if st.consume_particles { 1i8 } else { 0i8 })
+        }
+        if st.use_rem_item_id > 0i16 {
+            crimson.nbt.put_short(mut b, "c_uri", st.use_rem_item_id)
+            crimson.nbt.put_byte(mut b, "c_urc", st.use_rem_cnt.to_i8())
+        }
+        if st.tool_speed_x10 > 0u16 {
+            crimson.nbt.put_short(mut b, "c_tsp", st.tool_speed_x10.to_i16())
+            crimson.nbt.put_byte(mut b, "c_tdm", st.tool_dmg_per_blk.to_i8())
+            crimson.nbt.put_byte(mut b, "c_tcr", if st.tool_creative_break { 1i8 } else { 0i8 })
+        }
+        if st.equip_slot >= 0i8 {
+            crimson.nbt.put_byte(mut b, "c_eqs", st.equip_slot)
+            crimson.nbt.put_byte(mut b, "c_eqf", st.equip_flags.to_i8())
+        }
+        if st.death_prot { crimson.nbt.put_byte(mut b, "c_dp", 1i8) }
+        if st.blocks_atk_delay_ds >= 0i16 {
+            crimson.nbt.put_short(mut b, "c_bad", st.blocks_atk_delay_ds)
+            crimson.nbt.put_byte(mut b, "c_bas", st.blocks_atk_dis_scale_x10.to_i8())
+        }
+        if st.pot_custom_color >= 0 { crimson.nbt.put_int(mut b, "c_pcc", st.pot_custom_color) }
+        if st.pot_eff_id >= 0i8 {
+            crimson.nbt.put_byte(mut b, "c_pei", st.pot_eff_id)
+            crimson.nbt.put_byte(mut b, "c_pea", st.pot_eff_amp.to_i8())
+            crimson.nbt.put_short(mut b, "c_ped", st.pot_eff_dur)
+        }
+        if st.ent_data_type >= 0i16 { crimson.nbt.put_short(mut b, "c_edt", st.ent_data_type) }
+        if st.bucket_ent_var >= 0 { crimson.nbt.put_int(mut b, "c_bev", st.bucket_ent_var) }
+        if st.be_data_type >= 0i16 { crimson.nbt.put_short(mut b, "c_bdt", st.be_data_type) }
+        if st.profile_len > 0u8 { crimson.nbt.put_string(mut b, "c_prf", crimson.survival.ItemStack.profile_str(st)) }
+        if st.pot_sherds[0] > 0i16 { crimson.nbt.put_short(mut b, "c_ps0", st.pot_sherds[0]) }
+        if st.pot_sherds[1] > 0i16 { crimson.nbt.put_short(mut b, "c_ps1", st.pot_sherds[1]) }
+        if st.pot_sherds[2] > 0i16 { crimson.nbt.put_short(mut b, "c_ps2", st.pot_sherds[2]) }
+        if st.pot_sherds[3] > 0i16 { crimson.nbt.put_short(mut b, "c_ps3", st.pot_sherds[3]) }
+        if st.bstate_len > 0u8 { crimson.nbt.put_string(mut b, "c_bst", crimson.survival.ItemStack.block_state_str(st)) }
+        if st.bees_count > 0u8 {
+            crimson.nbt.put_byte(mut b, "c_bec", st.bees_count.to_i8())
+            crimson.nbt.put_short(mut b, "c_bem", st.bees_min_ticks)
+        }
+        if st.break_sound_id >= 0i16 { crimson.nbt.put_short(mut b, "c_bsi", st.break_sound_id) }
+        // Multi-entry extras (indices 1..3)
+        if st.can_place_extra_cnt > 0u8 {
+            crimson.nbt.put_byte(mut b, "c_cpo_n", st.can_place_extra_cnt.to_i8())
+            crimson.nbt.put_short(mut b, "c_cpo1", st.can_place_extra[0])
+            crimson.nbt.put_short(mut b, "c_cpo2", st.can_place_extra[1])
+            crimson.nbt.put_short(mut b, "c_cpo3", st.can_place_extra[2])
+        }
+        if st.can_break_extra_cnt > 0u8 {
+            crimson.nbt.put_byte(mut b, "c_cbk_n", st.can_break_extra_cnt.to_i8())
+            crimson.nbt.put_short(mut b, "c_cbk1", st.can_break_extra[0])
+            crimson.nbt.put_short(mut b, "c_cbk2", st.can_break_extra[1])
+            crimson.nbt.put_short(mut b, "c_cbk3", st.can_break_extra[2])
+        }
+        if st.attr_extra_cnt > 0u8 {
+            crimson.nbt.put_byte(mut b, "c_at_n", st.attr_extra_cnt.to_i8())
+            let ax: [i32; 3] = [
+                (st.attr_extra_ids[0].to_u8().to_i32()) | (st.attr_extra_ops[0].to_i32() << 8) | (st.attr_extra_slots[0].to_i32() << 16),
+                (st.attr_extra_ids[1].to_u8().to_i32()) | (st.attr_extra_ops[1].to_i32() << 8) | (st.attr_extra_slots[1].to_i32() << 16),
+                (st.attr_extra_ids[2].to_u8().to_i32()) | (st.attr_extra_ops[2].to_i32() << 8) | (st.attr_extra_slots[2].to_i32() << 16),
+            ]
+            crimson.nbt.put_int(mut b, "c_at1p", ax[0]); crimson.nbt.put_short(mut b, "c_at1a", st.attr_extra_amts[0])
+            crimson.nbt.put_int(mut b, "c_at2p", ax[1]); crimson.nbt.put_short(mut b, "c_at2a", st.attr_extra_amts[1])
+            crimson.nbt.put_int(mut b, "c_at3p", ax[2]); crimson.nbt.put_short(mut b, "c_at3a", st.attr_extra_amts[2])
+        }
+        if st.pot_eff_extra_cnt > 0u8 {
+            crimson.nbt.put_byte(mut b, "c_pe_n", st.pot_eff_extra_cnt.to_i8())
+            crimson.nbt.put_byte(mut b, "c_pe1i", st.pot_eff_extra_id[0]); crimson.nbt.put_byte(mut b, "c_pe1a", st.pot_eff_extra_amp[0].to_i8()); crimson.nbt.put_short(mut b, "c_pe1d", st.pot_eff_extra_dur[0])
+            crimson.nbt.put_byte(mut b, "c_pe2i", st.pot_eff_extra_id[1]); crimson.nbt.put_byte(mut b, "c_pe2a", st.pot_eff_extra_amp[1].to_i8()); crimson.nbt.put_short(mut b, "c_pe2d", st.pot_eff_extra_dur[1])
+            crimson.nbt.put_byte(mut b, "c_pe3i", st.pot_eff_extra_id[2]); crimson.nbt.put_byte(mut b, "c_pe3a", st.pot_eff_extra_amp[2].to_i8()); crimson.nbt.put_short(mut b, "c_pe3d", st.pot_eff_extra_dur[2])
+        }
+        if st.banner_extra_cnt > 0u8 {
+            crimson.nbt.put_byte(mut b, "c_bn_n", st.banner_extra_cnt.to_i8())
+            crimson.nbt.put_byte(mut b, "c_bn1p", st.banner_extra_pat[0].to_i8()); crimson.nbt.put_byte(mut b, "c_bn1c", st.banner_extra_col[0].to_i8())
+            crimson.nbt.put_byte(mut b, "c_bn2p", st.banner_extra_pat[1].to_i8()); crimson.nbt.put_byte(mut b, "c_bn2c", st.banner_extra_col[1].to_i8())
+            crimson.nbt.put_byte(mut b, "c_bn3p", st.banner_extra_pat[2].to_i8()); crimson.nbt.put_byte(mut b, "c_bn3c", st.banner_extra_col[2].to_i8())
+        }
+        if st.bees_count > 0u8 {
+            crimson.nbt.put_short(mut b, "c_bt0", st.bees_ticks[0]); crimson.nbt.put_short(mut b, "c_bm0", st.bees_min_arr[0])
+            crimson.nbt.put_short(mut b, "c_bt1", st.bees_ticks[1]); crimson.nbt.put_short(mut b, "c_bm1", st.bees_min_arr[1])
+            crimson.nbt.put_short(mut b, "c_bt2", st.bees_ticks[2]); crimson.nbt.put_short(mut b, "c_bm2", st.bees_min_arr[2])
+            crimson.nbt.put_short(mut b, "c_bt3", st.bees_ticks[3]); crimson.nbt.put_short(mut b, "c_bm3", st.bees_min_arr[3])
+        }
+        // Remaining 19 numeric/registry components in custom_data
+        if st.use_eff_speed_x100 >= 0i16 {
+            crimson.nbt.put_short(mut b, "c_ues", st.use_eff_speed_x100)
+            crimson.nbt.put_byte(mut b, "c_uef", st.use_eff_flags.to_i8())
+        }
+        if st.damage_type_id >= 0i16 { crimson.nbt.put_short(mut b, "c_dti", st.damage_type_id) }
+        if st.dmg_resist_id >= 0i16 { crimson.nbt.put_short(mut b, "c_dri", st.dmg_resist_id) }
+        if st.atk_range_max_x10 >= 0i16 {
+            crimson.nbt.put_short(mut b, "c_armx", st.atk_range_max_x10)
+            crimson.nbt.put_byte(mut b, "c_armn", st.atk_range_min_x10.to_i8())
+            crimson.nbt.put_byte(mut b, "c_arcm", st.atk_range_cre_max_x10.to_i8())
+            crimson.nbt.put_byte(mut b, "c_armg", st.atk_range_margin_x100.to_i8())
+            crimson.nbt.put_byte(mut b, "c_armb", st.atk_range_mob_x100.to_i8())
+        }
+        if st.repairable_item_id >= 0i16 { crimson.nbt.put_short(mut b, "c_rpi", st.repairable_item_id) }
+        if (st.pierce_flags & 0x80u8) != 0u8 {
+            crimson.nbt.put_byte(mut b, "c_prf_f", st.pierce_flags.to_i8())
+            crimson.nbt.put_short(mut b, "c_prf_s", st.pierce_sound_id)
+            crimson.nbt.put_short(mut b, "c_prf_h", st.pierce_hit_sound_id)
+        }
+        if st.kinetic_delay >= 0i16 {
+            crimson.nbt.put_short(mut b, "c_kdl", st.kinetic_delay)
+            crimson.nbt.put_byte(mut b, "c_kcd", st.kinetic_cooldown.to_i8())
+            crimson.nbt.put_short(mut b, "c_kfw", st.kinetic_fwd_x100)
+            crimson.nbt.put_short(mut b, "c_kdm", st.kinetic_dmg_mult_x100.to_i16())
+            crimson.nbt.put_short(mut b, "c_kcn", st.kinetic_cond_dur)
+        }
+        if st.atk_anim_type >= 0i8 {
+            crimson.nbt.put_byte(mut b, "c_aat", st.atk_anim_type)
+            crimson.nbt.put_byte(mut b, "c_aad", st.atk_anim_dur.to_i8())
+        }
+        if st.int_anim_type >= 0i8 {
+            crimson.nbt.put_byte(mut b, "c_iat", st.int_anim_type)
+            crimson.nbt.put_byte(mut b, "c_iad", st.int_anim_dur.to_i8())
+        }
+        if st.block_transformer_id >= 0i16 { crimson.nbt.put_short(mut b, "c_btr", st.block_transformer_id) }
+        if st.villager_food_nutr >= 0i16 { crimson.nbt.put_short(mut b, "c_vfn", st.villager_food_nutr) }
+        if st.prov_trim_mat > 0u8 { crimson.nbt.put_byte(mut b, "c_ptm", st.prov_trim_mat.to_i8()) }
+        if st.prov_banner_pat >= 0i16 { crimson.nbt.put_short(mut b, "c_pbp", st.prov_banner_pat) }
+        if st.sulfur_item_id > 0i16 {
+            crimson.nbt.put_short(mut b, "c_sfi", st.sulfur_item_id)
+            crimson.nbt.put_byte(mut b, "c_sfc", st.sulfur_item_cnt.to_i8())
+        }
+        if st.compost_layers >= 0i16 { crimson.nbt.put_short(mut b, "c_cml", st.compost_layers) }
+        if st.cook_fuel_ticks >= 0i16 {
+            crimson.nbt.put_short(mut b, "c_cft", st.cook_fuel_ticks)
+            crimson.nbt.put_short(mut b, "c_cfs", st.cook_fuel_speed_x100.to_i16())
+        }
+        if st.brew_fuel_uses >= 0i16 {
+            crimson.nbt.put_short(mut b, "c_bfu", st.brew_fuel_uses)
+            crimson.nbt.put_short(mut b, "c_bfs", st.brew_fuel_speed_x100.to_i16())
+        }
+        if st.mob_vis_ent_id >= 0i16 {
+            crimson.nbt.put_short(mut b, "c_mve", st.mob_vis_ent_id)
+            crimson.nbt.put_byte(mut b, "c_mvx", st.mob_vis_x100.to_i8())
+        }
+        if st.prov_pottery_pat >= 0i16 { crimson.nbt.put_short(mut b, "c_ppp", st.prov_pottery_pat) }
+        crimson.nbt.end_compound(mut b)
+    }
+    crimson.nbt.end_compound(mut b)
+}
+
+pub fn read_item_components_nbt(data: [u8], mut r: crimson.proto.Reader, mut st: crimson.survival.ItemStack) fails { crimson.proto.DecodeErr } {
+    let ecnt: u8 = 0u8
+    let epk: i64 = 0i64
+    let ehi: i32 = 0
+    loop {
+        let (t3, n3) = crimson.nbt.read_entry_header(data, mut r)?
+        if t3 == crimson.nbt.TAG_END { break }
+        if n3 == "minecraft:damage" && t3 == crimson.nbt.TAG_INT {
+            st.damage = crimson.proto.read_i32_be(data, mut r)?
+            continue
+        }
+        if n3 == "minecraft:repair_cost" && t3 == crimson.nbt.TAG_INT {
+            st.repair_cost = crimson.proto.read_i32_be(data, mut r)?
+            continue
+        }
+        if n3 == "minecraft:unbreakable" && t3 == crimson.nbt.TAG_COMPOUND {
+            st.unbreakable = true
+            crimson.nbt.skip_payload(data, mut r, t3)?
+            continue
+        }
+        if n3 == "minecraft:custom_name" && t3 == crimson.nbt.TAG_STRING {
+            let nm = crimson.nbt.read_nbt_str(data, mut r)?
+            crimson.survival.ItemStack.set_name(mut st, nm)
+            continue
+        }
+        if n3 == "minecraft:lore" && t3 == crimson.nbt.TAG_LIST {
+            let (lt, ll) = crimson.nbt.read_list_header(data, mut r)?
+            if lt == crimson.nbt.TAG_STRING && ll > 0 {
+                for li in 0..ll.to_u64() {
+                    let ls = crimson.nbt.read_nbt_str(data, mut r)?
+                    if li == 0u64 { crimson.survival.ItemStack.set_lore(mut st, ls) }
+                    else if li < 4u64 { crimson.survival.ItemStack.add_lore(mut st, ls) }
+                }
+            } else if ll > 0 {
+                for _ in 0..ll.to_u64() { crimson.nbt.skip_payload(data, mut r, lt)? }
+            }
+            continue
+        }
+        if n3 == "minecraft:dyed_color" && t3 == crimson.nbt.TAG_INT {
+            st.dyed_color = crimson.proto.read_i32_be(data, mut r)?
+            continue
+        }
+        if n3 == "minecraft:map_id" && t3 == crimson.nbt.TAG_INT {
+            st.map_id = crimson.proto.read_i32_be(data, mut r)?
+            continue
+        }
+        if n3 == "minecraft:max_stack_size" && t3 == crimson.nbt.TAG_INT {
+            st.max_stack_size = crimson.proto.read_i32_be(data, mut r)?.to_u8()
+            continue
+        }
+        if n3 == "minecraft:max_damage" && t3 == crimson.nbt.TAG_INT {
+            st.max_damage = crimson.proto.read_i32_be(data, mut r)?
+            continue
+        }
+        if n3 == "minecraft:item_name" && t3 == crimson.nbt.TAG_STRING {
+            let inm = crimson.nbt.read_nbt_str(data, mut r)?
+            crimson.survival.ItemStack.set_item_name(mut st, inm)
+            continue
+        }
+        if n3 == "minecraft:item_model" && t3 == crimson.nbt.TAG_STRING {
+            let imd = crimson.nbt.read_nbt_str(data, mut r)?
+            crimson.survival.ItemStack.set_item_model(mut st, imd)
+            continue
+        }
+        if n3 == "minecraft:tooltip_style" && t3 == crimson.nbt.TAG_STRING {
+            let tts = crimson.nbt.read_nbt_str(data, mut r)?
+            crimson.survival.ItemStack.set_tooltip_style(mut st, tts)
+            continue
+        }
+        if n3 == "minecraft:note_block_sound" && t3 == crimson.nbt.TAG_STRING {
+            let nbs = crimson.nbt.read_nbt_str(data, mut r)?
+            crimson.survival.ItemStack.set_nb_sound(mut st, nbs)
+            continue
+        }
+        if n3 == "minecraft:enchantment_glint_override" && t3 == crimson.nbt.TAG_BYTE {
+            st.glint_override = crimson.proto.read_u8(data, mut r)?.to_i8()
+            continue
+        }
+        if n3 == "minecraft:glider" && t3 == crimson.nbt.TAG_COMPOUND {
+            st.glider = true
+            crimson.nbt.skip_payload(data, mut r, t3)?
+            continue
+        }
+        if n3 == "minecraft:waxed" && t3 == crimson.nbt.TAG_COMPOUND {
+            st.waxed = true
+            crimson.nbt.skip_payload(data, mut r, t3)?
+            continue
+        }
+        if n3 == "minecraft:creative_slot_lock" && t3 == crimson.nbt.TAG_COMPOUND {
+            st.creative_slot_lock = true
+            crimson.nbt.skip_payload(data, mut r, t3)?
+            continue
+        }
+        if n3 == "minecraft:ominous_bottle_amplifier" && t3 == crimson.nbt.TAG_INT {
+            st.ominous_amp = crimson.proto.read_i32_be(data, mut r)?.to_i8()
+            continue
+        }
+        if n3 == "minecraft:fireworks" && t3 == crimson.nbt.TAG_COMPOUND {
+            loop {
+                let (t4, n4) = crimson.nbt.read_entry_header(data, mut r)?
+                if t4 == crimson.nbt.TAG_END { break }
+                if n4 == "flight_duration" && t4 == crimson.nbt.TAG_BYTE {
+                    st.firework_flight = crimson.proto.read_u8(data, mut r)?
+                } else if n4 == "explosions" && t4 == crimson.nbt.TAG_LIST {
+                    let (et, el) = crimson.nbt.read_list_header(data, mut r)?
+                    if et == crimson.nbt.TAG_COMPOUND && el > 0 {
+                        for _ in 0..el.to_u64() {
+                            let esh: i8 = 0i8
+                            let ecol: i32 = 0
+                            let etr = false
+                            let etw = false
+                            loop {
+                                let (t5, n5) = crimson.nbt.read_entry_header(data, mut r)?
+                                if t5 == crimson.nbt.TAG_END { break }
+                                if n5 == "shape_id" && t5 == crimson.nbt.TAG_BYTE {
+                                    esh = crimson.proto.read_u8(data, mut r)?.to_i8()
+                                } else if n5 == "color0" && t5 == crimson.nbt.TAG_INT {
+                                    ecol = crimson.proto.read_i32_be(data, mut r)?
+                                } else if n5 == "has_trail" && t5 == crimson.nbt.TAG_BYTE {
+                                    etr = crimson.proto.read_u8(data, mut r)? != 0u8
+                                } else if n5 == "has_twinkle" && t5 == crimson.nbt.TAG_BYTE {
+                                    etw = crimson.proto.read_u8(data, mut r)? != 0u8
+                                } else {
+                                    crimson.nbt.skip_payload(data, mut r, t5)?
+                                }
+                            }
+                            crimson.survival.ItemStack.add_firework_explosion(mut st, esh, ecol, etr, etw)
+                        }
+                    } else if el > 0 {
+                        for _ in 0..el.to_u64() { crimson.nbt.skip_payload(data, mut r, et)? }
+                    }
+                } else {
+                    crimson.nbt.skip_payload(data, mut r, t4)?
+                }
+            }
+            continue
+        }
+        if n3 == "minecraft:intangible_projectile" && t3 == crimson.nbt.TAG_COMPOUND {
+            st.intangible_proj = true
+            crimson.nbt.skip_payload(data, mut r, t3)?
+            continue
+        }
+        if n3 == "minecraft:dispense_behavior" && t3 == crimson.nbt.TAG_STRING {
+            let db = crimson.nbt.read_nbt_str(data, mut r)?
+            crimson.survival.ItemStack.set_dispense_beh(mut st, db)
+            continue
+        }
+        if n3 == "minecraft:map_decorations" && t3 == crimson.nbt.TAG_COMPOUND {
+            loop {
+                let (t4, _n4) = crimson.nbt.read_entry_header(data, mut r)?
+                if t4 == crimson.nbt.TAG_END { break }
+                if t4 == crimson.nbt.TAG_COMPOUND {
+                    let md_ty = ""
+                    let md_x: i16 = 0i16
+                    let md_z: i16 = 0i16
+                    let md_r: i16 = 0i16
+                    loop {
+                        let (t5, n5) = crimson.nbt.read_entry_header(data, mut r)?
+                        if t5 == crimson.nbt.TAG_END { break }
+                        if n5 == "type" && t5 == crimson.nbt.TAG_STRING {
+                            md_ty = crimson.nbt.read_nbt_str(data, mut r)?
+                        } else if n5 == "x" && t5 == crimson.nbt.TAG_DOUBLE {
+                            md_x = crimson.proto.read_f64_be(data, mut r)?.to_i16()
+                        } else if n5 == "z" && t5 == crimson.nbt.TAG_DOUBLE {
+                            md_z = crimson.proto.read_f64_be(data, mut r)?.to_i16()
+                        } else if n5 == "rotation" && t5 == crimson.nbt.TAG_FLOAT {
+                            md_r = crimson.proto.read_f32_be(data, mut r)?.to_i16()
+                        } else {
+                            crimson.nbt.skip_payload(data, mut r, t5)?
+                        }
+                    }
+                    if md_ty.len() > 0u64 { crimson.survival.ItemStack.set_map_dec(mut st, md_ty, md_x, md_z, md_r) }
+                } else {
+                    crimson.nbt.skip_payload(data, mut r, t4)?
+                }
+            }
+            continue
+        }
+        if n3 == "minecraft:debug_stick_state" && t3 == crimson.nbt.TAG_COMPOUND {
+            let first_dbg = true
+            loop {
+                let (t4, n4) = crimson.nbt.read_entry_header(data, mut r)?
+                if t4 == crimson.nbt.TAG_END { break }
+                if first_dbg && t4 == crimson.nbt.TAG_STRING {
+                    let dv = crimson.nbt.read_nbt_str(data, mut r)?
+                    crimson.survival.ItemStack.set_debug_stick(mut st, "$n4=$dv")
+                    first_dbg = false
+                } else {
+                    crimson.nbt.skip_payload(data, mut r, t4)?
+                }
+            }
+            continue
+        }
+        if n3 == "minecraft:recipes" && t3 == crimson.nbt.TAG_LIST {
+            let (rt, rl) = crimson.nbt.read_list_header(data, mut r)?
+            if rt == crimson.nbt.TAG_STRING && rl > 0 {
+                for ri in 0..rl.to_u64() {
+                    let rs = crimson.nbt.read_nbt_str(data, mut r)?
+                    if ri == 0u64 { crimson.survival.ItemStack.set_recipe(mut st, rs) }
+                    else if ri < 4u64 { crimson.survival.ItemStack.add_recipe(mut st, rs) }
+                }
+            } else if rl > 0 {
+                for _ in 0..rl.to_u64() { crimson.nbt.skip_payload(data, mut r, rt)? }
+            }
+            continue
+        }
+        if n3 == "minecraft:lock" && t3 == crimson.nbt.TAG_COMPOUND {
+            loop {
+                let (t4, n4) = crimson.nbt.read_entry_header(data, mut r)?
+                if t4 == crimson.nbt.TAG_END { break }
+                if n4 == "items" && t4 == crimson.nbt.TAG_STRING {
+                    let lk = crimson.nbt.read_nbt_str(data, mut r)?
+                    crimson.survival.ItemStack.set_lock(mut st, lk)
+                } else {
+                    crimson.nbt.skip_payload(data, mut r, t4)?
+                }
+            }
+            continue
+        }
+        if n3 == "minecraft:container_loot" && t3 == crimson.nbt.TAG_COMPOUND {
+            let lt_str = ""
+            let lt_seed: i64 = 0i64
+            loop {
+                let (t4, n4) = crimson.nbt.read_entry_header(data, mut r)?
+                if t4 == crimson.nbt.TAG_END { break }
+                if n4 == "loot_table" && t4 == crimson.nbt.TAG_STRING {
+                    lt_str = crimson.nbt.read_nbt_str(data, mut r)?
+                } else if n4 == "seed" && t4 == crimson.nbt.TAG_LONG {
+                    lt_seed = crimson.proto.read_i64_be(data, mut r)?
+                } else {
+                    crimson.nbt.skip_payload(data, mut r, t4)?
+                }
+            }
+            if lt_str.len() > 0u64 { crimson.survival.ItemStack.set_loot_table(mut st, lt_str, lt_seed) }
+            continue
+        }
+        if (n3 == "minecraft:sign_text_front" || n3 == "minecraft:sign_text_back") && t3 == crimson.nbt.TAG_COMPOUND {
+            let is_front = n3 == "minecraft:sign_text_front"
+            let s_txt = ""
+            let s_col: u8 = 15u8
+            let s_gl = false
+            loop {
+                let (t4, n4) = crimson.nbt.read_entry_header(data, mut r)?
+                if t4 == crimson.nbt.TAG_END { break }
+                if n4 == "messages" && t4 == crimson.nbt.TAG_LIST {
+                    let (mt, ml) = crimson.nbt.read_list_header(data, mut r)?
+                    if mt == crimson.nbt.TAG_STRING && ml > 0 {
+                        for mi in 0..ml.to_u64() {
+                            let ms = crimson.nbt.read_nbt_str(data, mut r)?
+                            if mi == 0u64 { s_txt = ms }
+                        }
+                    } else if ml > 0 {
+                        for _ in 0..ml.to_u64() { crimson.nbt.skip_payload(data, mut r, mt)? }
+                    }
+                } else if n4 == "color_id" && t4 == crimson.nbt.TAG_BYTE {
+                    s_col = crimson.proto.read_u8(data, mut r)?
+                } else if n4 == "has_glowing_text" && t4 == crimson.nbt.TAG_BYTE {
+                    s_gl = crimson.proto.read_u8(data, mut r)? != 0u8
+                } else {
+                    crimson.nbt.skip_payload(data, mut r, t4)?
+                }
+            }
+            if s_txt.len() > 0u64 {
+                if is_front { crimson.survival.ItemStack.set_sign_front(mut st, s_txt, s_col, s_gl) }
+                else { crimson.survival.ItemStack.set_sign_back(mut st, s_txt, s_col, s_gl) }
+            }
+            continue
+        }
+        if n3 == "minecraft:custom_model_data" && t3 == crimson.nbt.TAG_COMPOUND {
+            loop {
+                let (t4, n4) = crimson.nbt.read_entry_header(data, mut r)?
+                if t4 == crimson.nbt.TAG_END { break }
+                if n4 == "floats" && t4 == crimson.nbt.TAG_LIST {
+                    let (ft, fl) = crimson.nbt.read_list_header(data, mut r)?
+                    if ft == crimson.nbt.TAG_FLOAT && fl > 0 {
+                        for fi in 0..fl.to_u64() {
+                            let fv = crimson.proto.read_f32_be(data, mut r)?
+                            if fi == 0u64 { st.custom_model_data = fv.to_i32() }
+                        }
+                    } else if fl > 0 {
+                        for _ in 0..fl.to_u64() { crimson.nbt.skip_payload(data, mut r, ft)? }
+                    }
+                } else {
+                    crimson.nbt.skip_payload(data, mut r, t4)?
+                }
+            }
+            continue
+        }
+        if n3 == "minecraft:custom_data" && t3 == crimson.nbt.TAG_COMPOUND {
+            loop {
+                let (t4, n4) = crimson.nbt.read_entry_header(data, mut r)?
+                if t4 == crimson.nbt.TAG_END { break }
+                if n4 == "crimson_pot" && t4 == crimson.nbt.TAG_SHORT {
+                    st.potion_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "crimson_ench_cnt" && t4 == crimson.nbt.TAG_BYTE {
+                    ecnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "crimson_ench_pk" && t4 == crimson.nbt.TAG_LONG {
+                    epk = crimson.proto.read_i64_be(data, mut r)?
+                    continue
+                }
+                if n4 == "crimson_ench_hi" && t4 == crimson.nbt.TAG_INT {
+                    ehi = crimson.proto.read_i32_be(data, mut r)?
+                    continue
+                }
+                if n4 == "crimson_stored" && t4 == crimson.nbt.TAG_BYTE {
+                    st.is_stored_ench = crimson.proto.read_u8(data, mut r)? != 0u8
+                    continue
+                }
+                if n4 == "crimson_trim_m" && t4 == crimson.nbt.TAG_BYTE {
+                    st.trim_material = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "crimson_trim_p" && t4 == crimson.nbt.TAG_BYTE {
+                    st.trim_pattern = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "crimson_ban_p" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_pattern = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "crimson_ban_c" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_color = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "crimson_inst" && t4 == crimson.nbt.TAG_BYTE {
+                    st.instrument_id = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_mac" && t4 == crimson.nbt.TAG_SHORT {
+                    st.min_atk_chg_x100 = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_rar" && t4 == crimson.nbt.TAG_BYTE {
+                    st.rarity = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_htt" && t4 == crimson.nbt.TAG_BYTE {
+                    st.hide_tooltip = crimson.proto.read_u8(data, mut r)? != 0u8
+                    continue
+                }
+                if n4 == "c_fn" && t4 == crimson.nbt.TAG_BYTE {
+                    st.food_nutrition = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_fs" && t4 == crimson.nbt.TAG_BYTE {
+                    st.food_sat_x10 = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_fa" && t4 == crimson.nbt.TAG_BYTE {
+                    st.food_always_eat = crimson.proto.read_u8(data, mut r)? != 0u8
+                    continue
+                }
+                if n4 == "c_cd" && t4 == crimson.nbt.TAG_SHORT {
+                    st.cooldown_ds = crimson.proto.read_i16_be(data, mut r)?.to_u16()
+                    continue
+                }
+                if n4 == "c_wd" && t4 == crimson.nbt.TAG_BYTE {
+                    st.weapon_dmg = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_wdb" && t4 == crimson.nbt.TAG_BYTE {
+                    st.weapon_dis_blk_ds = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ench" && t4 == crimson.nbt.TAG_BYTE {
+                    st.enchantable = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_etc" && t4 == crimson.nbt.TAG_SHORT {
+                    st.extra_trade_cost = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_dye" && t4 == crimson.nbt.TAG_BYTE {
+                    st.dye_color = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_mpp" && t4 == crimson.nbt.TAG_BYTE {
+                    st.map_post_proc = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_chg" && t4 == crimson.nbt.TAG_SHORT {
+                    st.charged_item_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bnd" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bundle_item_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bndc" && t4 == crimson.nbt.TAG_BYTE {
+                    st.bundle_item_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bex" && t4 == crimson.nbt.TAG_STRING {
+                    let bex = crimson.nbt.read_nbt_str(data, mut r)?
+                    let eps = bex.split(",")
+                    for epi in 0u64..eps.len() {
+                        let kv = eps[epi].split(":")
+                        if kv.len() >= 2u64 {
+                            let bid = try { std.num.parse_i64(kv[0])?.to_i16() } catch { _ => 0i16 }
+                            let bcn = try { std.num.parse_i64(kv[1])?.to_u8() } catch { _ => 1u8 }
+                            if bid > 0i16 && bcn > 0u8 && st.bundle_extra_len < 15u8 {
+                                let ix = st.bundle_extra_len.to_u64()
+                                st.bundle_extra_ids[ix] = bid
+                                st.bundle_extra_cnts[ix] = bcn
+                                st.bundle_extra_len = st.bundle_extra_len + 1u8
+                            }
+                        }
+                    }
+                    continue
+                }
+                if n4 == "c_pds" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_dur_scale_x100 = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ste" && t4 == crimson.nbt.TAG_BYTE {
+                    st.stew_eff_id = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_stt" && t4 == crimson.nbt.TAG_SHORT {
+                    st.stew_eff_ticks = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bk" && t4 == crimson.nbt.TAG_STRING {
+                    let btxt = crimson.nbt.read_nbt_str(data, mut r)?
+                    crimson.survival.ItemStack.set_book_text(mut st, btxt, st.book_signed)
+                    continue
+                }
+                if n4 == "c_bks" && t4 == crimson.nbt.TAG_BYTE {
+                    st.book_signed = crimson.proto.read_u8(data, mut r)? != 0u8
+                    continue
+                }
+                if n4 == "c_jb" && t4 == crimson.nbt.TAG_BYTE {
+                    st.jukebox_song = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ls" && t4 == crimson.nbt.TAG_BYTE {
+                    st.has_lodestone = crimson.proto.read_u8(data, mut r)? != 0u8
+                    continue
+                }
+                if n4 == "c_lsx" && t4 == crimson.nbt.TAG_INT {
+                    st.lode_x = crimson.proto.read_i32_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_lsy" && t4 == crimson.nbt.TAG_SHORT {
+                    st.lode_y = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_lsz" && t4 == crimson.nbt.TAG_INT {
+                    st.lode_z = crimson.proto.read_i32_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_lsd" && t4 == crimson.nbt.TAG_BYTE {
+                    st.lode_dim = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_fws" && t4 == crimson.nbt.TAG_BYTE {
+                    st.fw_exp_shape = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_fwc" && t4 == crimson.nbt.TAG_INT {
+                    st.fw_exp_color = crimson.proto.read_i32_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bc" && t4 == crimson.nbt.TAG_BYTE {
+                    st.base_color = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_ci" && t4 == crimson.nbt.TAG_SHORT {
+                    st.cont_item_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cc" && t4 == crimson.nbt.TAG_BYTE {
+                    st.cont_item_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cslots" && t4 == crimson.nbt.TAG_STRING {
+                    let css = crimson.nbt.read_nbt_str(data, mut r)?
+                    let eps = css.split(",")
+                    for epi in 0u64..eps.len() {
+                        let kv = eps[epi].split(":")
+                        if kv.len() >= 3u64 {
+                            let sl = try { std.num.parse_i64(kv[0])?.to_u8() } catch { _ => 255u8 }
+                            let cid = try { std.num.parse_i64(kv[1])?.to_i16() } catch { _ => 0i16 }
+                            let ccn = try { std.num.parse_i64(kv[2])?.to_u8() } catch { _ => 1u8 }
+                            if sl < 27u8 && cid > 0i16 && ccn > 0u8 {
+                                crimson.survival.ItemStack.cont_set_slot(mut st, sl, cid, ccn)
+                            }
+                        }
+                    }
+                    continue
+                }
+                if n4 == "c_nid" && t4 == crimson.nbt.TAG_INT {
+                    let nv_id = crimson.proto.read_i32_be(data, mut r)?
+                    if nv_id > 0 { st.nested_id = nv_id.to_u32() }
+                    continue
+                }
+                if n4 == "c_cush" && t4 == crimson.nbt.TAG_BYTE {
+                    st.cushion_color = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_vc" && t4 == crimson.nbt.TAG_BYTE {
+                    st.variant_comp_id = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_vv" && t4 == crimson.nbt.TAG_BYTE {
+                    st.variant_val = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cdata" && t4 == crimson.nbt.TAG_STRING {
+                    let cd = crimson.nbt.read_nbt_str(data, mut r)?
+                    crimson.survival.ItemStack.set_custom_data(mut st, cd)
+                    continue
+                }
+                if n4 == "c_cpo" && t4 == crimson.nbt.TAG_SHORT {
+                    st.can_place_block_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cbk" && t4 == crimson.nbt.TAG_SHORT {
+                    st.can_break_block_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_aid" && t4 == crimson.nbt.TAG_BYTE {
+                    st.attr_id = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_aam" && t4 == crimson.nbt.TAG_SHORT {
+                    st.attr_amt_x100 = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_aop" && t4 == crimson.nbt.TAG_BYTE {
+                    st.attr_op = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_asl" && t4 == crimson.nbt.TAG_BYTE {
+                    st.attr_slot = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cds" && t4 == crimson.nbt.TAG_SHORT {
+                    st.consume_ds = crimson.proto.read_i16_be(data, mut r)?.to_u16()
+                    continue
+                }
+                if n4 == "c_can" && t4 == crimson.nbt.TAG_BYTE {
+                    st.consume_anim = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cpt" && t4 == crimson.nbt.TAG_BYTE {
+                    st.consume_particles = crimson.proto.read_u8(data, mut r)? != 0u8
+                    continue
+                }
+                if n4 == "c_uri" && t4 == crimson.nbt.TAG_SHORT {
+                    st.use_rem_item_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_urc" && t4 == crimson.nbt.TAG_BYTE {
+                    st.use_rem_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_tsp" && t4 == crimson.nbt.TAG_SHORT {
+                    st.tool_speed_x10 = crimson.proto.read_i16_be(data, mut r)?.to_u16()
+                    continue
+                }
+                if n4 == "c_tdm" && t4 == crimson.nbt.TAG_BYTE {
+                    st.tool_dmg_per_blk = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_tcr" && t4 == crimson.nbt.TAG_BYTE {
+                    st.tool_creative_break = crimson.proto.read_u8(data, mut r)? != 0u8
+                    continue
+                }
+                if n4 == "c_eqs" && t4 == crimson.nbt.TAG_BYTE {
+                    st.equip_slot = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_eqf" && t4 == crimson.nbt.TAG_BYTE {
+                    st.equip_flags = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_dp" && t4 == crimson.nbt.TAG_BYTE {
+                    st.death_prot = crimson.proto.read_u8(data, mut r)? != 0u8
+                    continue
+                }
+                if n4 == "c_bad" && t4 == crimson.nbt.TAG_SHORT {
+                    st.blocks_atk_delay_ds = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bas" && t4 == crimson.nbt.TAG_BYTE {
+                    st.blocks_atk_dis_scale_x10 = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pcc" && t4 == crimson.nbt.TAG_INT {
+                    st.pot_custom_color = crimson.proto.read_i32_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pei" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_id = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_pea" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_amp = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ped" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_eff_dur = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_edt" && t4 == crimson.nbt.TAG_SHORT {
+                    st.ent_data_type = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bev" && t4 == crimson.nbt.TAG_INT {
+                    st.bucket_ent_var = crimson.proto.read_i32_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bdt" && t4 == crimson.nbt.TAG_SHORT {
+                    st.be_data_type = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_rec" && t4 == crimson.nbt.TAG_STRING {
+                    let rc = crimson.nbt.read_nbt_str(data, mut r)?
+                    if st.recipe_len == 0u8 { crimson.survival.ItemStack.set_recipe(mut st, rc) }
+                    continue
+                }
+                if n4 == "c_prf" && t4 == crimson.nbt.TAG_STRING {
+                    let pf = crimson.nbt.read_nbt_str(data, mut r)?
+                    crimson.survival.ItemStack.set_profile(mut st, pf)
+                    continue
+                }
+                if n4 == "c_ps0" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_sherds[0] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ps1" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_sherds[1] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ps2" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_sherds[2] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ps3" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_sherds[3] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bst" && t4 == crimson.nbt.TAG_STRING {
+                    let bs = crimson.nbt.read_nbt_str(data, mut r)?
+                    crimson.survival.ItemStack.set_block_state(mut st, bs)
+                    continue
+                }
+                if n4 == "c_bec" && t4 == crimson.nbt.TAG_BYTE {
+                    st.bees_count = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bem" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_min_ticks = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bsi" && t4 == crimson.nbt.TAG_SHORT {
+                    st.break_sound_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cpo_n" && t4 == crimson.nbt.TAG_BYTE {
+                    st.can_place_extra_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cpo1" && t4 == crimson.nbt.TAG_SHORT {
+                    st.can_place_extra[0] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cpo2" && t4 == crimson.nbt.TAG_SHORT {
+                    st.can_place_extra[1] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cpo3" && t4 == crimson.nbt.TAG_SHORT {
+                    st.can_place_extra[2] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cbk_n" && t4 == crimson.nbt.TAG_BYTE {
+                    st.can_break_extra_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cbk1" && t4 == crimson.nbt.TAG_SHORT {
+                    st.can_break_extra[0] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cbk2" && t4 == crimson.nbt.TAG_SHORT {
+                    st.can_break_extra[1] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cbk3" && t4 == crimson.nbt.TAG_SHORT {
+                    st.can_break_extra[2] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_at_n" && t4 == crimson.nbt.TAG_BYTE {
+                    st.attr_extra_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_at1p" && t4 == crimson.nbt.TAG_INT {
+                    let v = crimson.proto.read_i32_be(data, mut r)?
+                    st.attr_extra_ids[0] = (v & 0xFF).to_u8().to_i8()
+                    st.attr_extra_ops[0] = ((v >> 8) & 0xFF).to_u8()
+                    st.attr_extra_slots[0] = ((v >> 16) & 0xFF).to_u8()
+                    continue
+                }
+                if n4 == "c_at1a" && t4 == crimson.nbt.TAG_SHORT {
+                    st.attr_extra_amts[0] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_at2p" && t4 == crimson.nbt.TAG_INT {
+                    let v = crimson.proto.read_i32_be(data, mut r)?
+                    st.attr_extra_ids[1] = (v & 0xFF).to_u8().to_i8()
+                    st.attr_extra_ops[1] = ((v >> 8) & 0xFF).to_u8()
+                    st.attr_extra_slots[1] = ((v >> 16) & 0xFF).to_u8()
+                    continue
+                }
+                if n4 == "c_at2a" && t4 == crimson.nbt.TAG_SHORT {
+                    st.attr_extra_amts[1] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_at3p" && t4 == crimson.nbt.TAG_INT {
+                    let v = crimson.proto.read_i32_be(data, mut r)?
+                    st.attr_extra_ids[2] = (v & 0xFF).to_u8().to_i8()
+                    st.attr_extra_ops[2] = ((v >> 8) & 0xFF).to_u8()
+                    st.attr_extra_slots[2] = ((v >> 16) & 0xFF).to_u8()
+                    continue
+                }
+                if n4 == "c_at3a" && t4 == crimson.nbt.TAG_SHORT {
+                    st.attr_extra_amts[2] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pe_n" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_extra_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pe1i" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_extra_id[0] = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_pe1a" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_extra_amp[0] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pe1d" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_eff_extra_dur[0] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pe2i" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_extra_id[1] = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_pe2a" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_extra_amp[1] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pe2d" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_eff_extra_dur[1] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pe3i" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_extra_id[2] = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_pe3a" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pot_eff_extra_amp[2] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pe3d" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pot_eff_extra_dur[2] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bn_n" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_extra_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bn1p" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_extra_pat[0] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bn1c" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_extra_col[0] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bn2p" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_extra_pat[1] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bn2c" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_extra_col[1] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bn3p" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_extra_pat[2] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bn3c" && t4 == crimson.nbt.TAG_BYTE {
+                    st.banner_extra_col[2] = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bt0" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_ticks[0] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bm0" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_min_arr[0] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bt1" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_ticks[1] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bm1" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_min_arr[1] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bt2" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_ticks[2] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bm2" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_min_arr[2] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bt3" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_ticks[3] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bm3" && t4 == crimson.nbt.TAG_SHORT {
+                    st.bees_min_arr[3] = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ues" && t4 == crimson.nbt.TAG_SHORT {
+                    st.use_eff_speed_x100 = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_uef" && t4 == crimson.nbt.TAG_BYTE {
+                    st.use_eff_flags = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_dti" && t4 == crimson.nbt.TAG_SHORT {
+                    st.damage_type_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_dri" && t4 == crimson.nbt.TAG_SHORT {
+                    st.dmg_resist_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_armx" && t4 == crimson.nbt.TAG_SHORT {
+                    st.atk_range_max_x10 = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_armn" && t4 == crimson.nbt.TAG_BYTE {
+                    st.atk_range_min_x10 = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_arcm" && t4 == crimson.nbt.TAG_BYTE {
+                    st.atk_range_cre_max_x10 = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_armg" && t4 == crimson.nbt.TAG_BYTE {
+                    st.atk_range_margin_x100 = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_armb" && t4 == crimson.nbt.TAG_BYTE {
+                    st.atk_range_mob_x100 = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_rpi" && t4 == crimson.nbt.TAG_SHORT {
+                    st.repairable_item_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_prf_f" && t4 == crimson.nbt.TAG_BYTE {
+                    st.pierce_flags = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_prf_s" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pierce_sound_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_prf_h" && t4 == crimson.nbt.TAG_SHORT {
+                    st.pierce_hit_sound_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_kdl" && t4 == crimson.nbt.TAG_SHORT {
+                    st.kinetic_delay = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_kcd" && t4 == crimson.nbt.TAG_BYTE {
+                    st.kinetic_cooldown = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_kfw" && t4 == crimson.nbt.TAG_SHORT {
+                    st.kinetic_fwd_x100 = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_kdm" && t4 == crimson.nbt.TAG_SHORT {
+                    st.kinetic_dmg_mult_x100 = crimson.proto.read_i16_be(data, mut r)?.to_u16()
+                    continue
+                }
+                if n4 == "c_kcn" && t4 == crimson.nbt.TAG_SHORT {
+                    st.kinetic_cond_dur = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_aat" && t4 == crimson.nbt.TAG_BYTE {
+                    st.atk_anim_type = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_aad" && t4 == crimson.nbt.TAG_BYTE {
+                    st.atk_anim_dur = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_iat" && t4 == crimson.nbt.TAG_BYTE {
+                    st.int_anim_type = crimson.proto.read_u8(data, mut r)?.to_i8()
+                    continue
+                }
+                if n4 == "c_iad" && t4 == crimson.nbt.TAG_BYTE {
+                    st.int_anim_dur = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_btr" && t4 == crimson.nbt.TAG_SHORT {
+                    st.block_transformer_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_vfn" && t4 == crimson.nbt.TAG_SHORT {
+                    st.villager_food_nutr = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ptm" && t4 == crimson.nbt.TAG_BYTE {
+                    st.prov_trim_mat = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_pbp" && t4 == crimson.nbt.TAG_SHORT {
+                    st.prov_banner_pat = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_sfi" && t4 == crimson.nbt.TAG_SHORT {
+                    st.sulfur_item_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_sfc" && t4 == crimson.nbt.TAG_BYTE {
+                    st.sulfur_item_cnt = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cml" && t4 == crimson.nbt.TAG_SHORT {
+                    st.compost_layers = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cft" && t4 == crimson.nbt.TAG_SHORT {
+                    st.cook_fuel_ticks = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_cfs" && t4 == crimson.nbt.TAG_SHORT {
+                    st.cook_fuel_speed_x100 = crimson.proto.read_i16_be(data, mut r)?.to_u16()
+                    continue
+                }
+                if n4 == "c_bfu" && t4 == crimson.nbt.TAG_SHORT {
+                    st.brew_fuel_uses = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_bfs" && t4 == crimson.nbt.TAG_SHORT {
+                    st.brew_fuel_speed_x100 = crimson.proto.read_i16_be(data, mut r)?.to_u16()
+                    continue
+                }
+                if n4 == "c_mve" && t4 == crimson.nbt.TAG_SHORT {
+                    st.mob_vis_ent_id = crimson.proto.read_i16_be(data, mut r)?
+                    continue
+                }
+                if n4 == "c_mvx" && t4 == crimson.nbt.TAG_BYTE {
+                    st.mob_vis_x100 = crimson.proto.read_u8(data, mut r)?
+                    continue
+                }
+                if n4 == "c_ppp" && t4 == crimson.nbt.TAG_SHORT {
+                    st.prov_pottery_pat = crimson.proto.read_i16_be(data, mut r)?
+
+                    continue
+                }
+                crimson.nbt.skip_payload(data, mut r, t4)?
+            }
+
+            continue
+        }
+        crimson.nbt.skip_payload(data, mut r, t3)?
+    }
+    if ecnt > 0u8 {
+        crimson.survival.ItemStack.unpack_enchs_full(mut st, ecnt, epk, ehi)
+    }
+}
+
+pub fn load_player(
+    world_dir: str,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    lut: crimson.anvil_lut.AnvilLut,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+) -> Option<PlayerData> needs { std.sys.Fs } {
+    let uh = uuid_hyphenated(uuid_hi, uuid_lo)
+    let hex = uuid_hex(uuid_hi, uuid_lo)
+    let loaded_file = read_zlib_file("$world_dir/players/data/$uh.dat", mut isc, mut ibuf)
+        || read_zlib_file("$world_dir/playerdata/$uh.dat", mut isc, mut ibuf)
+        || read_zlib_file("$world_dir/playerdata/$hex.dat", mut isc, mut ibuf)
+    if !loaded_file {
+        return .None
+    }
+    try {
+        let r = crimson.proto.Reader.new()
+        if !crimson.nbt.read_root_compound(ibuf, mut r)? { return .None }
+        let slots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(46)
+        for _ in 0..46u64 { slots.push(crimson.survival.ItemStack.empty()) }
+        let pd = PlayerData {
+            dim: 0,
+            x: 0.5,
+            y: 80.0,
+            z: 0.5,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            gamemode: 0,
+            health: 20.0f32,
+            food: 20,
+            saturation: 5.0f32,
+            held_slot: 0u64,
+            xp_level: 0,
+            xp_total: 0,
+            xp_progress: 0.0f32,
+            has_respawn: false,
+            respawn_x: 0,
+            respawn_y: 80,
+            respawn_z: 0,
+            slots: slots,
+        }
+        loop {
+            let (tag, name) = crimson.nbt.read_entry_header(ibuf, mut r)?
+            if tag == crimson.nbt.TAG_END { break }
+            if name == "Dimension" && tag == crimson.nbt.TAG_STRING {
+                pd.dim = dim_from_name(crimson.nbt.read_nbt_str(ibuf, mut r)?)
+            } else if name == "DimensionId" && tag == crimson.nbt.TAG_INT {
+                pd.dim = crimson.proto.read_i32_be(ibuf, mut r)?
+            } else if name == "Pos" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_DOUBLE && len == 3 {
+                    pd.x = crimson.proto.read_f64_be(ibuf, mut r)?
+                    pd.y = crimson.proto.read_f64_be(ibuf, mut r)?
+                    pd.z = crimson.proto.read_f64_be(ibuf, mut r)?
+                } else {
+                    for _ in 0..len.to_u64() { crimson.nbt.skip_payload(ibuf, mut r, et)? }
+                }
+            } else if name == "Rotation" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_FLOAT && len == 2 {
+                    pd.yaw = crimson.proto.read_f32_be(ibuf, mut r)?
+                    pd.pitch = crimson.proto.read_f32_be(ibuf, mut r)?
+                } else {
+                    for _ in 0..len.to_u64() { crimson.nbt.skip_payload(ibuf, mut r, et)? }
+                }
+            } else if name == "playerGameType" && tag == crimson.nbt.TAG_INT {
+                pd.gamemode = crimson.proto.read_i32_be(ibuf, mut r)?
+            } else if name == "Health" && tag == crimson.nbt.TAG_FLOAT {
+                pd.health = crimson.proto.read_f32_be(ibuf, mut r)?
+            } else if name == "foodLevel" && tag == crimson.nbt.TAG_INT {
+                pd.food = crimson.proto.read_i32_be(ibuf, mut r)?
+            } else if name == "foodSaturationLevel" && tag == crimson.nbt.TAG_FLOAT {
+                pd.saturation = crimson.proto.read_f32_be(ibuf, mut r)?
+            } else if name == "SelectedItemSlot" && tag == crimson.nbt.TAG_INT {
+                let sl = crimson.proto.read_i32_be(ibuf, mut r)?
+                if sl >= 0 && sl < 9 { pd.held_slot = sl.to_u64() }
+            } else if name == "XpLevel" && tag == crimson.nbt.TAG_INT {
+                pd.xp_level = crimson.proto.read_i32_be(ibuf, mut r)?
+            } else if name == "XpTotal" && tag == crimson.nbt.TAG_INT {
+                pd.xp_total = crimson.proto.read_i32_be(ibuf, mut r)?
+            } else if name == "XpP" && tag == crimson.nbt.TAG_FLOAT {
+                pd.xp_progress = crimson.proto.read_f32_be(ibuf, mut r)?
+            } else if name == "HasSpawn" && tag == crimson.nbt.TAG_BYTE {
+                pd.has_respawn = crimson.proto.read_u8(ibuf, mut r)? != 0u8
+            } else if name == "SpawnX" && tag == crimson.nbt.TAG_INT {
+                pd.respawn_x = crimson.proto.read_i32_be(ibuf, mut r)?
+            } else if name == "SpawnY" && tag == crimson.nbt.TAG_INT {
+                pd.respawn_y = crimson.proto.read_i32_be(ibuf, mut r)?
+            } else if name == "SpawnZ" && tag == crimson.nbt.TAG_INT {
+                pd.respawn_z = crimson.proto.read_i32_be(ibuf, mut r)?
+            } else if name == "respawn" && tag == crimson.nbt.TAG_COMPOUND {
+                loop {
+                    let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                    if t2 == crimson.nbt.TAG_END { break }
+                    if n2 == "pos" && t2 == crimson.nbt.TAG_INT_ARRAY {
+                        let cnt = crimson.proto.read_i32_be(ibuf, mut r)?
+                        if cnt >= 3 {
+                            pd.has_respawn = true
+                            pd.respawn_x = crimson.proto.read_i32_be(ibuf, mut r)?
+                            pd.respawn_y = crimson.proto.read_i32_be(ibuf, mut r)?
+                            pd.respawn_z = crimson.proto.read_i32_be(ibuf, mut r)?
+                            for _ in 3..cnt { let _ = crimson.proto.read_i32_be(ibuf, mut r)? }
+                        } else {
+                            for _ in 0..cnt { let _ = crimson.proto.read_i32_be(ibuf, mut r)? }
+                        }
+                    } else {
+                        crimson.nbt.skip_payload(ibuf, mut r, t2)?
+                    }
+                }
+            } else if name == "Inventory" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && len > 0 {
+                    for _ in 0..len.to_u64() {
+                        let sl: i32 = -1
+                        let iid: i32 = 0
+                        let cnt: u8 = 0u8
+                        let is_vanilla_item = false
+                        let meta_st = crimson.survival.ItemStack.empty()
+                        let secnt: u8 = 0u8
+                        let sepk: i64 = 0i64
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "Slot" && t2 == crimson.nbt.TAG_BYTE {
+                                sl = crimson.proto.read_u8(ibuf, mut r)?.to_i8().to_i32()
+                            } else if n2 == "id" && t2 == crimson.nbt.TAG_STRING {
+                                let iname = crimson.nbt.read_nbt_str(ibuf, mut r)?
+                                iid = lut.item_id(iname)
+                                is_vanilla_item = true
+                            } else if n2 == "count" && t2 == crimson.nbt.TAG_INT {
+                                let ci = crimson.proto.read_i32_be(ibuf, mut r)?
+                                cnt = if ci > 0 && ci <= 99 { ci.to_u8() } else if ci > 99 { 99u8 } else { 0u8 }
+                            } else if n2 == "components" && t2 == crimson.nbt.TAG_COMPOUND {
+                                read_item_components_nbt(ibuf, mut r, mut meta_st)?
+                            } else if n2 == "ItemId" && t2 == crimson.nbt.TAG_INT {
+                                iid = crimson.proto.read_i32_be(ibuf, mut r)?
+                            } else if n2 == "Count" && t2 == crimson.nbt.TAG_BYTE {
+                                cnt = crimson.proto.read_u8(ibuf, mut r)?
+                            } else if n2 == "Dmg" && t2 == crimson.nbt.TAG_INT {
+                                meta_st.damage = crimson.proto.read_i32_be(ibuf, mut r)?
+                            } else if n2 == "RepCost" && t2 == crimson.nbt.TAG_INT {
+                                meta_st.repair_cost = crimson.proto.read_i32_be(ibuf, mut r)?
+                            } else if n2 == "Pot" && t2 == crimson.nbt.TAG_SHORT {
+                                meta_st.potion_id = crimson.proto.read_i16_be(ibuf, mut r)?
+                            } else if n2 == "EnchCnt" && t2 == crimson.nbt.TAG_BYTE {
+                                secnt = crimson.proto.read_u8(ibuf, mut r)?
+                            } else if n2 == "EnchPk" && t2 == crimson.nbt.TAG_LONG {
+                                sepk = crimson.proto.read_i64_be(ibuf, mut r)?
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t2)?
+                            }
+                        }
+                        let dst_sl = if is_vanilla_item { vanilla_slot_to_crimson(sl) } else { sl }
+                        if dst_sl >= 0 && dst_sl.to_u64() < pd.slots.len() && iid > 0 && cnt > 0u8 {
+                            meta_st.item_id = iid
+                            meta_st.count = cnt
+                            if iid == 1420 { meta_st.is_stored_ench = true }
+                            if secnt > 0u8 && meta_st.ench_count == 0u8 {
+                                crimson.survival.ItemStack.unpack_enchs(mut meta_st, secnt, sepk)
+                            }
+                            pd.slots[dst_sl.to_u64()] = meta_st
+                        }
+                    }
+                } else if len > 0 {
+                    for _ in 0..len.to_u64() { crimson.nbt.skip_payload(ibuf, mut r, et)? }
+                }
+            } else {
+                crimson.nbt.skip_payload(ibuf, mut r, tag)?
+            }
+        }
+        .Some(pd)
+    } catch {
+        _ => .None,
+    }
+}
+
+// ---- Official MC 26.4.1 Anvil Region (.mca) 4KB-sector chunk persistence ----
+
+priv fn biome_bits_for(plen: u64) -> u32 {
+    if plen <= 2u64 { 1u32 }
+    else if plen <= 4u64 { 2u32 }
+    else if plen <= 8u64 { 3u32 }
+    else if plen <= 16u64 { 4u32 }
+    else if plen <= 32u64 { 5u32 }
+    else { 6u32 }
+}
+
+priv fn write_palette_state_compound(mut b: std.bytes.Bytes, st: u16, lut: crimson.anvil_lut.AnvilLut) {
+    let bname = lut.state_block_name(st)
+    if lut.is_default_state(st) {
+        crimson.nbt.put_string(mut b, "", bname)
+    } else {
+        crimson.nbt.put_string(mut b, "id", bname)
+        let idx = st.to_u64()
+        if idx < lut.state_prop_len.len() {
+            let plen = lut.state_prop_len[idx].to_u64()
+            if plen > 0u64 {
+                let poff = lut.state_prop_off[idx].to_u64()
+                crimson.nbt.begin_compound(mut b, "properties")
+                for p in 0u64..plen {
+                    let pk = lut.strings[lut.prop_key_sid[poff + p].to_u64()].clone()
+                    let pv = lut.strings[lut.prop_val_sid[poff + p].to_u64()].clone()
+                    crimson.nbt.put_string(mut b, pk, pv)
+                }
+                crimson.nbt.end_compound(mut b)
+            }
+        }
+    }
+    crimson.nbt.end_compound(mut b)
+}
+
+@overflow(wrap)
+priv fn encode_chunk_nbt(c: crimson.chunk.Chunk, lut: crimson.anvil_lut.AnvilLut) -> std.bytes.Bytes {
+    let ec: Vec<SavedChest> = []
+    let ef: Vec<SavedFurnace> = []
+    let es: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    encode_chunk_nbt_be(c, lut, ec, ef, es)
+}
+
+@overflow(wrap)
+priv fn encode_chunk_nbt_be(
+    c: crimson.chunk.Chunk,
+    lut: crimson.anvil_lut.AnvilLut,
+    chests: Vec<SavedChest>,
+    furnaces: Vec<SavedFurnace>,
+    signs: Vec<crimson.anvil_entities.AnvilSavedSign>,
+) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(16384)
+    crimson.nbt.begin_root(mut b, "")
+    crimson.nbt.put_int(mut b, "DataVersion", DATA_VERSION)
+    crimson.nbt.put_int(mut b, "xPos", c.cx)
+    crimson.nbt.put_int(mut b, "zPos", c.cz)
+    let n_secs = c.sections.len()
+    let y_base: i32 = if n_secs == 24u64 { -4 } else { 0 }
+    crimson.nbt.put_int(mut b, "yPos", y_base)
+    crimson.nbt.put_string(mut b, "status", "minecraft:full")
+    crimson.nbt.put_long(mut b, "LastUpdate", 0i64)
+    crimson.nbt.put_long(mut b, "InhabitedTime", 0i64)
+    crimson.nbt.put_byte(mut b, "isLightOn", 1i8)
+    crimson.anvil_entities.write_chunk_block_entities_nbt_for_chunk(mut b, c, chests, furnaces, signs, lut)
+    crimson.nbt.begin_list(mut b, "block_ticks", crimson.nbt.TAG_END, 0)
+    crimson.nbt.begin_list(mut b, "fluid_ticks", crimson.nbt.TAG_END, 0)
+
+    crimson.nbt.begin_list(mut b, "sections", crimson.nbt.TAG_COMPOUND, n_secs.to_i32())
+    for s in 0..n_secs {
+        let sec = c.sections[s]
+        crimson.nbt.put_byte(mut b, "Y", (s.to_i32() + y_base).to_i8())
+
+        // 1. Official MC 26.4.1 block_states (paletted)
+        crimson.nbt.begin_compound(mut b, "block_states")
+        if sec.uniform >= 0 {
+            let ust = sec.uniform.to_u16()
+            if lut.is_default_state(ust) {
+                crimson.nbt.begin_list(mut b, "palette", crimson.nbt.TAG_STRING, 1)
+                crimson.nbt.push_nbt_str(mut b, lut.state_block_name(ust))
+            } else {
+                crimson.nbt.begin_list(mut b, "palette", crimson.nbt.TAG_COMPOUND, 1)
+                write_palette_state_compound(mut b, ust, lut)
+            }
+        } else {
+            let pal: Vec<u16> = []
+            let pal_map: Map<u16, u32> = Map.new()
+            let indices: Vec<u32> = Vec.with_capacity(4096)
+            let all_default = true
+            let last_st: u16 = 0xFFFFu16
+            let last_pidx: u32 = 0u32
+            for i in 0u64..4096u64 {
+                let st = sec.blocks[i]
+                if st == last_st {
+                    indices.push(last_pidx)
+                } else {
+                    let pidx = pal_map.get(st) ?? 0xFFFF_FFFFu32
+                    if pidx == 0xFFFF_FFFFu32 {
+                        let ni = pal.len().to_u32()
+                        pal.push(st)
+                        pal_map.insert(st, ni)
+                        if !lut.is_default_state(st) { all_default = false }
+                        indices.push(ni)
+                        last_st = st
+                        last_pidx = ni
+                    } else {
+                        indices.push(pidx)
+                        last_st = st
+                        last_pidx = pidx
+                    }
+                }
+            }
+            if all_default {
+                crimson.nbt.begin_list(mut b, "palette", crimson.nbt.TAG_STRING, pal.len().to_i32())
+                for pi in 0u64..pal.len() {
+                    crimson.nbt.push_nbt_str(mut b, lut.state_block_name(pal[pi]))
+                }
+            } else {
+                crimson.nbt.begin_list(mut b, "palette", crimson.nbt.TAG_COMPOUND, pal.len().to_i32())
+                for pi in 0u64..pal.len() {
+                    write_palette_state_compound(mut b, pal[pi], lut)
+                }
+            }
+            if pal.len() > 1u64 {
+                let bits = crimson_server_core.nbt_anvil.paletted_bits_for_blocks(pal.len())
+                let packed = crimson_server_core.nbt_anvil.paletted_pack(indices, bits)
+                crimson.nbt.put_long_array(mut b, "data", packed)
+            }
+        }
+        crimson.nbt.end_compound(mut b) // block_states
+
+        // 2. Official MC 26.4.1 biomes (4096 per-block paletted!)
+        crimson.nbt.begin_compound(mut b, "biomes")
+        if sec.biomes.len() == 4096u64 {
+            let bpal: Vec<i32> = []
+            let bmap: Map<i32, u32> = Map.new()
+            let bindices: Vec<u32> = Vec.with_capacity(4096)
+            let last_bm: i32 = -999999
+            let last_bidx: u32 = 0u32
+            for i in 0u64..4096u64 {
+                let bm = sec.biomes[i].to_i32()
+                if bm == last_bm {
+                    bindices.push(last_bidx)
+                } else {
+                    let pidx = bmap.get(bm) ?? 0xFFFF_FFFFu32
+                    if pidx == 0xFFFF_FFFFu32 {
+                        let ni = bpal.len().to_u32()
+                        bpal.push(bm)
+                        bmap.insert(bm, ni)
+                        bindices.push(ni)
+                        last_bm = bm
+                        last_bidx = ni
+                    } else {
+                        bindices.push(pidx)
+                        last_bm = bm
+                        last_bidx = pidx
+                    }
+                }
+            }
+            crimson.nbt.begin_list(mut b, "palette", crimson.nbt.TAG_STRING, bpal.len().to_i32())
+            for pi in 0u64..bpal.len() {
+                crimson.nbt.push_nbt_str(mut b, lut.biome_name(bpal[pi]))
+            }
+            if bpal.len() > 1u64 {
+                let bbits = biome_bits_for(bpal.len())
+                let bpacked = crimson_server_core.nbt_anvil.paletted_pack(bindices, bbits)
+                crimson.nbt.put_long_array(mut b, "data", bpacked)
+            }
+        } else {
+            crimson.nbt.begin_list(mut b, "palette", crimson.nbt.TAG_STRING, 1)
+            crimson.nbt.push_nbt_str(mut b, lut.biome_name(sec.biome))
+        }
+        crimson.nbt.end_compound(mut b) // biomes
+
+        crimson.nbt.end_compound(mut b) // section
+    }
+    crimson.nbt.end_compound(mut b) // root
+    b
+}
+
+priv fn parse_palette_state_compound(
+    data: [u8],
+    mut r: crimson.proto.Reader,
+    lut: crimson.anvil_lut.AnvilLut,
+) -> u16 fails { crimson.proto.DecodeErr } {
+    let bname = "minecraft:air"
+    let pkeys: Vec<str> = []
+    let pvals: Vec<str> = []
+    loop {
+        let (t, n) = crimson.nbt.read_entry_header(data, mut r)?
+        if t == crimson.nbt.TAG_END { break }
+        if (n == "" || n == "id" || n == "Name") && t == crimson.nbt.TAG_STRING {
+            bname = crimson.nbt.read_nbt_str(data, mut r)?
+        } else if (n == "properties" || n == "Properties") && t == crimson.nbt.TAG_COMPOUND {
+            loop {
+                let (pt, pn) = crimson.nbt.read_entry_header(data, mut r)?
+                if pt == crimson.nbt.TAG_END { break }
+                if pt == crimson.nbt.TAG_STRING {
+                    let pv = crimson.nbt.read_nbt_str(data, mut r)?
+                    pkeys.push(pn)
+                    pvals.push(pv)
+                } else {
+                    crimson.nbt.skip_payload(data, mut r, pt)?
+                }
+            }
+        } else {
+            crimson.nbt.skip_payload(data, mut r, t)?
+        }
+    }
+    lut.resolve_state(bname, pkeys, pvals)
+}
+
+@overflow(wrap)
+priv fn decode_chunk_nbt(
+    data: [u8],
+    cx: i32,
+    cz: i32,
+    tables: crimson.blocks.BlockTables,
+    lut: crimson.anvil_lut.AnvilLut,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> Option<crimson.chunk.Chunk> {
+    try {
+        let r = crimson.proto.Reader.new()
+        if !crimson.nbt.read_root_compound(data, mut r)? { return .None }
+        let sections: Vec<crimson.chunk.Section> = []
+        let y_base: i32 = -4
+        let found_sections = false
+        loop {
+            let (tag, name) = crimson.nbt.read_entry_header(data, mut r)?
+            if tag == crimson.nbt.TAG_END { break }
+            if name == "yPos" && tag == crimson.nbt.TAG_INT {
+                y_base = crimson.proto.read_i32_be(data, mut r)?
+            } else if name == "sections" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(data, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && len > 0 {
+                    found_sections = true
+                    let target_secs: u64 = if y_base == -4 { 24u64 } else { 16u64 }
+                    sections = Vec.with_capacity(target_secs)
+                    for _ in 0u64..target_secs {
+                        sections.push(crimson.chunk.Section.uniform_of(crimson.blocks.AIR, crimson.chunk.BIOME_PLAINS, true, false))
+                    }
+                    for _ in 0..len.to_u64() {
+                        let sy: i32 = y_base
+                        let biome: i32 = crimson.chunk.BIOME_PLAINS
+                        let sec_biomes: Vec<u8> = []
+                        let sec_qbiomes: Vec<u8> = []
+                        let non_empty: i16 = 0i16
+                        let fluids: i16 = 0i16
+                        let uniform: i32 = -1
+                        let blocks: Vec<u16> = []
+                        let has_vanilla_bs = false
+
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(data, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "Y" && t2 == crimson.nbt.TAG_BYTE {
+                                sy = crimson.proto.read_u8(data, mut r)?.to_i8().to_i32()
+                            } else if n2 == "block_states" && t2 == crimson.nbt.TAG_COMPOUND {
+                                has_vanilla_bs = true
+                                let pal: Vec<u16> = []
+                                let longs: Vec<i64> = []
+                                loop {
+                                    let (t3, n3) = crimson.nbt.read_entry_header(data, mut r)?
+                                    if t3 == crimson.nbt.TAG_END { break }
+                                    if n3 == "palette" && t3 == crimson.nbt.TAG_LIST {
+                                        let (pet, plen) = crimson.nbt.read_list_header(data, mut r)?
+                                        if pet == crimson.nbt.TAG_STRING && plen > 0 {
+                                            for _ in 0..plen.to_u64() {
+                                                let bn = crimson.nbt.read_nbt_str(data, mut r)?
+                                                pal.push(lut.resolve_state(bn, [], []))
+                                            }
+                                        } else if pet == crimson.nbt.TAG_COMPOUND && plen > 0 {
+                                            for _ in 0..plen.to_u64() {
+                                                pal.push(parse_palette_state_compound(data, mut r, lut)?)
+                                            }
+                                        } else if plen > 0 {
+                                            for _ in 0..plen.to_u64() { crimson.nbt.skip_payload(data, mut r, pet)? }
+                                        }
+                                    } else if n3 == "data" && t3 == crimson.nbt.TAG_LONG_ARRAY {
+                                        let lcnt = crimson.proto.read_i32_be(data, mut r)?
+                                        if lcnt > 0 {
+                                            longs = Vec.with_capacity(lcnt.to_u64())
+                                            for _ in 0..lcnt.to_u64() {
+                                                longs.push(crimson.proto.read_i64_be(data, mut r)?)
+                                            }
+                                        }
+                                    } else {
+                                        crimson.nbt.skip_payload(data, mut r, t3)?
+                                    }
+                                }
+                                if pal.len() == 1u64 {
+                                    let ust = pal[0]
+                                    uniform = ust.to_i32()
+                                    let is_air = ust == 0u16 || ust == 19479u16 || ust == 19478u16
+                                    let is_fl = ust >= 89u16 && ust <= 120u16
+                                    non_empty = if is_air { 0i16 } else { 4096i16 }
+                                    fluids = if is_fl { 4096i16 } else { 0i16 }
+                                } else if pal.len() > 1u64 && longs.len() > 0u64 {
+                                    let bits = crimson_server_core.nbt_anvil.paletted_bits_for_blocks(pal.len())
+                                    let unpacked = crimson_server_core.nbt_anvil.paletted_unpack(longs, 4096u64, bits)
+                                    blocks = Vec.with_capacity(4096)
+                                    let ne_cnt: i32 = 0
+                                    let fl_cnt: i32 = 0
+                                    for i in 0u64..4096u64 {
+                                        let pidx = unpacked[i].to_u64()
+                                        let st = if pidx < pal.len() { pal[pidx] } else { 0u16 }
+                                        blocks.push(st)
+                                        if st != 0u16 && st != 19479u16 && st != 19478u16 { ne_cnt += 1 }
+                                        if st >= 89u16 && st <= 120u16 { fl_cnt += 1 }
+                                    }
+                                    non_empty = ne_cnt.to_i16()
+                                    fluids = fl_cnt.to_i16()
+                                    uniform = -1
+                                }
+                            } else if n2 == "biomes" && t2 == crimson.nbt.TAG_COMPOUND {
+                                let bpal: Vec<i32> = []
+                                let blongs: Vec<i64> = []
+                                loop {
+                                    let (t3, n3) = crimson.nbt.read_entry_header(data, mut r)?
+                                    if t3 == crimson.nbt.TAG_END { break }
+                                    if n3 == "palette" && t3 == crimson.nbt.TAG_LIST {
+                                        let (pet, plen) = crimson.nbt.read_list_header(data, mut r)?
+                                        if pet == crimson.nbt.TAG_STRING && plen > 0 {
+                                            for _ in 0..plen.to_u64() {
+                                                let bn = crimson.nbt.read_nbt_str(data, mut r)?
+                                                bpal.push(lut.biome_id(bn))
+                                            }
+                                        } else if plen > 0 {
+                                            for _ in 0..plen.to_u64() { crimson.nbt.skip_payload(data, mut r, pet)? }
+                                        }
+                                    } else if n3 == "data" && t3 == crimson.nbt.TAG_LONG_ARRAY {
+                                        let lcnt = crimson.proto.read_i32_be(data, mut r)?
+                                        if lcnt > 0 {
+                                            blongs = Vec.with_capacity(lcnt.to_u64())
+                                            for _ in 0..lcnt.to_u64() {
+                                                blongs.push(crimson.proto.read_i64_be(data, mut r)?)
+                                            }
+                                        }
+                                    } else {
+                                        crimson.nbt.skip_payload(data, mut r, t3)?
+                                    }
+                                }
+                                if bpal.len() >= 1u64 {
+                                    biome = bpal[0]
+                                }
+                                if bpal.len() > 1u64 && blongs.len() > 0u64 {
+                                    let bbits = biome_bits_for(bpal.len())
+                                    let per_long = (64u32 / bbits).to_u64()
+                                    let cap = blongs.len() * per_long
+                                    if cap >= 4096u64 {
+                                        // Native MC 26.4.1 4096 per-block biomes!
+                                        let bunp = crimson_server_core.nbt_anvil.paletted_unpack(blongs, 4096u64, bbits)
+                                        sec_biomes = Vec.with_capacity(4096)
+                                        for i in 0u64..4096u64 {
+                                            let pi = bunp[i].to_u64()
+                                            sec_biomes.push((if pi < bpal.len() { bpal[pi] } else { biome }).to_u8())
+                                        }
+                                        // Downsample 4x4x4 quart_biomes for fast wire/query
+                                        sec_qbiomes = Vec.with_capacity(64)
+                                        for qy in 0u64..4u64 {
+                                            for qz in 0u64..4u64 {
+                                                for qx in 0u64..4u64 {
+                                                    let idx = ((qy * 4u64) * 256u64) + ((qz * 4u64) * 16u64) + (qx * 4u64)
+                                                    sec_qbiomes.push(sec_biomes[idx])
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        // Legacy 1.18–1.21 64 per-quart biomes
+                                        let bunp = crimson_server_core.nbt_anvil.paletted_unpack(blongs, 64u64, bbits)
+                                        sec_qbiomes = Vec.with_capacity(64)
+                                        for i in 0u64..64u64 {
+                                            let pi = bunp[i].to_u64()
+                                            sec_qbiomes.push((if pi < bpal.len() { bpal[pi] } else { biome }).to_u8())
+                                        }
+                                    }
+                                }
+                            } else if !has_vanilla_bs && n2 == "Biome" && t2 == crimson.nbt.TAG_INT {
+                                biome = crimson.proto.read_i32_be(data, mut r)?
+                            } else if !has_vanilla_bs && n2 == "NonEmpty" && t2 == crimson.nbt.TAG_SHORT {
+                                non_empty = crimson.proto.read_i16_be(data, mut r)?
+                            } else if !has_vanilla_bs && n2 == "Fluids" && t2 == crimson.nbt.TAG_SHORT {
+                                fluids = crimson.proto.read_i16_be(data, mut r)?
+                            } else if !has_vanilla_bs && n2 == "Uniform" && t2 == crimson.nbt.TAG_INT {
+                                uniform = crimson.proto.read_i32_be(data, mut r)?
+                            } else if !has_vanilla_bs && n2 == "Blocks" && t2 == crimson.nbt.TAG_BYTE_ARRAY {
+                                let blen = crimson.proto.read_i32_be(data, mut r)?
+                                if blen == 8192 && r.pos + 8192 <= data.len() {
+                                    blocks = Vec.with_capacity(4096)
+                                    for i in 0..4096u64 {
+                                        let lo = data[r.pos + i * 2].to_u16()
+                                        let hi = data[r.pos + i * 2 + 1].to_u16() << 8u16
+                                        blocks.push(lo | hi)
+                                    }
+                                    r.pos += 8192
+                                } else {
+                                    if blen < 0 || r.pos + blen.to_u64() > data.len() { fail crimson.proto.DecodeErr.Truncated }
+                                    r.pos += blen.to_u64()
+                                }
+                            } else {
+                                crimson.nbt.skip_payload(data, mut r, t2)?
+                            }
+                        }
+                        let sidx = sy - y_base
+                        if sidx >= 0 && sidx.to_u64() < sections.len() {
+                            let sec = if uniform >= 0 {
+                                crimson.chunk.Section {
+                                    non_empty: non_empty,
+                                    fluids: fluids,
+                                    uniform: uniform,
+                                    blocks: [],
+                                    biome: biome,
+                                    biomes: sec_biomes,
+                                    quart_biomes: sec_qbiomes,
+                                }
+                            } else if blocks.len() == 4096 {
+                                crimson.chunk.Section {
+                                    non_empty: non_empty,
+                                    fluids: fluids,
+                                    uniform: -1,
+                                    blocks: blocks,
+                                    biome: biome,
+                                    biomes: sec_biomes,
+                                    quart_biomes: sec_qbiomes,
+                                }
+                            } else {
+                                crimson.chunk.Section {
+                                    non_empty: 0i16,
+                                    fluids: 0i16,
+                                    uniform: 0,
+                                    blocks: [],
+                                    biome: biome,
+                                    biomes: sec_biomes,
+                                    quart_biomes: sec_qbiomes,
+                                }
+                            }
+                            sections[sidx.to_u64()] = move sec
+                        }
+                    }
+                } else if len > 0 {
+                    for _ in 0..len.to_u64() { crimson.nbt.skip_payload(data, mut r, et)? }
+                }
+            } else {
+                crimson.nbt.skip_payload(data, mut r, tag)?
+            }
+        }
+        if !found_sections { return .None }
+        let hm: Vec<i32> = Vec.with_capacity(256)
+        for _ in 0..256u64 { hm.push(0) }
+        let ch = crimson.chunk.Chunk {
+            cx: cx,
+            cz: cz,
+            sections: sections,
+            surface_hm: hm,
+            has_light: false,
+            light_sky_mask: 0u64,
+            light_block_mask: 0u64,
+            light_sky: [],
+            light_block: [],
+            wire_cache: std.bytes.Bytes.with_capacity(8192),
+            wire_dirty: true,
+            rt_mask: 0xFFFFFFFFu32,
+            disk_dirty: false,
+            decorated: true,
+            wg_hm_ws: [], wg_hm_of: [], wg_hm_mb: [], wg_hm_mbnl: [],
+            has_spawner: false,
+        }
+        crimson.chunk.Chunk.recompute_heightmap(mut ch, tables)
+        crimson.chunk.Chunk.rebuild_wire(mut ch, threshold, mut cs, mut cbuf)
+        .Some(move ch)
+    } catch {
+        _ => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn read_u32_be_at(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24u32)
+        | (d[at + 1].to_u32() << 16u32)
+        | (d[at + 2].to_u32() << 8u32)
+        | d[at + 3].to_u32()
+}
+
+@overflow(wrap)
+priv fn write_u32_be_at(mut v: Vec<u8>, at: u64, val: u32) {
+    v[at] = ((val >> 24u32) & 0xFFu32).to_u8()
+    v[at + 1] = ((val >> 16u32) & 0xFFu32).to_u8()
+    v[at + 2] = ((val >> 8u32) & 0xFFu32).to_u8()
+    v[at + 3] = (val & 0xFFu32).to_u8()
+}
+
+pub fn mca_region_path(world_dir: str, dim: i32, rx: i32, rz: i32) -> str {
+    if dim == -1 || dim == crimson.sim.DIM_THE_NETHER { "$world_dir/dimensions/minecraft/the_nether/region/r.$rx.$rz.mca" }
+    else if dim == 1 || dim == crimson.sim.DIM_THE_END { "$world_dir/dimensions/minecraft/the_end/region/r.$rx.$rz.mca" }
+    else { "$world_dir/dimensions/minecraft/overworld/region/r.$rx.$rz.mca" }
+}
+
+pub fn mca_legacy_region_path(world_dir: str, dim: i32, rx: i32, rz: i32) -> str {
+    if dim == -1 || dim == crimson.sim.DIM_THE_NETHER { "$world_dir/DIM-1/region/r.$rx.$rz.mca" }
+    else if dim == 1 || dim == crimson.sim.DIM_THE_END { "$world_dir/DIM1/region/r.$rx.$rz.mca" }
+    else { "$world_dir/region/r.$rx.$rz.mca" }
+}
+
+/// Saves a single chunk into its official MC 26.4.1 Anvil `.mca` region file (4KB sector format, zlib type 2).
+@overflow(wrap)
+pub fn save_chunk_mca_dim(
+    world_dir: str,
+    dim: i32,
+    c: crimson.chunk.Chunk,
+    lut: crimson.anvil_lut.AnvilLut,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    let ec: Vec<SavedChest> = []
+    let ef: Vec<SavedFurnace> = []
+    let es: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    save_chunk_mca_dim_be(world_dir, dim, c, lut, ec, ef, es, mut cs, mut cbuf)
+}
+
+@overflow(wrap)
+pub fn save_chunk_mca_dim_be(
+    world_dir: str,
+    dim: i32,
+    c: crimson.chunk.Chunk,
+    lut: crimson.anvil_lut.AnvilLut,
+    chests: Vec<SavedChest>,
+    furnaces: Vec<SavedFurnace>,
+    signs: Vec<crimson.anvil_entities.AnvilSavedSign>,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    let rx = crimson.chunk.floor_div(c.cx, 32)
+    let rz = crimson.chunk.floor_div(c.cz, 32)
+    let lx = crimson.chunk.floor_mod(c.cx, 32).to_u64()
+    let lz = crimson.chunk.floor_mod(c.cz, 32).to_u64()
+    let slot = lx + lz * 32u64
+    let rdir = if dim == -1 || dim == crimson.sim.DIM_THE_NETHER { "$world_dir/dimensions/minecraft/the_nether/region" }
+        else if dim == 1 || dim == crimson.sim.DIM_THE_END { "$world_dir/dimensions/minecraft/the_end/region" }
+        else { "$world_dir/dimensions/minecraft/overworld/region" }
+    std.sys.Fs.make_dir_all(rdir) ?? ()
+    let path = mca_region_path(world_dir, dim, rx, rz)
+
+    let nbt = encode_chunk_nbt_be(c, lut, chests, furnaces, signs)
+    cbuf.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(nbt, 4u8, mut cs, mut cbuf)
+
+    // Payload = 4-byte length (1 + comp_len) + 1-byte compression type (2=zlib) + compressed bytes
+    let chunk_rec_len = 5u64 + cbuf.len()
+    let need_sectors = (chunk_rec_len + 4095u64) / 4096u64
+    if need_sectors == 0 || need_sectors > 255 { return false }
+
+    let raw = std.bytes.Bytes.with_capacity(16384)
+    let has_file = try {
+        let _ = std.sys.Fs.read_into(path, mut raw)?
+        raw.len() >= 8192
+    } catch {
+        _ => false,
+    }
+    let file: Vec<u8> = if has_file {
+        let f: Vec<u8> = Vec.with_capacity(raw.len() + need_sectors * 4096)
+        let d = raw.view_of()
+        for i in 0..d.len() { f.push(d[i]) }
+        while (f.len() % 4096u64) != 0u64 { f.push(0u8) }
+        f
+    } else {
+        let f: Vec<u8> = Vec.with_capacity(8192 + need_sectors * 4096)
+        for _ in 0..8192u64 { f.push(0u8) }
+        f
+    }
+
+    let hdr_off = slot * 4u64
+    let old_entry = read_u32_be_at(file, hdr_off)
+    let old_sec = (old_entry >> 8u32).to_u64()
+    let old_cnt = (old_entry & 0xFFu32).to_u64()
+
+    let target_sec = if old_sec >= 2 && old_cnt >= need_sectors && (old_sec + need_sectors) * 4096u64 <= file.len() {
+        old_sec
+    } else {
+        let start_sec = file.len() / 4096u64
+        for _ in 0..(need_sectors * 4096u64) {
+            file.push(0u8)
+        }
+        start_sec
+    }
+
+    let write_off = target_sec * 4096u64
+    let payload_len = (1u64 + cbuf.len()).to_u32()
+    write_u32_be_at(mut file, write_off, payload_len)
+    file[write_off + 4] = 2u8 // zlib
+    for i in 0..cbuf.len() {
+        file[write_off + 5 + i] = cbuf[i]
+    }
+    let pad_start = write_off + 5 + cbuf.len()
+    let pad_end = write_off + need_sectors * 4096u64
+    for i in pad_start..pad_end {
+        file[i] = 0u8
+    }
+
+    let new_entry = ((target_sec.to_u32() & 0x00FF_FFFFu32) << 8u32) | (need_sectors.to_u32() & 0xFFu32)
+    write_u32_be_at(mut file, hdr_off, new_entry)
+    write_u32_be_at(mut file, 4096u64 + hdr_off, 1u32)
+
+    try {
+        std.sys.Fs.write_atomic(path, file.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn save_chunk_mca(
+    world_dir: str,
+    c: crimson.chunk.Chunk,
+    lut: crimson.anvil_lut.AnvilLut,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    save_chunk_mca_dim(world_dir, 0, c, lut, mut cs, mut cbuf)
+}
+
+/// Loads a chunk from its official MC 26.4.1 Anvil `.mca` region file (or legacy fallback).
+@overflow(wrap)
+pub fn load_chunk_mca_dim(
+    world_dir: str,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    tables: crimson.blocks.BlockTables,
+    lut: crimson.anvil_lut.AnvilLut,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+) -> Option<crimson.chunk.Chunk> needs { std.sys.Fs } {
+    let oc: Vec<SavedChest> = []
+    let of: Vec<SavedFurnace> = []
+    let os: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    load_chunk_mca_dim_be(world_dir, dim, cx, cz, tables, lut, threshold, mut cs, mut cbuf, mut isc, mut ibuf, mut oc, mut of, mut os)
+}
+
+@overflow(wrap)
+pub fn load_chunk_mca_dim_be(
+    world_dir: str,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    tables: crimson.blocks.BlockTables,
+    lut: crimson.anvil_lut.AnvilLut,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+    mut out_chests: Vec<SavedChest>,
+    mut out_furnaces: Vec<SavedFurnace>,
+    mut out_signs: Vec<crimson.anvil_entities.AnvilSavedSign>,
+) -> Option<crimson.chunk.Chunk> needs { std.sys.Fs } {
+    let rx = crimson.chunk.floor_div(cx, 32)
+    let rz = crimson.chunk.floor_div(cz, 32)
+    let lx = crimson.chunk.floor_mod(cx, 32).to_u64()
+    let lz = crimson.chunk.floor_mod(cz, 32).to_u64()
+    let slot = lx + lz * 32u64
+    let path1 = mca_region_path(world_dir, dim, rx, rz)
+    let path2 = mca_legacy_region_path(world_dir, dim, rx, rz)
+
+    let raw = std.bytes.Bytes.with_capacity(16384)
+    let ok = try {
+        let _ = std.sys.Fs.read_into(path1, mut raw)?
+        raw.len() >= 8192
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        raw.clear()
+        ok = try {
+            let _ = std.sys.Fs.read_into(path2, mut raw)?
+            raw.len() >= 8192
+        } catch {
+            _ => false,
+        }
+    }
+    if !ok { return .None }
+    let d = raw.view_of()
+    let entry = read_u32_be_at(d, slot * 4u64)
+    let sec_off = (entry >> 8u32).to_u64()
+    let sec_cnt = (entry & 0xFFu32).to_u64()
+    if sec_off < 2 || sec_cnt == 0 { return .None }
+    let byte_off = sec_off * 4096u64
+    if byte_off + 5 > d.len() { return .None }
+    let rec_len = read_u32_be_at(d, byte_off).to_u64()
+    if rec_len < 2 || byte_off + 4 + rec_len > d.len() { return .None }
+    let comp_type = d[byte_off + 4]
+
+    ibuf.clear()
+    if comp_type == 2u8 {
+        let opts = std.compress.deflate.Options {
+            max_out: 4_194_304u64,
+            max_blocks: 200_000u64,
+            size_hint: 32768u64,
+        }
+        let inf_ok = try {
+            let _ = std.compress.deflate.inflate_zlib_with_scratch_into(d[(byte_off + 5)..(byte_off + 4 + rec_len)], opts, mut isc, mut ibuf)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !inf_ok { return .None }
+    } else if comp_type == 1u8 {
+        let slice = d[(byte_off + 5)..(byte_off + 4 + rec_len)]
+        let src: Vec<u8> = Vec.with_capacity(slice.len())
+        for i in 0..slice.len() { src.push(slice[i]) }
+        let dec = crimson_server_core.nbt_anvil.gzip_decompress(src, 4_194_304u64)
+        if dec.len() == 0u64 { return .None }
+        for i in 0..dec.len() { ibuf.push(dec[i]) }
+    } else if comp_type == 3u8 {
+        let slice = d[(byte_off + 5)..(byte_off + 4 + rec_len)]
+        for i in 0..slice.len() { ibuf.push(slice[i]) }
+    } else {
+        return .None
+    }
+    crimson.anvil_entities.parse_chunk_block_entities_nbt(ibuf, lut, mut out_chests, mut out_furnaces, mut out_signs)
+    decode_chunk_nbt(ibuf, cx, cz, tables, lut, threshold, mut cs, mut cbuf)
+}
+
+pub fn load_chunk_mca(
+    world_dir: str,
+    cx: i32,
+    cz: i32,
+    tables: crimson.blocks.BlockTables,
+    lut: crimson.anvil_lut.AnvilLut,
+    threshold: i32,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+) -> Option<crimson.chunk.Chunk> needs { std.sys.Fs } {
+    load_chunk_mca_dim(world_dir, 0, cx, cz, tables, lut, threshold, mut cs, mut cbuf, mut isc, mut ibuf)
+}
+
+// ---- Persistent containers (chests & furnaces) in world/containers/blocks.dat ----
+
+pub struct SavedChest {
+    pub pos_key: i64,
+    pub slots: Vec<crimson.survival.ItemStack>, // 27 slots
+}
+
+@derive(Copy)
+pub struct SavedFurnace {
+    pub pos_key: i64,
+    pub input: crimson.survival.ItemStack,
+    pub fuel: crimson.survival.ItemStack,
+    pub output: crimson.survival.ItemStack,
+    pub burn_time: i16,
+    pub burn_total: i16,
+    pub cook_time: i16,
+    pub kind: u8,
+}
+
+pub fn save_containers(
+    world_dir: str,
+    chests: Vec<SavedChest>,
+    furnaces: Vec<SavedFurnace>,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    crimson.nbt.begin_root(mut b, "")
+    crimson.nbt.begin_list(mut b, "Chests", crimson.nbt.TAG_COMPOUND, chests.len().to_i32())
+    for ci in 0..chests.len() {
+        let ch = chests[ci]
+        crimson.nbt.put_long(mut b, "Pos", ch.pos_key)
+        let ne: i32 = 0
+        for s in 0..ch.slots.len() {
+            if !ch.slots[s].is_empty() { ne += 1 }
+        }
+        crimson.nbt.begin_list(mut b, "Items", crimson.nbt.TAG_COMPOUND, ne)
+        for s in 0..ch.slots.len() {
+            let it = ch.slots[s]
+            if !it.is_empty() {
+                crimson.nbt.put_byte(mut b, "Slot", s.to_i8())
+                crimson.nbt.put_int(mut b, "ItemId", it.item_id)
+                crimson.nbt.put_byte(mut b, "Count", it.count.to_i8())
+                crimson.nbt.end_compound(mut b)
+            }
+        }
+        crimson.nbt.end_compound(mut b)
+    }
+    crimson.nbt.begin_list(mut b, "Furnaces", crimson.nbt.TAG_COMPOUND, furnaces.len().to_i32())
+    for fi in 0..furnaces.len() {
+        let f = furnaces[fi]
+        crimson.nbt.put_long(mut b, "Pos", f.pos_key)
+        crimson.nbt.put_int(mut b, "InId", f.input.item_id)
+        crimson.nbt.put_byte(mut b, "InCnt", f.input.count.to_i8())
+        crimson.nbt.put_int(mut b, "FuelId", f.fuel.item_id)
+        crimson.nbt.put_byte(mut b, "FuelCnt", f.fuel.count.to_i8())
+        crimson.nbt.put_int(mut b, "OutId", f.output.item_id)
+        crimson.nbt.put_byte(mut b, "OutCnt", f.output.count.to_i8())
+        crimson.nbt.put_short(mut b, "Burn", f.burn_time)
+        crimson.nbt.put_short(mut b, "BurnTot", f.burn_total)
+        crimson.nbt.put_short(mut b, "Cook", f.cook_time)
+        crimson.nbt.put_byte(mut b, "Kind", f.kind.to_i8())
+        crimson.nbt.end_compound(mut b)
+    }
+    crimson.nbt.end_compound(mut b)
+    write_zlib_file("$world_dir/containers/blocks.dat", b, mut cs, mut cbuf)
+}
+
+pub fn load_containers(
+    world_dir: str,
+    mut isc: std.compress.deflate.InflateScratch,
+    mut ibuf: Vec<u8>,
+) -> (Vec<SavedChest>, Vec<SavedFurnace>) needs { std.sys.Fs } {
+    let chests: Vec<SavedChest> = []
+    let furnaces: Vec<SavedFurnace> = []
+    if !read_zlib_file("$world_dir/containers/blocks.dat", mut isc, mut ibuf) {
+        return (chests, furnaces)
+    }
+    try {
+        let r = crimson.proto.Reader.new()
+        if !crimson.nbt.read_root_compound(ibuf, mut r)? { return (chests, furnaces) }
+        loop {
+            let (tag, name) = crimson.nbt.read_entry_header(ibuf, mut r)?
+            if tag == crimson.nbt.TAG_END { break }
+            if name == "Chests" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && len > 0 {
+                    for _ in 0..len.to_u64() {
+                        let pk = 0i64
+                        let slots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+                        for _ in 0..27u64 { slots.push(crimson.survival.ItemStack.empty()) }
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "Pos" && t2 == crimson.nbt.TAG_LONG {
+                                pk = crimson.proto.read_i64_be(ibuf, mut r)?
+                            } else if n2 == "Items" && t2 == crimson.nbt.TAG_LIST {
+                                let (e3, l3) = crimson.nbt.read_list_header(ibuf, mut r)?
+                                if e3 == crimson.nbt.TAG_COMPOUND && l3 > 0 {
+                                    for _ in 0..l3.to_u64() {
+                                        let sl = -1
+                                        let iid = 0
+                                        let cnt = 0u8
+                                        loop {
+                                            let (t4, n4) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                                            if t4 == crimson.nbt.TAG_END { break }
+                                            if n4 == "Slot" && t4 == crimson.nbt.TAG_BYTE { sl = crimson.proto.read_u8(ibuf, mut r)?.to_i32() }
+                                            else if n4 == "ItemId" && t4 == crimson.nbt.TAG_INT { iid = crimson.proto.read_i32_be(ibuf, mut r)? }
+                                            else if n4 == "Count" && t4 == crimson.nbt.TAG_BYTE { cnt = crimson.proto.read_u8(ibuf, mut r)? }
+                                            else { crimson.nbt.skip_payload(ibuf, mut r, t4)? }
+                                        }
+                                        if sl >= 0 && sl < 27 && iid > 0 && cnt > 0u8 {
+                                            slots[sl.to_u64()] = crimson.survival.ItemStack.of(iid, cnt)
+                                        }
+                                    }
+                                }
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t2)?
+                            }
+                        }
+                        chests.push(SavedChest { pos_key: pk, slots: slots })
+                    }
+                }
+            } else if name == "Furnaces" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && len > 0 {
+                    for _ in 0..len.to_u64() {
+                        let f = SavedFurnace {
+                            pos_key: 0i64,
+                            input: crimson.survival.ItemStack.empty(),
+                            fuel: crimson.survival.ItemStack.empty(),
+                            output: crimson.survival.ItemStack.empty(),
+                            burn_time: 0i16,
+                            burn_total: 0i16,
+                            cook_time: 0i16,
+                            kind: 0u8,
+                        }
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "Pos" && t2 == crimson.nbt.TAG_LONG { f.pos_key = crimson.proto.read_i64_be(ibuf, mut r)? }
+                            else if n2 == "InId" && t2 == crimson.nbt.TAG_INT { f.input.item_id = crimson.proto.read_i32_be(ibuf, mut r)? }
+                            else if n2 == "InCnt" && t2 == crimson.nbt.TAG_BYTE { f.input.count = crimson.proto.read_u8(ibuf, mut r)? }
+                            else if n2 == "FuelId" && t2 == crimson.nbt.TAG_INT { f.fuel.item_id = crimson.proto.read_i32_be(ibuf, mut r)? }
+                            else if n2 == "FuelCnt" && t2 == crimson.nbt.TAG_BYTE { f.fuel.count = crimson.proto.read_u8(ibuf, mut r)? }
+                            else if n2 == "OutId" && t2 == crimson.nbt.TAG_INT { f.output.item_id = crimson.proto.read_i32_be(ibuf, mut r)? }
+                            else if n2 == "OutCnt" && t2 == crimson.nbt.TAG_BYTE { f.output.count = crimson.proto.read_u8(ibuf, mut r)? }
+                            else if n2 == "Burn" && t2 == crimson.nbt.TAG_SHORT { f.burn_time = crimson.proto.read_i16_be(ibuf, mut r)? }
+                            else if n2 == "BurnTot" && t2 == crimson.nbt.TAG_SHORT { f.burn_total = crimson.proto.read_i16_be(ibuf, mut r)? }
+                            else if n2 == "Cook" && t2 == crimson.nbt.TAG_SHORT { f.cook_time = crimson.proto.read_i16_be(ibuf, mut r)? }
+                            else if n2 == "Kind" && t2 == crimson.nbt.TAG_BYTE { f.kind = crimson.proto.read_u8(ibuf, mut r)? }
+                            else { crimson.nbt.skip_payload(ibuf, mut r, t2)? }
+                        }
+                        furnaces.push(move f)
+                    }
+                }
+            } else {
+                crimson.nbt.skip_payload(ibuf, mut r, tag)?
+            }
+        }
+    } catch {
+        _ => (),
+    }
+    (chests, furnaces)
+}
+
+test "persistence roundtrip MC 26.4.1 Vanilla Anvil level player and mca" {
+    provide { std.sys.Host } {
+    let dir = "test_world_persist"
+    ensure_world_dirs(dir)
+    let cs = std.compress.deflate.CompressScratch.new()
+    let isc = std.compress.deflate.InflateScratch.new()
+    let cbuf: Vec<u8> = []
+    let ibuf: Vec<u8> = []
+    let lut = crimson.anvil_lut.AnvilLut.load("data/anvil_lut.bin")
+
+    // Level roundtrip (MC 26.4.1 level.dat + world_gen_settings.dat + world_clocks.dat + weather.dat)
+    let lvl = LevelData {
+        seed: 99999u64, game_time: 1234i64, day_time: 5678i64,
+        spawn_x: 10, spawn_y: 72, spawn_z: -5,
+        difficulty: 3, raining: true, border_cx: 12.5, border_cz: -8.5, border_size: 500.0,
+    }
+    assert save_level(dir, lvl, mut cs, mut cbuf)
+    let loaded_lvl = load_level(dir, mut isc, mut ibuf)
+    assert loaded_lvl is .Some(_)
+    if loaded_lvl is .Some(l2) {
+        assert l2.seed == 99999u64
+        assert l2.day_time == 5678i64
+        assert l2.spawn_z == -5
+        assert l2.difficulty == 3
+        assert l2.raining
+        assert l2.border_size == 500.0
+    }
+
+    // Player roundtrip (players/data/<uuid-hyphenated>.dat)
+    let slots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(46)
+    for _ in 0..46u64 { slots.push(crimson.survival.ItemStack.empty()) }
+    slots[36] = crimson.survival.ItemStack.of(crimson.survival.ITEM_DIRT, 17u8)
+    slots[9] = crimson.survival.ItemStack.of(crimson.survival.ITEM_OAK_PLANKS, 64u8)
+    let pd = PlayerData {
+        dim: 0,
+        x: 42.25, y: 71.5, z: -19.75,
+        yaw: 90.0f32, pitch: -15.0f32,
+        gamemode: 0, health: 14.5f32, food: 16, saturation: 3.2f32,
+        held_slot: 3u64,
+        xp_level: 14, xp_total: 320, xp_progress: 0.5f32,
+        has_respawn: true, respawn_x: 100, respawn_y: 65, respawn_z: -50,
+        slots: slots,
+    }
+    assert save_player(dir, 0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64, pd, lut, mut cs, mut cbuf)
+    let loaded_pd = load_player(dir, 0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64, lut, mut isc, mut ibuf)
+    assert loaded_pd is .Some(_)
+    if loaded_pd is .Some(p2) {
+        assert p2.x == 42.25
+        assert p2.z == -19.75
+        assert p2.gamemode == 0
+        assert p2.food == 16
+        assert p2.held_slot == 3u64
+        assert p2.xp_level == 14
+        assert p2.xp_total == 320
+        assert p2.has_respawn
+        assert p2.respawn_x == 100
+        assert p2.slots[36].item_id == crimson.survival.ITEM_DIRT
+        assert p2.slots[36].count == 17u8
+        assert p2.slots[9].item_id == crimson.survival.ITEM_OAK_PLANKS
+        assert p2.slots[9].count == 64u8
+    }
+
+    // Native MC 26.4.1 Paletted Anvil .mca chunk roundtrip (default + property states!)
+    let tables = crimson.blocks.BlockTables.load()?
+    let ch = crimson.chunk.Chunk.generate(-2, 3, 12345u64, 256, mut cs, mut cbuf)
+    let _ = crimson.chunk.Chunk.set_block(mut ch, 5, 90, 7, crimson.blocks.GLOWSTONE, tables)
+    // Waterlogged oak slab (non-default block state with properties!)
+    let _ = crimson.chunk.Chunk.set_block(mut ch, 6, 90, 7, 16004u16, tables)
+    assert save_chunk_mca(dir, ch, lut, mut cs, mut cbuf)
+    let loaded_ch = load_chunk_mca(dir, -2, 3, tables, lut, 256, mut cs, mut cbuf, mut isc, mut ibuf)
+    assert loaded_ch is .Some(_)
+    if loaded_ch is .Some(c2) {
+        assert crimson.chunk.Chunk.get_block(c2, 5, 90, 7) == crimson.blocks.GLOWSTONE
+        assert crimson.chunk.Chunk.get_block(c2, 6, 90, 7) == 16004u16
+        assert crimson.chunk.Chunk.get_block(c2, 0, -64, 0) == crimson.blocks.BEDROCK
+    }
+    std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+priv fn roundtrip_nbt_stack(st: crimson.survival.ItemStack) -> bool {
+    let nb = std.bytes.Bytes.with_capacity(512u64)
+    write_item_components_nbt(mut nb, st)
+    let sl = nb.view_of()
+    let r = crimson.proto.Reader.new()
+    let ok = try {
+        let (tt, nn) = crimson.nbt.read_entry_header(sl, mut r)?
+        if tt != crimson.nbt.TAG_COMPOUND || nn != "components" { return false }
+        let rt = crimson.survival.ItemStack.of(st.item_id, st.count)
+        read_item_components_nbt(sl, mut r, mut rt)?
+        crimson.survival.ItemStack.same_meta(st, rt)
+    } catch { _ => false }
+    ok
+}
+
+test "item components 123/123 and 4-entry lists nbt roundtrip" {
+    // Verify EVERY SINGLE ONE of all 123 component IDs (0..=122) round-trips through Vanilla NBT!
+    let passed: i32 = 0
+    for cid in 0..123 {
+        let s = crimson.survival.ItemStack.of(1073, 1u8)
+        if cid == 0 { crimson.survival.ItemStack.set_custom_data(mut s, "k=v") }
+        if cid == 1 { s.max_stack_size = 16u8 }
+        if cid == 2 { s.max_damage = 100 }
+        if cid == 3 { s.damage = 5 }
+        if cid == 4 { s.unbreakable = true }
+        if cid == 5 { s.use_eff_speed_x100 = 80i16; s.use_eff_flags = 3u8 }
+        if cid == 6 { crimson.survival.ItemStack.set_name(mut s, "Hi") }
+        if cid == 7 { s.min_atk_chg_x100 = 50i16 }
+        if cid == 8 { s.damage_type_id = 9i16 }
+        if cid == 9 { crimson.survival.ItemStack.set_item_name(mut s, "Item") }
+        if cid == 10 { crimson.survival.ItemStack.set_item_model(mut s, "minecraft:stick") }
+        if cid == 11 {
+            crimson.survival.ItemStack.add_lore(mut s, "A")
+            crimson.survival.ItemStack.add_lore(mut s, "B")
+            crimson.survival.ItemStack.add_lore(mut s, "C")
+            crimson.survival.ItemStack.add_lore(mut s, "D")
+        }
+        if cid == 12 { s.rarity = 2i8 }
+        if cid == 13 { crimson.survival.ItemStack.add_ench(mut s, 1, 2u8) }
+        if cid == 14 {
+            crimson.survival.ItemStack.add_can_place_on(mut s, 1i16)
+            crimson.survival.ItemStack.add_can_place_on(mut s, 2i16)
+            crimson.survival.ItemStack.add_can_place_on(mut s, 3i16)
+            crimson.survival.ItemStack.add_can_place_on(mut s, 4i16)
+        }
+        if cid == 15 {
+            crimson.survival.ItemStack.add_can_break(mut s, 5i16)
+            crimson.survival.ItemStack.add_can_break(mut s, 6i16)
+            crimson.survival.ItemStack.add_can_break(mut s, 7i16)
+            crimson.survival.ItemStack.add_can_break(mut s, 8i16)
+        }
+        if cid == 16 {
+            crimson.survival.ItemStack.add_attr(mut s, 1i8, 100i16, 0u8, 1u8)
+            crimson.survival.ItemStack.add_attr(mut s, 2i8, 250i16, 1u8, 2u8)
+            crimson.survival.ItemStack.add_attr(mut s, 3i8, -50i16, 0u8, 3u8)
+            crimson.survival.ItemStack.add_attr(mut s, 4i8, 500i16, 2u8, 4u8)
+        }
+        if cid == 17 { s.custom_model_data = 7 }
+        if cid == 18 { s.hide_tooltip = true }
+        if cid == 19 { s.repair_cost = 3 }
+        if cid == 20 { s.creative_slot_lock = true }
+        if cid == 21 { s.glint_override = 1i8 }
+        if cid == 22 { s.intangible_proj = true }
+        if cid == 23 { s.food_nutrition = 4i8; s.food_sat_x10 = 12u8 }
+        if cid == 24 { s.consume_ds = 10u16 }
+        if cid == 25 { s.use_rem_item_id = 1029i16; s.use_rem_cnt = 1u8 }
+        if cid == 26 { s.cooldown_ds = 10u16 }
+        if cid == 27 { s.dmg_resist_id = 3i16 }
+        if cid == 28 { s.tool_speed_x10 = 40u16 }
+        if cid == 29 { s.weapon_dmg = 2u8 }
+        if cid == 30 { s.atk_range_max_x10 = 40i16; s.atk_range_min_x10 = 5u8 }
+        if cid == 31 { s.enchantable = 15u8 }
+        if cid == 32 { s.equip_slot = 5i8 }
+        if cid == 33 { s.repairable_item_id = 100i16 }
+        if cid == 34 { s.glider = true }
+        if cid == 35 { crimson.survival.ItemStack.set_tooltip_style(mut s, "crimson:x") }
+        if cid == 36 { s.death_prot = true }
+        if cid == 37 { s.blocks_atk_delay_ds = 5i16 }
+        if cid == 38 { s.pierce_flags = 0x83u8; s.pierce_sound_id = 7i16; s.pierce_hit_sound_id = 8i16 }
+        if cid == 39 { s.kinetic_delay = 3i16; s.kinetic_cooldown = 12u8; s.kinetic_cond_dur = 40i16 }
+        if cid == 40 { s.atk_anim_type = 2i8; s.atk_anim_dur = 8u8 }
+        if cid == 41 { s.int_anim_type = 1i8; s.int_anim_dur = 4u8 }
+        if cid == 42 { s.extra_trade_cost = 5i16 }
+        if cid == 43 { s.block_transformer_id = 2i16 }
+        if cid == 44 { s.villager_food_nutr = 6i16 }
+        if cid == 45 { crimson.survival.ItemStack.set_dispense_beh(mut s, "minecraft:egg") }
+        if cid == 46 { s.is_stored_ench = true; crimson.survival.ItemStack.add_ench(mut s, 1, 1u8) }
+        if cid == 47 { s.dye_color = 1i8 }
+        if cid == 48 { s.dyed_color = 0x112233 }
+        if cid == 49 { s.map_id = 1 }
+        if cid == 50 { crimson.survival.ItemStack.set_map_dec(mut s, "minecraft:target_x", 10i16, -20i16, 45i16) }
+        if cid == 51 { s.map_post_proc = 0i8 }
+        if cid == 52 { s.charged_item_id = 1032i16 }
+        if cid == 53 { s.bundle_item_id = 1035i16; s.bundle_item_cnt = 3u8 }
+        if cid == 54 {
+            s.potion_id = 1i16
+            crimson.survival.ItemStack.add_potion_effect(mut s, 0i8, 0u8, 100i16)
+            crimson.survival.ItemStack.add_potion_effect(mut s, 1i8, 1u8, 200i16)
+            crimson.survival.ItemStack.add_potion_effect(mut s, 2i8, 2u8, 300i16)
+            crimson.survival.ItemStack.add_potion_effect(mut s, 3i8, 0u8, 400i16)
+        }
+        if cid == 55 { s.pot_dur_scale_x100 = 50i16 }
+        if cid == 56 { s.stew_eff_id = 1i8; s.stew_eff_ticks = 160i16 }
+        if cid == 57 { crimson.survival.ItemStack.set_book_text(mut s, "Page", false) }
+        if cid == 58 { crimson.survival.ItemStack.set_book_text(mut s, "Page", true) }
+        if cid == 59 { s.trim_material = 1u8; s.trim_pattern = 1u8 }
+        if cid == 60 { crimson.survival.ItemStack.set_debug_stick(mut s, "minecraft:oak_log=axis") }
+        if cid == 61 { s.ent_data_type = 1i16 }
+        if cid == 62 { s.bucket_ent_var = 1 }
+        if cid == 63 { s.be_data_type = 1i16 }
+        if cid == 64 { s.instrument_id = 1u8 }
+        if cid == 65 { s.prov_trim_mat = 2u8 }
+        if cid == 66 { s.ominous_amp = 1i8 }
+        if cid == 67 { s.jukebox_song = 1u8 }
+        if cid == 68 { s.prov_banner_pat = 4i16 }
+        if cid == 69 {
+            crimson.survival.ItemStack.add_recipe(mut s, "minecraft:a")
+            crimson.survival.ItemStack.add_recipe(mut s, "minecraft:b")
+            crimson.survival.ItemStack.add_recipe(mut s, "minecraft:c")
+            crimson.survival.ItemStack.add_recipe(mut s, "minecraft:d")
+        }
+        if cid == 70 { s.has_lodestone = true; s.lode_x = 12; s.lode_y = 64i16; s.lode_z = -34 }
+        if cid == 71 { s.fw_exp_shape = 1i8; s.fw_exp_color = 0xFF0000 }
+        if cid == 72 {
+            s.firework_flight = 2u8
+            crimson.survival.ItemStack.add_firework_explosion(mut s, 0i8, 0xFF0000, true, false)
+            crimson.survival.ItemStack.add_firework_explosion(mut s, 1i8, 0x00FF00, false, true)
+            crimson.survival.ItemStack.add_firework_explosion(mut s, 2i8, 0x0000FF, true, true)
+            crimson.survival.ItemStack.add_firework_explosion(mut s, 3i8, 0xFFFF00, false, false)
+        }
+        if cid == 73 { crimson.survival.ItemStack.set_profile(mut s, "Steve") }
+        if cid == 74 { crimson.survival.ItemStack.set_nb_sound(mut s, "minecraft:block.bell.use") }
+        if cid == 75 {
+            crimson.survival.ItemStack.add_banner_pattern(mut s, 1u8, 0u8)
+            crimson.survival.ItemStack.add_banner_pattern(mut s, 2u8, 3u8)
+            crimson.survival.ItemStack.add_banner_pattern(mut s, 4u8, 5u8)
+            crimson.survival.ItemStack.add_banner_pattern(mut s, 6u8, 7u8)
+        }
+        if cid == 76 { s.base_color = 1i8 }
+        if cid == 77 { s.pot_sherds[0] = 1607i16; s.pot_sherds[2] = 1609i16 }
+        if cid == 78 { s.cont_item_id = 1i16; s.cont_item_cnt = 5u8 }
+        if cid == 79 { crimson.survival.ItemStack.set_block_state(mut s, "age=1") }
+        if cid == 80 {
+            crimson.survival.ItemStack.add_bee(mut s, 10i16, 600i16)
+            crimson.survival.ItemStack.add_bee(mut s, 20i16, 650i16)
+            crimson.survival.ItemStack.add_bee(mut s, 30i16, 700i16)
+            crimson.survival.ItemStack.add_bee(mut s, 40i16, 750i16)
+        }
+        if cid == 81 { s.sulfur_item_id = 10i16; s.sulfur_item_cnt = 3u8 }
+        if cid == 82 { crimson.survival.ItemStack.set_lock(mut s, "minecraft:stick") }
+        if cid == 83 { crimson.survival.ItemStack.set_loot_table(mut s, "minecraft:chests/igloo_chest", 42i64) }
+        if cid == 84 { s.break_sound_id = 1i16 }
+        if cid == 85 { s.compost_layers = 3i16 }
+        if cid == 86 { s.cook_fuel_ticks = 800i16; s.cook_fuel_speed_x100 = 200u16 }
+        if cid == 87 { s.brew_fuel_uses = 15i16; s.brew_fuel_speed_x100 = 150u16 }
+        if cid == 88 { s.mob_vis_ent_id = 12i16; s.mob_vis_x100 = 25u8 }
+        if cid >= 89 && cid <= 117 { s.variant_comp_id = cid.to_u8(); s.variant_val = 2u8 }
+        if cid == 118 { s.prov_pottery_pat = 5i16 }
+        if cid == 119 { crimson.survival.ItemStack.set_sign_front(mut s, "Front", 11u8, true) }
+        if cid == 120 { crimson.survival.ItemStack.set_sign_back(mut s, "Back", 14u8, false) }
+        if cid == 121 { s.waxed = true }
+        if cid == 122 { s.cushion_color = 5i8 }
+        assert roundtrip_nbt_stack(s)
+        passed += 1
+    }
+    assert passed == 123
+}
+
+@overflow(wrap)
+pub fn encode_chunk_mca_compressed(
+    c: crimson.chunk.Chunk,
+    lut: crimson.anvil_lut.AnvilLut,
+    mut cs: std.compress.deflate.CompressScratch,
+    mut cbuf: Vec<u8>,
+) -> Vec<u8> {
+    let ec: Vec<SavedChest> = []
+    let ef: Vec<SavedFurnace> = []
+    let es: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    let nbt = encode_chunk_nbt_be(c, lut, ec, ef, es)
+    cbuf.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(nbt, 1u8, mut cs, mut cbuf)
+    let out: Vec<u8> = Vec.with_capacity(cbuf.len())
+    for i in 0u64..cbuf.len() { out.push(cbuf[i]) }
+    out
+}
+
+@overflow(wrap)
+pub fn save_region_batch_mca(
+    world_dir: str,
+    dim: i32,
+    rx: i32,
+    rz: i32,
+    slots: Vec<u64>,
+    payloads: Vec<Vec<u8>>,
+) -> bool needs { std.sys.Fs } {
+    if slots.len() == 0u64 || slots.len() != payloads.len() { return true }
+    let rdir = if dim == -1 || dim == crimson.sim.DIM_THE_NETHER { "$world_dir/dimensions/minecraft/the_nether/region" }
+        else if dim == 1 || dim == crimson.sim.DIM_THE_END { "$world_dir/dimensions/minecraft/the_end/region" }
+        else { "$world_dir/dimensions/minecraft/overworld/region" }
+    std.sys.Fs.make_dir_all(rdir) ?? ()
+    let path = mca_region_path(world_dir, dim, rx, rz)
+
+    let raw = std.bytes.Bytes.with_capacity(16384u64)
+    let has_file = try {
+        let _ = std.sys.Fs.read_into(path, mut raw)?
+        raw.len() >= 8192u64
+    } catch { _ => false }
+
+    let total_extra: u64 = 0u64
+    for pi in 0u64..payloads.len() {
+        let rec_len = 5u64 + payloads[pi].len()
+        total_extra += ((rec_len + 4095u64) / 4096u64) * 4096u64
+    }
+    let file: Vec<u8> = if has_file {
+        let f: Vec<u8> = Vec.with_capacity(raw.len() + total_extra)
+        let d = raw.view_of()
+        for i in 0u64..d.len() { f.push(d[i]) }
+        while (f.len() % 4096u64) != 0u64 { f.push(0u8) }
+        f
+    } else {
+        let f: Vec<u8> = Vec.with_capacity(8192u64 + total_extra)
+        for _ in 0u64..8192u64 { f.push(0u8) }
+        f
+    }
+
+    for pi in 0u64..slots.len() {
+        let slot = slots[pi]
+        let p = payloads[pi]
+        let rec_len = 5u64 + p.len()
+        let need_sectors = (rec_len + 4095u64) / 4096u64
+        if need_sectors == 0u64 || need_sectors > 255u64 || slot >= 1024u64 { continue }
+
+        let hdr_off = slot * 4u64
+        let old_entry = read_u32_be_at(file, hdr_off)
+        let old_sec = (old_entry >> 8u32).to_u64()
+        let old_cnt = (old_entry & 0xFFu32).to_u64()
+
+        let target_sec = if old_sec >= 2u64 && old_cnt >= need_sectors && (old_sec + need_sectors) * 4096u64 <= file.len() {
+            old_sec
+        } else {
+            let start_sec = file.len() / 4096u64
+            for _ in 0u64..(need_sectors * 4096u64) { file.push(0u8) }
+            start_sec
+        }
+        let write_off = target_sec * 4096u64
+        let payload_len = (1u64 + p.len()).to_u32()
+        write_u32_be_at(mut file, write_off, payload_len)
+        file[write_off + 4u64] = 2u8
+        for i in 0u64..p.len() { file[write_off + 5u64 + i] = p[i] }
+        let pad_start = write_off + 5u64 + p.len()
+        let pad_end = write_off + need_sectors * 4096u64
+        for i in pad_start..pad_end { file[i] = 0u8 }
+
+        let new_entry = ((target_sec.to_u32() & 0x00FF_FFFFu32) << 8u32) | (need_sectors.to_u32() & 0xFFu32)
+        write_u32_be_at(mut file, hdr_off, new_entry)
+        write_u32_be_at(mut file, 4096u64 + hdr_off, 1u32)
+    }
+
+    try {
+        std.sys.Fs.write_atomic(path, file.view_of())?
+        true
+    } catch { _ => false }
+}
