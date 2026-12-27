@@ -1,0 +1,8 @@
+Package {
+    name: "hello_blood"
+    version: "1.0.0"
+    ffi: Ffi {
+        symbols: ["cp_*", "crimson_plugin_*"]
+        linux: Link { c_sources: ["csrc/crimson_shim.c"] }
+    }
+}

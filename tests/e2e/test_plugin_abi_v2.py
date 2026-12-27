@@ -42,10 +42,10 @@ async def click(bot, pid, payload, want, block):
     raise AssertionError(f"{want}: the chunk never became readable")
 
 
-async def connect():
+async def connect(name=NAME):
     for _ in range(150):
         try:
-            bot = Bot(NAME)
+            bot = Bot(name)
             await bot.connect(PORT)
             return bot
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -97,18 +97,29 @@ async def run():
 
     for _ in range(3):
         await ask(bot, "crimson plugins reload", "Reloaded 1 plugin(s)")
+    guest = await connect("Guest")
+    for sub in ["unload builder_native", "reload", "load plugins/builder_native.so"]:
+        await ask(guest, f"crimson plugins {sub}", "You do not have permission")
+    await ask(guest, "crimson plugins list", "Plugins (1)")
+    await guest.close()
+    print("[PASS] 7. only operators can load, reload and unload plugins")
+
     await ask(bot, "crimson plugins unload builder_native", "Unloaded plugin")
     await bot.close()
-    print("[PASS] 7. reload and unload")
-    print("\nALL 7/7 PLUGIN ABI V2 CHECKS PASSED")
+    print("[PASS] 8. reload and unload")
+    print("\nALL 8/8 PLUGIN ABI V2 CHECKS PASSED")
+
+
+def prepare():
+    subprocess.run(["cc", "-O2", "-Wall", "-shared", "-fPIC", "-o", os.path.join(WORK, "plugins/builder_native.so"),
+                    os.path.join(REPO, "plugins/samples/builder_native.c")], check=True)
 
 
 async def main():
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(os.path.join(WORK, "plugins"))
     os.symlink(os.path.join(REPO, "data"), os.path.join(WORK, "data"))
-    subprocess.run(["cc", "-O2", "-Wall", "-shared", "-fPIC", "-o", os.path.join(WORK, "plugins/builder_native.so"),
-                    os.path.join(REPO, "plugins/samples/builder_native.c")], check=True)
+    prepare()
     props = os.path.join(WORK, "server.properties")
     with open(props, "w") as f:
         f.write(f"server-port={PORT}\nview-distance=4\nonline-mode=false\nlevel-name={WORK}/world\nlevel-seed=12345\n")

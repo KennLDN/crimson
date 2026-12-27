@@ -1559,7 +1559,9 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
 }
 
 fn handle_crimson_subcmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>, thr: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, PluginBridge } {
-    if parts.len() >= 2 && (parts[1] == "plugins" || parts[1] == "plugin") {
+    if parts.len() >= 3 && (parts[1] == "plugins" || parts[1] == "plugin") && parts[2] != "list" && !is_player_op(s, c) {
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "You do not have permission to manage plugins")
+    } else if parts.len() >= 2 && (parts[1] == "plugins" || parts[1] == "plugin") {
         let pmsg = handle_crimson_plugins_cmd(mut s, mut poll, parts, 2u64)
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, pmsg)
     } else if parts.len() >= 2 && parts[1] == "pregen" {

@@ -32,3 +32,4 @@ logs/
 # Built plugin artifacts
 plugins/*.so
 plugins/crimson-bedrock.toml
+plugins/samples/hello_blood/build/

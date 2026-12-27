@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+//
+// Blood bindings for the Crimson plugin ABI v2. Reusable: copy this file and csrc/crimson_shim.c.
+
+namespace crimson_plugin
+
+pub const EVT_SERVER_START: i32 = 1
+pub const EVT_SERVER_STOP: i32 = 2
+pub const EVT_TICK: i32 = 3
+pub const EVT_PLAYER_JOIN: i32 = 4
+pub const EVT_PLAYER_QUIT: i32 = 5
+pub const EVT_PLAYER_CHAT: i32 = 6
+pub const EVT_BLOCK_BREAK: i32 = 7
+pub const EVT_BLOCK_PLACE: i32 = 8
+pub const EVT_COMMAND: i32 = 9
+pub const EVT_PLAYER_INTERACT: i32 = 10
+
+pub const LEFT_BLOCK: i32 = 1
+pub const RIGHT_BLOCK: i32 = 2
+pub const RIGHT_AIR: i32 = 3
+
+pub const DIM_OVERWORLD: i32 = 0
+pub const DIM_END: i32 = 2
+pub const DIM_NETHER: i32 = 3
+
+pub const ERR_NOT_LOADED: i32 = -1
+pub const ERR_BUSY: i32 = -2
+pub const ERR_ARG: i32 = -3
+pub const ERR_DENIED: i32 = -4
+pub const ERR_PROPERTY: i32 = -5
+pub const CHUNK_READY: i32 = 1
+
+pub const SECTION: u64 = 4096
+pub const KEEP: u16 = 0xFFFF
+
+pub const STATE_AIR: u8 = 1
+pub const STATE_FLUID: u8 = 2
+pub const STATE_SOLID: u8 = 4
+pub const STATE_DEFAULT: u8 = 128
+
+/// The host calls. See crimson_plugin.h for what each one does and returns.
+pub extern service Host {
+    fn bind(table: std.ffi.Ptr<u8>) -> i32 = "cp_bind"
+    fn next_event(mut out: [i32]) -> i32 = "cp_next_event"
+    fn event_text(mut out: [u8]) -> i32 = "cp_event_text"
+    fn event_player(mut out: [u8]) -> i32 = "cp_event_player"
+    fn log(msg: [u8]) = "cp_log"
+    fn broadcast(msg: [u8]) = "cp_broadcast"
+    fn send_message(fd: i32, msg: [u8]) = "cp_send_message"
+    fn set_text(msg: [u8]) = "cp_set_text"
+    fn cancel() = "cp_cancel"
+    fn teleport(fd: i32, x: f64, y: f64, z: f64) = "cp_teleport"
+    fn give_item(fd: i32, item: i32, count: i32) = "cp_give_item"
+    fn register_command(name: [u8]) = "cp_register_command"
+    fn chunk_status(dim: i32, cx: i32, cz: i32) -> i32 = "cp_chunk_status"
+    fn request_chunk(dim: i32, cx: i32, cz: i32) -> i32 = "cp_request_chunk"
+    fn get_block(dim: i32, x: i32, y: i32, z: i32) -> i32 = "cp_get_block"
+    fn get_section(dim: i32, cx: i32, sy: i32, cz: i32, mut out: [u16]) -> i32 = "cp_get_section"
+    fn set_section(dim: i32, cx: i32, sy: i32, cz: i32, states: [u16]) -> i32 = "cp_set_section"
+    fn set_blocks(dim: i32, xyzs: [i32]) -> i32 = "cp_set_blocks"
+    fn get_biomes(dim: i32, cx: i32, sy: i32, cz: i32, mut out: [u16]) -> i32 = "cp_get_biomes"
+    fn set_biomes(dim: i32, cx: i32, sy: i32, cz: i32, biomes: [u16]) -> i32 = "cp_set_biomes"
+    fn get_player(fd: i32, mut pos: [f64], mut info: [i32]) -> i32 = "cp_get_player"
+    fn block_state(name: [u8]) -> i32 = "cp_block_state"
+    fn state_name(state: i32, mut out: [u8]) -> i32 = "cp_state_name"
+    fn state_flags(mut out: [u8]) -> i32 = "cp_state_flags"
+    fn state_names(first: i32, mut out: [u8]) -> i32 = "cp_state_names"
+    fn biome_id(name: [u8]) -> i32 = "cp_biome_id"
+    fn biome_name(id: i32, mut out: [u8]) -> i32 = "cp_biome_name"
+    fn item_id(name: [u8]) -> i32 = "cp_item_id"
+    fn item_name(id: i32, mut out: [u8]) -> i32 = "cp_item_name"
+}
+
+pub struct Event {
+    pub kind: i32 = 0
+    pub fd: i32 = -1
+    pub dim: i32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    pub arg: i32 = 0
+    pub action: i32 = 0
+    pub face: i32 = -1
+    pub text: str = ""
+    pub player: str = ""
+}
+
+pub struct Player {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub dim: i32 = 0
+    pub gamemode: i32 = 0
+    pub held_item: i32 = 0
+    pub held_slot: i32 = 0
+    pub op_level: i32 = 0
+    pub sneaking: bool = false
+}
+
+/// Waits for the next event. `None` means the plugin has to return from crimson_plugin_main.
+pub fn next_event() -> Option<Event> needs { Host } {
+    let v: [i32; 9] = [0i32; 9]
+    if Host.next_event(mut v) < 0 { return .None }
+    let e = Event { kind: v[0], fd: v[1], dim: v[2], x: v[3], y: v[4], z: v[5], arg: v[6], action: v[7], face: v[8] }
+    if e.kind != EVT_TICK {
+        let raw: [u8; 4096] = [0u8; 4096]
+        let n = Host.event_text(mut raw)
+        e.text = std.text.from_utf8_lossy(raw[0..n.to_u64()])
+        let m = Host.event_player(mut raw)
+        e.player = std.text.from_utf8_lossy(raw[0..m.to_u64()])
+    }
+    .Some(e)
+}
+
+/// The player's position, view and state, or the negative host error.
+pub fn get_player(fd: i32) -> Result<Player, i32> needs { Host } {
+    let p: [f64; 5] = [0.0; 5]
+    let i: [i32; 6] = [0i32; 6]
+    let rc = Host.get_player(fd, mut p, mut i)
+    if rc < 0 { return .Err(rc) }
+    .Ok(Player {
+        x: p[0], y: p[1], z: p[2], yaw: p[3], pitch: p[4], dim: i[0], gamemode: i[1],
+        held_item: i[2], held_slot: i[3], op_level: i[4], sneaking: i[5] != 0
+    })
+}
+
+pub fn send(fd: i32, msg: str) needs { Host } {
+    if fd >= 0 { Host.send_message(fd, std.bytes.of_str(msg)) }
+}
+
+pub fn log(msg: str) needs { Host } { Host.log(std.bytes.of_str(msg)) }
+
+pub fn biome_name(id: i32) -> str needs { Host } {
+    let b: [u8; 256] = [0u8; 256]
+    let n = Host.biome_name(id, mut b)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(b[0..n.to_u64()]) }
+}
+
+pub fn item_name(id: i32) -> str needs { Host } {
+    let b: [u8; 256] = [0u8; 256]
+    let n = Host.item_name(id, mut b)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(b[0..n.to_u64()]) }
+}

@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+
+namespace hello
+
+struct State { ticks: u64, broken: Map<str, u64> }
+
+/// Everything the plugin remembers lives in local variables here.
+fn serve() needs { crimson_plugin.Host } {
+    let st = State { ticks: 0, broken: Map.new() }
+    while crimson_plugin.next_event() is .Some(ev) {
+        match ev.kind {
+            crimson_plugin.EVT_SERVER_START => crimson_plugin.Host.register_command(std.bytes.of_str("hello"))
+            crimson_plugin.EVT_TICK => st.ticks += 1
+            crimson_plugin.EVT_PLAYER_JOIN => crimson_plugin.send(ev.fd, "Welcome, ${ev.player}! Try /hello.")
+            crimson_plugin.EVT_BLOCK_BREAK => {
+                let n = st.broken.get_cloned(ev.player) ?? 0
+                st.broken.insert(ev.player.clone(), n + 1)
+            }
+            crimson_plugin.EVT_COMMAND => {
+                if ev.text == "hello" {
+                    crimson_plugin.Host.cancel()
+                    let n = st.broken.get_cloned(ev.player) ?? 0
+                    crimson_plugin.send(ev.fd, "Hello from Blood! You broke $n blocks in ${st.ticks / 20} seconds.")
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@export("crimson_plugin_id")
+pub fn plugin_id() -> std.ffi.CStr { c"hello_blood" }
+
+@export("crimson_plugin_version")
+pub fn plugin_version() -> std.ffi.CStr { c"1.0.0" }
+
+@export("crimson_plugin_main")
+pub fn plugin_main(table: std.ffi.Ptr<u8>) -> i32 {
+    provide { std.sys.Host, crimson_plugin.Host } {
+        if crimson_plugin.Host.bind(table) < 0 { return 1 }
+        serve()
+        0
+    }
+}
