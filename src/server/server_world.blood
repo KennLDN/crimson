@@ -1989,7 +1989,7 @@ fn load_persistent_mobs(mut s: Server, path: str) needs { std.sys.Fs } {
                 eid: eid, dim: dim, uuid_hi: next_rand(mut s), uuid_lo: next_rand(mut s),
                 kind: kind, x: x, y: y, z: z, vx: 0.0, vy: 0.0, vz: 0.0,
                 yaw: 0.0f32, pitch: 0.0f32, health: hp, max_health: crimson.sim.mob_max_health(kind),
-                ai_timer: 0, attack_cd: 0, invuln_ticks: 0, creeper_fuse: 0,
+                ai_timer: 0, attack_cd: 0, invuln_ticks: 0, fire_ticks: 0, creeper_fuse: 0,
                 size: 1, owner_fd: -1, love_ticks: 0, is_baby: baby,
                 boss_phase: 0u8, target_eid: -1,
                 villager_xp: vxp, villager_level: if vlvl < 1 { 1 } else { vlvl },
@@ -2636,6 +2636,8 @@ fn apply_damage(
                 total_epf += crimson.survival.ItemStack.ench_level(ast, crimson_entities.item_tables.ENCH_PROTECTION)
                 if damage_type == crimson.packets.DAMAGE_FALL {
                     total_epf += crimson.survival.ItemStack.ench_level(ast, crimson_entities.item_tables.ENCH_FEATHER_FALLING) * 3
+                } else if damage_type == crimson.packets.DAMAGE_IN_FIRE || damage_type == crimson.packets.DAMAGE_ON_FIRE || damage_type == crimson.packets.DAMAGE_LAVA || damage_type == crimson.packets.DAMAGE_HOT_FLOOR || damage_type == crimson.packets.DAMAGE_CAMPFIRE {
+                    total_epf += crimson.survival.ItemStack.ench_level(ast, crimson_entities.item_tables.ENCH_FIRE_PROTECTION) * 2
                 }
             }
         }
@@ -2650,6 +2652,7 @@ fn apply_damage(
             || damage_type == crimson.packets.DAMAGE_DROWN
             || damage_type == crimson.packets.DAMAGE_STARVE
             || damage_type == crimson.packets.DAMAGE_ON_FIRE
+            || damage_type == crimson.packets.DAMAGE_IN_WALL
             || damage_type == crimson.packets.DAMAGE_MAGIC
         let dv_kind = if damage_type == crimson.packets.DAMAGE_FALL { crimson.deep_vanilla.DMG_FALL } else { crimson.deep_vanilla.DMG_GENERIC }
         if bypass_armor {
@@ -3125,7 +3128,7 @@ fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts:
     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Removed $cleared item(s) from ${c.name}")
 }
 
-fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>) needs { std.sys.Poll, std.sys.Net } {
+fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
     let thr = c.compression_threshold
     let act = parts[1]
     if act == "clear" && parts.len() == 2u64 {
@@ -3151,7 +3154,11 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
                 let amp = if parts.len() >= 6 { parse_i32_simple(parts[5]) } else { 0 }
                 if eff_id >= 0 {
                     let dur = if secs <= 0 { 600 } else { secs * 20 }
-                    conn_give_effect(mut s, mut other, eff_id, dur, amp)
+                    if eff_id == 6 {
+                        apply_instant_damage(mut s, mut poll, mut other, amp)
+                    } else {
+                        conn_give_effect(mut s, mut other, eff_id, dur, amp)
+                    }
                     flush_or_dirty(mut s, mut poll, mut other)
                     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Applied effect ${parts[3]} to ${other.name}")
                 }
@@ -3170,7 +3177,11 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
         let amp = if parts.len() >= 6 { parse_i32_simple(parts[5]) } else { 0 }
         if eff_id >= 0 {
             let dur = if secs <= 0 { 600 } else { secs * 20 }
-            conn_give_effect(mut s, mut c, eff_id, dur, amp)
+            if eff_id == 6 {
+                apply_instant_damage(mut s, mut poll, mut c, amp)
+            } else {
+                conn_give_effect(mut s, mut c, eff_id, dur, amp)
+            }
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Applied effect ${parts[3]} to ${c.name}")
         } else {
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Unknown effect: ${parts[3]}")
@@ -4092,7 +4103,22 @@ fn tick_player_wave13_env(
         }
     }
     if touch_cactus && (s.tick_count % 10i64) == 0i64 {
-        apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_GENERIC, -1, "was pricked to death")
+        apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_CACTUS, -1, "was pricked to death")
+    }
+    // Sweet Berry Bush (age 1..3 = 25128..25130; age 0 = 25127 does NOT deal damage in Vanilla!)
+    if feet_st >= 25128u16 && feet_st <= 25130u16 && c.moved_this_tick && (s.tick_count % 10i64) == 0i64 {
+        apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_SWEET_BERRY_BUSH, -1, "was poked to death by a sweet berry bush")
+    }
+    // Suffocation inside opaque full-collision blocks (1.0 HP / 10 ticks, DAMAGE_IN_WALL)!
+    if (s.tick_count % 10i64) == 0i64 {
+        let eye_y = floor_coord(c.y + if c.is_sneaking { 1.27 } else { 1.62 })
+        let eye_st = world_get_block_dim(s, c.dim, pbx, eye_y, pbz)
+        if eye_st.to_u64() < s.block_meta.states.len() {
+            let ef = s.block_meta.states[eye_st.to_u64()].flags
+            if (ef & crimson_gameplay.block_meta.FLAG_REDSTONE_CONDUCTOR) != 0u8 && (ef & crimson_gameplay.block_meta.FLAG_FULL_COLLISION) != 0u8 {
+                apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_IN_WALL, -1, "suffocated in a wall")
+            }
+        }
     }
     // R120: Stone Pressure Plate (8464=off -> 8463=on) step activation & 20-tick auto-reset!
     if feet_st == 8464u16 || feet_st == 8463u16 {
@@ -4338,3 +4364,132 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
 // ---- Sweep 3: World Simulation (Fluids, Gravity, TNT, Redstone, Mobs, Dims)
 // =========================================================================
 
+
+
+fn mob_is_fire_immune(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_BLAZE
+        || kind == crimson.sim.ENTITY_GHAST
+        || kind == crimson.sim.ENTITY_MAGMA_CUBE
+        || kind == crimson.sim.ENTITY_ZOMBIFIED_PIGLIN
+        || kind == crimson.sim.ENTITY_WITHER_SKELETON
+        || kind == crimson.sim.ENTITY_WITHER
+        || kind == crimson.sim.ENTITY_ENDER_DRAGON
+        || kind == crimson.sim.ENTITY_STRIDER
+}
+
+fn conn_effect_level(c: Conn, eff_id: i32) -> i32 {
+    for i in 0u64..c.eff_ids.len() {
+        if c.eff_ids[i] == eff_id && i < c.eff_amps.len() {
+            return c.eff_amps[i] + 1
+        }
+    }
+    0
+}
+
+fn apply_instant_damage(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, amp: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    let sh = if amp < 0 { 0u32 } else if amp > 4 { 4u32 } else { amp.to_u32() }
+    let dmg = (6 << sh).to_f32()
+    apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_MAGIC, -1, "was killed by magic")
+}
+
+// Exact MC 26.4.1 minecraft:potion registry IDs -> (mob_effect_id, amplifier, duration_ticks)
+fn potion_primary_effect(pid_v: i32) -> (i32, i32, i32) {
+    if pid_v == 4 || pid_v == 5 { return (15, 0, if pid_v == 5 { 9600 } else { 3600 }) }
+    if pid_v == 6 || pid_v == 7 { return (13, 0, if pid_v == 7 { 9600 } else { 3600 }) }
+    if pid_v == 8 || pid_v == 9 || pid_v == 10 { return (7, if pid_v == 10 { 1 } else { 0 }, if pid_v == 9 { 9600 } else if pid_v == 10 { 1800 } else { 3600 }) }
+    if pid_v == 11 || pid_v == 12 { return (11, 0, if pid_v == 12 { 9600 } else { 3600 }) }
+    if pid_v == 13 || pid_v == 14 || pid_v == 15 { return (0, if pid_v == 15 { 1 } else { 0 }, if pid_v == 14 { 9600 } else if pid_v == 15 { 1800 } else { 3600 }) }
+    if pid_v == 16 || pid_v == 17 || pid_v == 18 { return (1, if pid_v == 18 { 3 } else { 0 }, if pid_v == 17 { 4800 } else if pid_v == 18 { 400 } else { 1800 }) }
+    if pid_v == 19 || pid_v == 20 || pid_v == 21 { return (1, if pid_v == 21 { 5 } else { 3 }, if pid_v == 20 { 800 } else { 400 }) }
+    if pid_v == 22 || pid_v == 23 { return (12, 0, if pid_v == 23 { 9600 } else { 3600 }) }
+    if pid_v == 28 || pid_v == 29 || pid_v == 30 { return (18, if pid_v == 30 { 1 } else { 0 }, if pid_v == 29 { 1800 } else if pid_v == 30 { 432 } else { 900 }) }
+    if pid_v == 31 || pid_v == 32 || pid_v == 33 { return (9, if pid_v == 33 { 1 } else { 0 }, if pid_v == 32 { 1800 } else if pid_v == 33 { 450 } else { 900 }) }
+    if pid_v == 34 || pid_v == 35 || pid_v == 36 { return (4, if pid_v == 36 { 1 } else { 0 }, if pid_v == 35 { 9600 } else if pid_v == 36 { 1800 } else { 3600 }) }
+    if pid_v == 37 || pid_v == 38 { return (17, 0, if pid_v == 38 { 4800 } else { 1800 }) }
+    if pid_v == 39 { return (25, 0, 6000) }
+    if pid_v == 40 || pid_v == 41 { return (27, 0, if pid_v == 41 { 4800 } else { 1800 }) }
+    if pid_v == 42 { return (35, 0, 3600) }
+    if pid_v == 43 { return (36, 0, 3600) }
+    if pid_v == 44 { return (37, 0, 3600) }
+    if pid_v == 45 { return (38, 0, 3600) }
+    if pid_v == 46 || pid_v == 47 { return (40, 0, if pid_v == 47 { 9600 } else { 3600 }) }
+    (-1, 0, 0)
+}
+
+fn drink_potion_item(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, hidx: u64, pid_v: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    let thr = c.compression_threshold
+    if pid_v == 24 || pid_v == 25 {
+        conn_give_effect(mut s, mut c, 5, 1, if pid_v == 25 { 1 } else { 0 })
+    } else if pid_v == 26 || pid_v == 27 {
+        apply_instant_damage(mut s, mut poll, mut c, if pid_v == 27 { 1 } else { 0 })
+    } else {
+        let (peff, pamp, pdur) = potion_primary_effect(pid_v)
+        if peff >= 0 {
+            conn_give_effect(mut s, mut c, peff, pdur, pamp)
+        }
+        if pid_v == 19 || pid_v == 20 || pid_v == 21 {
+            let ramp = if pid_v == 21 { 3 } else { 2 }
+            let rdur = if pid_v == 20 { 800 } else { 400 }
+            conn_give_effect(mut s, mut c, 10, rdur, ramp)
+        }
+    }
+    if c.gamemode != 1 {
+        c.inv.slots[hidx] = crimson.survival.ItemStack.of(1294, 1u8)
+        let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+        crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
+    }
+}
+
+fn try_enderman_safe_teleport(mut s: Server, mut m: crimson.sim.MobEntity) -> bool {
+    let min_y = if m.dim == crimson.sim.DIM_OVERWORLD { -60 } else { 4 }
+    for _attempt in 0..16 {
+        let tx = floor_coord(m.x + (rand_unit(mut s) - 0.5) * 32.0)
+        let tz = floor_coord(m.z + (rand_unit(mut s) - 0.5) * 32.0)
+        let start_y = floor_coord(m.y) + 8
+        let ty = start_y
+        while ty >= min_y && ty >= start_y - 24 {
+            let ground = world_get_block_dim(s, m.dim, tx, ty - 1, tz)
+            if s.tables.is_solid(ground) && !(ground >= 89u16 && ground <= 104u16) {
+                let b0 = world_get_block_dim(s, m.dim, tx, ty, tz)
+                let b1 = world_get_block_dim(s, m.dim, tx, ty + 1, tz)
+                let b2 = world_get_block_dim(s, m.dim, tx, ty + 2, tz)
+                let ok0 = !s.tables.is_solid(b0) && !(b0 >= 89u16 && b0 <= 104u16)
+                let ok1 = !s.tables.is_solid(b1) && !(b1 >= 89u16 && b1 <= 104u16)
+                let ok2 = !s.tables.is_solid(b2) && !(b2 >= 89u16 && b2 <= 104u16)
+                if ok0 && ok1 && ok2 {
+                    m.x = tx.to_f64() + 0.5
+                    m.y = ty.to_f64()
+                    m.z = tz.to_f64() + 0.5
+                    return true
+                }
+                break
+            }
+            ty -= 1
+        }
+    }
+    false
+}
+
+fn compute_player_attack_cooldown(s: Server, c: Conn, held_item_id: i32) -> f32 {
+    let atk_speed = 4.0f32
+    if held_item_id > 0 && held_item_id.to_u64() < s.item_tables.items.len() {
+        atk_speed = atk_speed + s.item_tables.items[held_item_id.to_u64()].attack_speed
+    }
+    if atk_speed < 0.1f32 { atk_speed = 0.1f32 }
+    let cd_ticks = 20.0f32 / atk_speed
+    let elapsed = (s.tick_count - c.last_attack_tick).to_f32() + 0.5f32
+    if elapsed <= 0.0f32 { return 0.0f32 }
+    let sc = elapsed / cd_ticks
+    if sc > 1.0f32 { 1.0f32 } else { sc }
+}
+
+fn shield_blocks_from_front(victim_yaw: f32, vx: f64, vz: f64, ax: f64, az: f64) -> bool {
+    let dx = ax - vx
+    let dz = az - vz
+    let d2 = dx * dx + dz * dz
+    if d2 < 0.0001 { return true }
+    let yr = victim_yaw.to_f64() * 0.017453292519943295
+    let look_x = -std.f64.sin(yr)
+    let look_z = std.f64.cos(yr)
+    (look_x * dx + look_z * dz) > 0.0
+}

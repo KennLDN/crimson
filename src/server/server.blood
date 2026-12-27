@@ -190,6 +190,7 @@ pub struct Conn {
     pub exhaustion: f32,
     pub fall_distance: f64,
     pub invuln_ticks: i32,
+    pub last_attack_tick: i64,
     pub regen_ticks: i32,
     pub dead: bool,
     pub has_respawn: bool,
@@ -325,6 +326,7 @@ pub fn Conn.new(fd: i32) -> Conn {
         exhaustion: 0.0f32,
         fall_distance: 0.0,
         invuln_ticks: 0,
+        last_attack_tick: -100i64,
         regen_ticks: 0,
         dead: false,
         has_respawn: false,
@@ -1826,9 +1828,11 @@ fn run_tick(
                     let old_hp = c.health
                     let old_food = c.food
                     let old_sat = c.saturation
+                    let nat_regen = gr_bool(s, "natural_health_regeneration")
                     let fs0 = crimson_entities.combat.FoodState {
                         food: c.food, saturation: c.saturation, exhaustion: c.exhaustion,
-                        tick_timer: c.regen_ticks, hp: c.health,
+                        tick_timer: c.regen_ticks,
+                        hp: if nat_regen { c.health } else { 20.0f32 },
                     }
                     let diff_i = if s.srv_state.difficulty.len() == 0u64 { 2i32 }
                         else if s.srv_state.difficulty[0u64] == 112u8 { 0i32 }
@@ -1840,11 +1844,17 @@ fn run_tick(
                     c.saturation = fs1.saturation
                     c.exhaustion = fs1.exhaustion
                     c.regen_ticks = fs1.tick_timer
-                    if fs1.hp > old_hp {
-                        if gr_bool(s, "natural_health_regeneration") {
-                            c.health = fs1.hp
+                    if nat_regen && fs1.hp > old_hp {
+                        c.health = fs1.hp
+                    } else if !nat_regen && fs1.hp < 20.0f32 {
+                        // Starvation damage still applies when natural_health_regeneration is false!
+                        let s_dmg = 20.0f32 - fs1.hp
+                        let min_starve = if diff_i == 3i32 { 0.0f32 } else if diff_i == 2i32 { 1.0f32 } else { 10.0f32 }
+                        if c.health > min_starve {
+                            let nh = c.health - s_dmg
+                            c.health = if nh < min_starve { min_starve } else { nh }
                         }
-                    } else if fs1.hp < old_hp {
+                    } else if nat_regen && fs1.hp < old_hp {
                         c.health = fs1.hp
                     }
                     if c.health != old_hp || c.food != old_food || c.saturation != old_sat {
@@ -1858,16 +1868,17 @@ fn run_tick(
                         for ei in 0..c.eff_ids.len() {
                             let eid_v = c.eff_ids[ei]
                             let eamp = c.eff_amps[ei]
-                            let edur = c.eff_durs[ei] - 1
+                            let cur_dur = c.eff_durs[ei]
+                            let edur = cur_dur - 1
                             if eid_v == 9 && c.health < 20.0f32 {
                                 let r_iv = if eamp >= 5 { 1 } else { 50 >> eamp }
-                                if (edur % (if r_iv < 1 { 1 } else { r_iv })) == 0 {
+                                if (cur_dur % (if r_iv < 1 { 1 } else { r_iv })) == 0 {
                                     c.health = if c.health + 1.0f32 > 20.0f32 { 20.0f32 } else { c.health + 1.0f32 }
                                     crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
                                 }
                             } else if eid_v == 18 && c.health > 1.0f32 {
                                 let p_iv = if eamp >= 4 { 1 } else { 25 >> eamp }
-                                if (edur % (if p_iv < 1 { 1 } else { p_iv })) == 0 {
+                                if (cur_dur % (if p_iv < 1 { 1 } else { p_iv })) == 0 {
                                     let pdmg = if c.health - 1.0f32 < 1.0f32 { c.health - 1.0f32 } else { 1.0f32 }
                                     if pdmg > 0.0f32 {
                                         apply_damage(mut s, mut poll, mut c, pdmg, crimson.packets.DAMAGE_MAGIC, -1, "was poisoned")
@@ -1875,7 +1886,7 @@ fn run_tick(
                                 }
                             } else if eid_v == 19 {
                                 let w_iv = if eamp >= 5 { 1 } else { 40 >> eamp }
-                                if (edur % (if w_iv < 1 { 1 } else { w_iv })) == 0 {
+                                if (cur_dur % (if w_iv < 1 { 1 } else { w_iv })) == 0 {
                                     apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_MAGIC, -1, "withered away")
                                 }
                             } else if eid_v == 22 {

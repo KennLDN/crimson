@@ -445,6 +445,7 @@ pub struct MobEntity {
     pub ai_timer: i32,
     pub attack_cd: i32,
     pub invuln_ticks: i32,
+    pub fire_ticks: i32,
     pub creeper_fuse: i32,
     pub size: i32,
     pub owner_fd: i32,

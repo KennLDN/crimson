@@ -24,7 +24,7 @@ fn spawn_mob_world(mut s: Server, mut poll: std.sys.Poller, dim: i32, kind: i32,
         vx: 0.0, vy: 0.0, vz: 0.0,
         yaw: 0.0f32, pitch: 0.0f32,
         health: real_hp, max_health: real_hp,
-        ai_timer: 80, attack_cd: 0, invuln_ticks: 0, creeper_fuse: 0,
+        ai_timer: 80, attack_cd: 0, invuln_ticks: 0, fire_ticks: 0, creeper_fuse: 0,
         size: if kind == crimson.sim.ENTITY_SHEEP { 0 } else { init_size }, owner_fd: -1, love_ticks: 0, is_baby: false,
         boss_phase: 0u8, target_eid: -1,
         villager_xp: 0, villager_level: 1, trade_uses: [0, 0, 0, 0, 0, 0, 0], is_charged: false,
@@ -788,15 +788,9 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                 crimson.packets.write_level_event(mut s.bcast, mut s.tx, bthr, 2002, floor_coord(p.st.x), floor_coord(p.st.y), floor_coord(p.st.z), 0x385dc6, false)
                 broadcast_dim(mut s, mut poll, p.dim, s.bcast.view_of(), -1)
                 let pid_v = p.potion_id.to_i32()
-                let peff: i32 = -1; let pamp: i32 = 0; let pdur: i32 = 3600
+                let (peff, pamp, pdur) = potion_primary_effect(pid_v)
                 let is_heal = pid_v == 24 || pid_v == 25
                 let is_harm = pid_v == 26 || pid_v == 27
-                if pid_v == 11 || pid_v == 12 { peff = 11; pdur = if pid_v == 12 { 9600 } else { 3600 } }
-                else if pid_v == 13 || pid_v == 14 || pid_v == 15 { peff = 0; pamp = if pid_v == 15 { 1 } else { 0 }; pdur = if pid_v == 14 { 9600 } else if pid_v == 15 { 1800 } else { 3600 } }
-                else if pid_v == 28 || pid_v == 29 || pid_v == 30 { peff = 9; pamp = if pid_v == 30 { 1 } else { 0 }; pdur = if pid_v == 29 { 1800 } else if pid_v == 30 { 450 } else { 900 } }
-                else if pid_v == 31 || pid_v == 32 || pid_v == 33 { peff = 4; pamp = if pid_v == 33 { 1 } else { 0 }; pdur = if pid_v == 32 { 9600 } else if pid_v == 33 { 1800 } else { 3600 } }
-                else if pid_v == 4 || pid_v == 5 { peff = 15; pdur = if pid_v == 5 { 9600 } else { 3600 } }
-                else if pid_v == 22 || pid_v == 23 { peff = 12; pdur = if pid_v == 23 { 9600 } else { 3600 } }
                 for pi in 0..s.active_fds.len() {
                     let pfd = s.active_fds[pi]
                     let pidx = pfd.to_u64()
@@ -811,7 +805,7 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                                     crimson.packets.write_set_health(mut pc.outbox, mut s.tx, pc.compression_threshold, pc.health, pc.food, pc.saturation)
                                 } else if is_harm {
                                     let amt: f32 = if pid_v == 27 { 12.0f32 } else { 6.0f32 }
-                                    apply_damage(mut s, mut poll, mut pc, amt, crimson.packets.DAMAGE_GENERIC, p.owner_eid, "was killed by magic")
+                                    apply_damage(mut s, mut poll, mut pc, amt, crimson.packets.DAMAGE_MAGIC, p.owner_eid, "was killed by magic")
                                 } else if peff >= 0 {
                                     conn_give_effect(mut s, mut pc, peff, pdur, pamp)
                                 }
@@ -1578,19 +1572,18 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             continue
         }
 
-        // Daylight burning for undead mobs exposed to sky (crimson_mobs.mob_ai.zombie_burns_in_daylight)!
-        if m.dim == crimson.sim.DIM_OVERWORLD && (s.tick_count % 20i64) == 0i64 && !s.srv_state.raining {
-            let tod = s.day_time % 24000i64
-            if tod >= 0i64 && tod < 12000i64 && (m.kind == crimson.sim.ENTITY_ZOMBIE || m.kind == crimson.sim.ENTITY_SKELETON || m.kind == crimson.sim.ENTITY_STRAY || m.kind == crimson.sim.ENTITY_DROWNED || m.kind == crimson.sim.ENTITY_PHANTOM) {
-                let sky_ok = true
-                let mbx = floor_coord(m.x)
-                let mby = floor_coord(m.y) + 2
-                let mbz = floor_coord(m.z)
-                for sy_c in mby..=(mby + 12) {
-                    if s.tables.is_solid(world_get_block_dim(s, m.dim, mbx, sy_c, mbz)) { sky_ok = false; break }
-                }
-                let sun_flags: u8 = (if sky_ok { 5u8 } else { 1u8 })
-                if crimson_mobs.mob_ai.zombie_burns_in_daylight(sun_flags) {
+        // Mob on-fire tick (Fire Aspect / daylight burn / flame arrows)!
+        let m_feet_st = world_get_block_dim(s, m.dim, floor_coord(m.x), floor_coord(m.y), floor_coord(m.z))
+        let m_in_water = m_feet_st >= 89u16 && m_feet_st <= 104u16
+        if m.fire_ticks > 0 {
+            if m_in_water || mob_is_fire_immune(m.kind) {
+                m.fire_ticks = 0
+                s.bcast.clear()
+                crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, thr, m.eid, 0u8, 0u8)
+                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+            } else {
+                m.fire_ticks -= 1
+                if (m.fire_ticks % 20) == 0 {
                     m.health = m.health - 1.0f32
                     s.bcast.clear()
                     crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
@@ -1599,9 +1592,40 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         any_dead = true
                         crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
                         crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
+                    } else {
+                        crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
                     }
                     broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
                     if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
+                }
+                if m.fire_ticks == 0 {
+                    s.bcast.clear()
+                    crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, thr, m.eid, 0u8, 0u8)
+                    broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                }
+            }
+        }
+
+        // Daylight burning for undead mobs exposed to sky (full sky scan, skip in water)!
+        if m.dim == crimson.sim.DIM_OVERWORLD && (s.tick_count % 20i64) == 0i64 && !s.srv_state.raining && !m_in_water {
+            let tod = s.day_time % 24000i64
+            if tod >= 0i64 && tod < 12542i64 && (m.kind == crimson.sim.ENTITY_ZOMBIE || m.kind == crimson.sim.ENTITY_SKELETON || m.kind == crimson.sim.ENTITY_STRAY || m.kind == crimson.sim.ENTITY_DROWNED || m.kind == crimson.sim.ENTITY_PHANTOM) {
+                let sky_ok = true
+                let mbx = floor_coord(m.x)
+                let mby = floor_coord(m.y) + 2
+                let mbz = floor_coord(m.z)
+                let sy_max = if mby + 128 > 319 { 319 } else { mby + 128 }
+                for sy_c in mby..=sy_max {
+                    if s.tables.is_solid(world_get_block_dim(s, m.dim, mbx, sy_c, mbz)) { sky_ok = false; break }
+                }
+                let sun_flags: u8 = (if sky_ok { 5u8 } else { 1u8 })
+                if crimson_mobs.mob_ai.zombie_burns_in_daylight(sun_flags) {
+                    if m.fire_ticks == 0 {
+                        s.bcast.clear()
+                        crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, thr, m.eid, 0u8, 0x01u8)
+                        broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                    }
+                    if m.fire_ticks < 160 { m.fire_ticks = 160 }
                 }
             }
         }
@@ -1643,16 +1667,24 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             }
         }
 
-        // Enderman water teleport-dodge!
-        if m.kind == crimson.sim.ENTITY_ENDERMAN {
-            let e_st = world_get_block_dim(s, m.dim, floor_coord(m.x), floor_coord(m.y), floor_coord(m.z))
-            if e_st >= 89u16 && e_st <= 104u16 {
-                let rdx = (rand_unit(mut s) - 0.5) * 16.0
-                let rdz = (rand_unit(mut s) - 0.5) * 16.0
-                m.x = m.x + rdx
-                m.z = m.z + rdz
-                m.y = m.y + 1.0
+        // Enderman water damage (1.0 HP) + safe teleport-dodge!
+        if m.kind == crimson.sim.ENTITY_ENDERMAN && m_in_water {
+            if (s.tick_count % 10i64) == 0i64 {
+                m.health = m.health - 1.0f32
+                s.bcast.clear()
+                crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
+                if m.health <= 0.0f32 {
+                    m.dead = true
+                    any_dead = true
+                    crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
+                    crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
+                } else {
+                    crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                }
+                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
             }
+            let _ = try_enderman_safe_teleport(mut s, mut m)
         }
 
         // Hostile AI: target nearest survival player within follow_range
