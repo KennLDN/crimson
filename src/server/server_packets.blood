@@ -3558,7 +3558,12 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                 try {
                     let _locale = crimson.proto.read_str(payload, mut r, 64)?
                     let vd = crimson.proto.read_u8(payload, mut r)?.to_i32()
-                    if vd >= 2 && vd <= s.cfg.view_distance { c.view_dist = vd }
+                    let eff_vd = if vd < 2 { 2 } else if vd > s.cfg.view_distance { s.cfg.view_distance } else { vd }
+                    if eff_vd != c.view_dist {
+                        c.view_dist = eff_vd
+                        prune_player_chunks_outside(mut s, mut c, eff_vd)
+                        enqueue_chunks_around(mut s, mut c)
+                    }
                 } catch { _ => () }
             } else if pid == 5 {
                 // SB 5 CHANGE_GAME_MODE (F3+F4 gamemode switcher)

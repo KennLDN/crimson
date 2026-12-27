@@ -2015,7 +2015,7 @@ fn run_tick(
                     }
                     if s.online_play > 1 {
                         let mbuf = std.bytes.Bytes.with_capacity(96)
-                        crimson.packets.write_teleport_entity(mut mbuf, mut s.tx, bthr, c.entity_id, c.x, c.y, c.z, c.yaw, c.pitch, c.on_ground)
+                        crimson.packets.write_entity_position_sync(mut mbuf, mut s.tx, bthr, c.entity_id, c.x, c.y, c.z, 0.0, 0.0, 0.0, c.yaw, c.pitch, c.on_ground)
                         crimson.packets.write_rotate_head(mut mbuf, mut s.tx, bthr, c.entity_id, c.yaw)
                         movers.push(MoverPkt { fd: fd, dim: c.dim, x: c.x, z: c.z, data: move mbuf })
                     }

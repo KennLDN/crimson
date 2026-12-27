@@ -2812,6 +2812,9 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
         } else {
             m.vx = -m.vx * 0.5
             m.vz = -m.vz * 0.5
+            if (m.vx * m.vx + m.vz * m.vz) > 0.0001 {
+                m.yaw = (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32()
+            }
         }
 
         // Flowing fluid current push on mobs (fast-skip 99% dry-land mobs!)
@@ -2842,6 +2845,9 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             m.on_ground = false
         }
 
+        if (m.vx * m.vx + m.vz * m.vz) > 0.0001 && m.invuln_ticks == 0 {
+            m.yaw = (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32()
+        }
         let mob_moved = m.x != m_prev_x || m.y != m_prev_y || m.z != m_prev_z || m.yaw != m_prev_yaw
         if (s.tick_count % 2i64) == 0i64 && mob_any_near && (mob_moved || (s.tick_count % 20i64) == 0i64) {
             let mck32 = dim_cell_key64(m.dim, crimson.chunk.floor_div(floor_coord(m.x), 32), crimson.chunk.floor_div(floor_coord(m.z), 32))
@@ -2856,7 +2862,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 nci
             }
             let off0 = mob_c_bufs[ci].len()
-            crimson.packets.write_teleport_entity(mut mob_c_bufs[ci], mut s.tx, thr, m.eid, m.x, m.y, m.z, m.yaw, m.pitch, m.on_ground)
+            crimson.packets.write_entity_position_sync(mut mob_c_bufs[ci], mut s.tx, thr, m.eid, m.x, m.y, m.z, m.vx, m.vy, m.vz, m.yaw, m.pitch, m.on_ground)
             crimson.packets.write_rotate_head(mut mob_c_bufs[ci], mut s.tx, thr, m.eid, m.yaw)
             let plen = mob_c_bufs[ci].len() - off0
             let ei = mob_e_x.len().to_i64()

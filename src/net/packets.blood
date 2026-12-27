@@ -2369,6 +2369,36 @@ pub fn write_teleport_entity(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i3
     tx.emit(mut out, thr)
 }
 
+pub fn write_entity_position_sync(
+    mut out: std.bytes.Bytes,
+    mut tx: PacketTx,
+    thr: i32,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) {
+    tx.body.clear()
+    crimson.proto.push_varint(mut tx.body, 36)
+    crimson.proto.push_varint(mut tx.body, eid)
+    crimson.proto.push_f64_be(mut tx.body, x)
+    crimson.proto.push_f64_be(mut tx.body, y)
+    crimson.proto.push_f64_be(mut tx.body, z)
+    crimson.proto.push_f64_be(mut tx.body, vx)
+    crimson.proto.push_f64_be(mut tx.body, vy)
+    crimson.proto.push_f64_be(mut tx.body, vz)
+    crimson.proto.push_f32_be(mut tx.body, yaw)
+    crimson.proto.push_f32_be(mut tx.body, pitch)
+    crimson.proto.push_bool(mut tx.body, on_ground)
+    tx.emit(mut out, thr)
+}
+
 // Play CB 37: ClientboundExplodePacket (exact MC 26.4.1 Protocol 779 wire format)
 pub fn write_explode(
     mut out: std.bytes.Bytes,

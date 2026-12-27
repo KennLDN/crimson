@@ -828,11 +828,32 @@ fn mark_chunk_dirty(mut s: Server, mut c: Conn) {
     }
 }
 
+fn prune_player_chunks_outside(mut s: Server, mut c: Conn, rad: i32) {
+    let thr = c.compression_threshold
+    let to_forget: Vec<i64> = []
+    for key in c.sent_chunks.keys_view() {
+        let cx = crimson.chunk.chunk_key_x(key)
+        let cz = crimson.chunk.chunk_key_z(key)
+        let adx = if cx >= c.center_cx { cx - c.center_cx } else { c.center_cx - cx }
+        let adz = if cz >= c.center_cz { cz - c.center_cz } else { c.center_cz - cz }
+        if adx > rad || adz > rad {
+            to_forget.push(key)
+        }
+    }
+    for fi in 0u64..to_forget.len() {
+        let key = to_forget[fi]
+        let _ = c.sent_chunks.remove(key)
+        if c.delivered_chunks.contains(key) {
+            let _ = c.delivered_chunks.remove(key)
+            crimson.packets.write_forget_chunk(mut c.outbox, mut s.tx, thr, crimson.chunk.chunk_key_x(key), crimson.chunk.chunk_key_z(key))
+        }
+    }
+}
+
 fn enqueue_chunks_around(mut s: Server, mut c: Conn) {
     let radius = c.view_dist
-    if c.queue_len == 0u64 {
-        c.queue_head = 0u64
-    }
+    c.queue_head = 0u64
+    c.queue_len = 0u64
     for i in 0..s.spiral_dx.len() {
         let dx = s.spiral_dx[i]
         let dz = s.spiral_dz[i]
@@ -844,6 +865,8 @@ fn enqueue_chunks_around(mut s: Server, mut c: Conn) {
             let key = crimson.chunk.chunk_key(cx, cz)
             if !c.sent_chunks.contains(key) {
                 c.sent_chunks.insert(key)
+            }
+            if !c.delivered_chunks.contains(key) {
                 cq_push(mut c, key)
             }
         }
@@ -1077,7 +1100,7 @@ fn pump_async_chunks(
                 if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD && c.queue_len > 0u64 {
                     let off: u64 = 0u64
                     let picked: u64 = 0u64
-                    while off < c.queue_len && picked < 24u64 {
+                    while off < c.queue_len && picked < 64u64 {
                         let k = cq_peek_at(c, off)
                         off += 1u64
                         if c.sent_chunks.contains(k) && !c.delivered_chunks.contains(k) {
@@ -1126,7 +1149,7 @@ fn pump_async_chunks(
                             } else if !(s.chunks.get_view(tk) is .Some(_)) {
                                 if !try_load_ow_cached(mut s, tcx, tcz, thr) {
                                     all9_ter = false
-                                    if !s.pending_terrain.contains(tk) && s.pending_terrain.len() < 48u64 && submitted_terrain < 32u64 {
+                                    if !s.pending_terrain.contains(tk) && s.pending_terrain.len() < 192u64 && submitted_terrain < 96u64 {
                                         s.pending_terrain.insert(tk)
                                         let _ = std.sync.Channel.send(struct_req_ch, .CheckTerrain { key: tk })
                                         submitted_terrain += 1u64
@@ -1151,7 +1174,7 @@ fn pump_async_chunks(
     // Step B: 100% Off-Thread Stage 2 Decoration (Structures on bg_struct_worker + Features across 6 bg_chunk_workers!)
     let deferred_decor: Vec<i64> = []
     let scanned_dec: u64 = 0u64
-    while s.decor_head < s.decor_queue.len() && scanned_dec < 256u64 && s.decor_inflight < 48u64 {
+    while s.decor_head < s.decor_queue.len() && scanned_dec < 256u64 && s.decor_inflight < 96u64 {
         scanned_dec += 1u64
         let dk = s.decor_queue[s.decor_head]
         s.decor_head += 1u64
@@ -1319,7 +1342,7 @@ fn send_chunk_batch_ready(mut s: Server, mut c: Conn, max_batch: u64) needs { st
     let ready_keys: Vec<i64> = Vec.with_capacity(max_batch)
     let deferred: Vec<i64> = []
     let scanned: u64 = 0u64
-    while c.queue_len > 0u64 && ready_keys.len() < max_batch && scanned < 48u64 {
+    while c.queue_len > 0u64 && ready_keys.len() < max_batch && scanned < 256u64 {
         let key = cq_pop(mut c)
         if !c.sent_chunks.contains(key) || c.delivered_chunks.contains(key) {
             continue // Forgotten or already delivered — O(1) drop!
@@ -1434,12 +1457,12 @@ fn evict_far_ow_chunks(mut s: Server) needs { std.sys.Fs } {
             }
         }
     }
-    let ow_limit: u64 = if s.online_play == 0u64 { 96u64 } else { 320u64 }
+    let ow_limit: u64 = if s.online_play == 0u64 { 96u64 } else { 768u64 + s.online_play * 512u64 }
     if s.chunks.len() <= ow_limit { return }
     let p_cx: Vec<i32> = []
     let p_cz: Vec<i32> = []
     let p_seen: Set<i64> = Set.new()
-    let keep_r = if s.online_play == 0u64 { 3 } else { s.cfg.view_distance + 2 }
+    let keep_r = if s.online_play == 0u64 { 3 } else { s.cfg.view_distance + 3 }
     let cell_sz = if keep_r > 0 { keep_r } else { 1 }
     let p_cell_head: Map<i64, i64> = Map.new()
     let p_cell_next: Vec<i64> = []
@@ -1558,22 +1581,7 @@ fn update_player_chunks(mut s: Server, mut c: Conn, new_cx: i32, new_cz: i32) {
     // Exact MC 26.4.1 ChunkTrackingView.difference & TicketManager update
     let _ = s.tickets.remove_with_radius(crimson.ws_spawn_chunks.TT_PLAYER_LOADING, old_cx, old_cz, rad)
     let _ = s.tickets.add_with_radius(crimson.ws_spawn_chunks.TT_PLAYER_LOADING, new_cx, new_cz, rad)
-    let old_v = crimson.ws_spawn_chunks.ChunkTrackingView { center_x: old_cx, center_z: old_cz, view_distance: rad }
-    let new_v = crimson.ws_spawn_chunks.ChunkTrackingView { center_x: new_cx, center_z: new_cz, view_distance: rad }
-    let diff = crimson.ws_spawn_chunks.chunk_view_difference(old_v, new_v)
-    let ri: u64 = 0u64
-    while ri < diff.removed.len() {
-        let pos = diff.removed[ri]
-        let key = crimson.chunk.chunk_key(pos.cx, pos.cz)
-        if c.sent_chunks.contains(key) {
-            let _ = c.sent_chunks.remove(key)
-        }
-        if c.delivered_chunks.contains(key) {
-            let _ = c.delivered_chunks.remove(key)
-            crimson.packets.write_forget_chunk(mut c.outbox, mut s.tx, thr, pos.cx, pos.cz)
-        }
-        ri += 1u64
-    }
+    prune_player_chunks_outside(mut s, mut c, rad)
     enqueue_chunks_around(mut s, mut c)
 }
 

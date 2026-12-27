@@ -1,0 +1,1 @@
+{"rustc":3343721010226258092,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[8229146378870899420,"build_script_build",false,9687266070313881805]],"local":[{"RerunIfChanged":{"output":"release/build/cpufeatures-d9e333c223f91bb8/output","paths":["build.rs"]}},{"RerunIfEnvChanged":{"var":"RUSTC","val":null}}],"rustflags":[],"config":0,"compile_kind":0}

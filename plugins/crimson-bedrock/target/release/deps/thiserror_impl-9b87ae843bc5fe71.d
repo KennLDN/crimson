@@ -1,0 +1,17 @@
+/home/kenn/projects/crimson/plugins/crimson-bedrock/target/release/deps/thiserror_impl-9b87ae843bc5fe71.d: /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/lib.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/ast.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/attr.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/expand.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/fallback.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/fmt.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/generics.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/prop.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/scan_expr.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/unraw.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/valid.rs
+
+/home/kenn/projects/crimson/plugins/crimson-bedrock/target/release/deps/libthiserror_impl-9b87ae843bc5fe71.so: /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/lib.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/ast.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/attr.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/expand.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/fallback.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/fmt.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/generics.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/prop.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/scan_expr.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/unraw.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/valid.rs
+
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/lib.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/ast.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/attr.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/expand.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/fallback.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/fmt.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/generics.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/prop.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/scan_expr.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/unraw.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-impl-2.0.24/src/valid.rs:
+
+# env-dep:CARGO_PKG_VERSION_PATCH=24

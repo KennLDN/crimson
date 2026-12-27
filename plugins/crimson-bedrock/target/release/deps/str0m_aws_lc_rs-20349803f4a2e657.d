@@ -1,0 +1,11 @@
+/home/kenn/projects/crimson/plugins/crimson-bedrock/target/release/deps/str0m_aws_lc_rs-20349803f4a2e657.d: /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/lib.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/dtls.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/sha1.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/sha256.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/srtp.rs
+
+/home/kenn/projects/crimson/plugins/crimson-bedrock/target/release/deps/libstr0m_aws_lc_rs-20349803f4a2e657.rlib: /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/lib.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/dtls.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/sha1.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/sha256.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/srtp.rs
+
+/home/kenn/projects/crimson/plugins/crimson-bedrock/target/release/deps/libstr0m_aws_lc_rs-20349803f4a2e657.rmeta: /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/lib.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/dtls.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/sha1.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/sha256.rs /home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/srtp.rs
+
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/lib.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/dtls.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/sha1.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/sha256.rs:
+/home/kenn/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/str0m-aws-lc-rs-0.7.0/src/srtp.rs:

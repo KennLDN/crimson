@@ -3317,7 +3317,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
         c.outbox.push_bytes(s.bcast.view_of())
         broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set the time to ${s.day_time}")
-    } else if (cmd == "tp" || cmd == "teleport") && parts.len() >= 4 {
+    } else if (cmd == "tp" || cmd == "teleport") && parts.len() >= 2 {
         handle_tp_peer_or_self(mut s, mut poll, mut c, parts, -1)
     } else if cmd == "summon" && parts.len() >= 2 {
         handle_summon_cmd(mut s, mut poll, mut c, raw_cmd, parts)

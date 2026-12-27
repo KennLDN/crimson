@@ -2768,6 +2768,18 @@ fn sync_other_container_viewers(mut s: Server, mut poll: std.sys.Poller, pk: i64
     }
 }
 
+fn name_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
 fn find_peer_fd_by_name(mut s: Server, target_name: str, skip_fd: i32) -> i32 {
     for fi in 0u64..s.active_fds.len() {
         let fd = s.active_fds[fi]
@@ -2775,7 +2787,7 @@ fn find_peer_fd_by_name(mut s: Server, target_name: str, skip_fd: i32) -> i32 {
         let idx = fd.to_u64()
         let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
         if held is .Some(other) {
-            let matched = other.state == .Play && other.name == target_name
+            let matched = other.state == .Play && name_eq_ci(other.name, target_name)
             let _ = std.Vec.replace(mut s.conns, idx, .Some(move other)) ?? .None
             if matched { return fd }
         }
@@ -2850,7 +2862,90 @@ fn substitute_self_token(parts: Vec<str>, self_name: str) -> str {
 fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>, target_dim_override: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
     let thr = c.compression_threshold
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
-    let has_target = parts.len() >= 5 && (parts[1] == "@s" || parts[1] == "@p" || parts[1] == "@a" || parts[1] == c.name || (!(parts[1].starts_with("~") || parts[1].starts_with("-") || (parts[1].len() > 0u64 && parts[1].byte(0u64) >= 48u8 && parts[1].byte(0u64) <= 57u8))))
+    // Support /tp <destPlayer> and /tp <subjectPlayer> <destPlayer>
+    if parts.len() == 2u64 || parts.len() == 3u64 {
+        let dest_name = if parts.len() == 2u64 { parts[1] } else { parts[2] }
+        let dest_ok = false
+        let dx = 0.0; let dy = 0.0; let dz = 0.0; let ddim = c.dim
+        let dest_label = dest_name.clone()
+        if dest_name == "@s" || name_eq_ci(dest_name, c.name) {
+            dx = c.x; dy = c.y; dz = c.z; ddim = c.dim; dest_label = c.name.clone(); dest_ok = true
+        } else {
+            let dfd = find_peer_fd_by_name(mut s, dest_name, c.fd)
+            if dfd >= 0 {
+                let didx = dfd.to_u64()
+                let dheld = std.Vec.replace(mut s.conns, didx, .None) ?? .None
+                if dheld is .Some(dc) {
+                    dx = dc.x; dy = dc.y; dz = dc.z; ddim = dc.dim; dest_label = dc.name.clone(); dest_ok = true
+                    let _ = std.Vec.replace(mut s.conns, didx, .Some(move dc)) ?? .None
+                }
+            }
+        }
+        if !dest_ok {
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Player not found: $dest_name")
+            return
+        }
+        let eff_dim = if target_dim_override >= 0 { target_dim_override } else { ddim }
+        let subj_is_self = parts.len() == 2u64 || parts[1] == "@s" || parts[1] == "@p" || name_eq_ci(parts[1], c.name)
+        if subj_is_self {
+            if eff_dim != c.dim {
+                switch_dimension_ex(mut s, mut poll, mut c, eff_dim, dx, dy, dz, false)
+            } else {
+                c.x = dx; c.y = dy; c.z = dz; c.fall_distance = 0.0
+                let tid = s.next_teleport_id
+                s.next_teleport_id += 1
+                c.awaiting_teleport_id = tid
+                c.awaiting_tp_ticks = 25
+                let ncx = crimson.chunk.floor_div(c.x.to_i32(), 16)
+                let ncz = crimson.chunk.floor_div(c.z.to_i32(), 16)
+                ensure_chunk_loaded_dim(mut s, c.dim, ncx, ncz)
+                update_player_chunks(mut s, mut c, ncx, ncz)
+                c.awaiting_batch_ack = false
+                send_chunk_batch_ready(mut s, mut c, 9u64)
+                crimson.packets.write_player_position(mut c.outbox, mut s.tx, thr, tid, c.x, c.y, c.z, c.yaw, c.pitch)
+                s.bcast.clear()
+                crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, c.entity_id, c.x, c.y, c.z, c.yaw, c.pitch, true)
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            }
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Teleported to $dest_label")
+            return
+        }
+        let sfd = find_peer_fd_by_name(mut s, parts[1], c.fd)
+        if sfd < 0 {
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Player not found: ${parts[1]}")
+            return
+        }
+        let sidx = sfd.to_u64()
+        let sheld = std.Vec.replace(mut s.conns, sidx, .None) ?? .None
+        if sheld is .Some(other) {
+            if eff_dim != other.dim {
+                switch_dimension_ex(mut s, mut poll, mut other, eff_dim, dx, dy, dz, false)
+            } else {
+                other.x = dx; other.y = dy; other.z = dz; other.fall_distance = 0.0
+                let tid = s.next_teleport_id
+                s.next_teleport_id += 1
+                other.awaiting_teleport_id = tid
+                other.awaiting_tp_ticks = 25
+                let ncx = crimson.chunk.floor_div(other.x.to_i32(), 16)
+                let ncz = crimson.chunk.floor_div(other.z.to_i32(), 16)
+                ensure_chunk_loaded_dim(mut s, other.dim, ncx, ncz)
+                update_player_chunks(mut s, mut other, ncx, ncz)
+                other.awaiting_batch_ack = false
+                send_chunk_batch_ready(mut s, mut other, 9u64)
+                crimson.packets.write_player_position(mut other.outbox, mut s.tx, other.compression_threshold, tid, other.x, other.y, other.z, other.yaw, other.pitch)
+                s.bcast.clear()
+                crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, other.entity_id, other.x, other.y, other.z, other.yaw, other.pitch, true)
+                if c.dim == other.dim { c.outbox.push_bytes(s.bcast.view_of()) }
+                broadcast_dim(mut s, mut poll, other.dim, s.bcast.view_of(), other.fd)
+            }
+            flush_or_dirty(mut s, mut poll, mut other)
+            let onm = other.name.clone()
+            let _ = std.Vec.replace(mut s.conns, sidx, .Some(move other)) ?? .None
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Teleported $onm to $dest_label")
+        }
+        return
+    }
+    let has_target = parts.len() >= 5 && (parts[1] == "@s" || parts[1] == "@p" || parts[1] == "@a" || name_eq_ci(parts[1], c.name) || (!(parts[1].starts_with("~") || parts[1].starts_with("-") || (parts[1].len() > 0u64 && parts[1].byte(0u64) >= 48u8 && parts[1].byte(0u64) <= 57u8))))
     let coord_off: u64 = if has_target { 2u64 } else { 1u64 }
     if parts.len() < coord_off + 3u64 { return }
     let px_s = parts[coord_off]
