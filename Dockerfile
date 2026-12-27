@@ -10,6 +10,7 @@ FROM debian:bookworm-slim AS bedrock-src
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 ARG BEDROCK_PLUGIN_REPO="https://git.kenn.to/kenn/crimson-bedrock.git"
 ARG BEDROCK_PLUGIN_REF="main"
+ARG BEDROCK_PLUGIN_REV="9e1a5d3"
 RUN git clone --depth 1 --branch "${BEDROCK_PLUGIN_REF}" "${BEDROCK_PLUGIN_REPO}" /bedrock-src
 
 # ---- Stage 2: Build-time MC 26.4.1 & Bedrock 26.52 data table compiler ----
