@@ -3560,8 +3560,9 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let vd = crimson.proto.read_u8(payload, mut r)?.to_i32()
                     let eff_vd = if vd < 2 { 2 } else if vd > s.cfg.view_distance { s.cfg.view_distance } else { vd }
                     if eff_vd != c.view_dist {
+                        let old_vd = c.view_dist
                         c.view_dist = eff_vd
-                        prune_player_chunks_outside(mut s, mut c, eff_vd)
+                        prune_player_chunks_square(mut s, mut c, c.center_cx, c.center_cz, old_vd, eff_vd)
                         enqueue_chunks_around(mut s, mut c)
                     }
                 } catch { _ => () }

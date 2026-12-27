@@ -828,24 +828,24 @@ fn mark_chunk_dirty(mut s: Server, mut c: Conn) {
     }
 }
 
-fn prune_player_chunks_outside(mut s: Server, mut c: Conn, rad: i32) {
+fn prune_player_chunks_square(mut s: Server, mut c: Conn, old_cx: i32, old_cz: i32, old_rad: i32, new_rad: i32) {
     let thr = c.compression_threshold
-    let to_forget: Vec<i64> = []
-    for key in c.sent_chunks.keys_view() {
-        let cx = crimson.chunk.chunk_key_x(key)
-        let cz = crimson.chunk.chunk_key_z(key)
+    for dx in (-old_rad)..=old_rad {
+        let cx = old_cx + dx
         let adx = if cx >= c.center_cx { cx - c.center_cx } else { c.center_cx - cx }
-        let adz = if cz >= c.center_cz { cz - c.center_cz } else { c.center_cz - cz }
-        if adx > rad || adz > rad {
-            to_forget.push(key)
-        }
-    }
-    for fi in 0u64..to_forget.len() {
-        let key = to_forget[fi]
-        let _ = c.sent_chunks.remove(key)
-        if c.delivered_chunks.contains(key) {
-            let _ = c.delivered_chunks.remove(key)
-            crimson.packets.write_forget_chunk(mut c.outbox, mut s.tx, thr, crimson.chunk.chunk_key_x(key), crimson.chunk.chunk_key_z(key))
+        for dz in (-old_rad)..=old_rad {
+            let cz = old_cz + dz
+            let adz = if cz >= c.center_cz { cz - c.center_cz } else { c.center_cz - cz }
+            if adx > new_rad || adz > new_rad {
+                let key = crimson.chunk.chunk_key(cx, cz)
+                if c.sent_chunks.contains(key) {
+                    let _ = c.sent_chunks.remove(key)
+                }
+                if c.delivered_chunks.contains(key) {
+                    let _ = c.delivered_chunks.remove(key)
+                    crimson.packets.write_forget_chunk(mut c.outbox, mut s.tx, thr, cx, cz)
+                }
+            }
         }
     }
 }
@@ -1581,7 +1581,7 @@ fn update_player_chunks(mut s: Server, mut c: Conn, new_cx: i32, new_cz: i32) {
     // Exact MC 26.4.1 ChunkTrackingView.difference & TicketManager update
     let _ = s.tickets.remove_with_radius(crimson.ws_spawn_chunks.TT_PLAYER_LOADING, old_cx, old_cz, rad)
     let _ = s.tickets.add_with_radius(crimson.ws_spawn_chunks.TT_PLAYER_LOADING, new_cx, new_cz, rad)
-    prune_player_chunks_outside(mut s, mut c, rad)
+    prune_player_chunks_square(mut s, mut c, old_cx, old_cz, rad, rad)
     enqueue_chunks_around(mut s, mut c)
 }
 
