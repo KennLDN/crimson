@@ -48,6 +48,7 @@ ENV PATH="/root/.blood/bin:${PATH}"
 WORKDIR /build
 COPY workspace.blood package.blood ./
 COPY csrc/ ./csrc/
+COPY plugins/crimson_plugin.h ./plugins/crimson_plugin.h
 COPY pkgs/ ./pkgs/
 COPY src/ ./src/
 COPY --from=mc-data /build/src/worldgen/wg_density_gen.blood ./src/worldgen/wg_density_gen.blood
