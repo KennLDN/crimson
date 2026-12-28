@@ -570,6 +570,18 @@ fn ensure_chunk_loaded_dim(mut s: Server, dim: i32, cx: i32, cz: i32) needs { st
                 return
             }
         }
+        // Pre-load any saved .mca neighbors BEFORE ensure_chunk_full generates a 3x3 neighborhood so saved Nether chunks are never overwritten!
+        for ldx in (-2i32)..=2i32 {
+            for ldz in (-2i32)..=2i32 {
+                let ncx = cx + ldx; let ncz = cz + ldz
+                let nk = crimson.chunk.chunk_key(ncx, ncz)
+                if s.nether_chunks.get_view(nk) is .None {
+                    if load_chunk_mca_into_server(mut s, -1, ncx, ncz, thr) is .Some(nch) {
+                        s.nether_chunks.insert(nk, move nch)
+                    }
+                }
+            }
+        }
         let gen = s.wg_pipe.ensure_chunk_full(
             s.worldgen, 1, cx, cz, mut s.nether_chunks, mut s.gen_buf,
             mut s.light_scratch, thr, mut s.tx.cs, mut s.tx.cbuf,
@@ -587,6 +599,17 @@ fn ensure_chunk_loaded_dim(mut s: Server, dim: i32, cx: i32, cz: i32) needs { st
                 return
             }
         }
+        for ldx in (-2i32)..=2i32 {
+            for ldz in (-2i32)..=2i32 {
+                let ncx = cx + ldx; let ncz = cz + ldz
+                let nk = crimson.chunk.chunk_key(ncx, ncz)
+                if s.end_chunks.get_view(nk) is .None {
+                    if load_chunk_mca_into_server(mut s, 1, ncx, ncz, thr) is .Some(nch) {
+                        s.end_chunks.insert(nk, move nch)
+                    }
+                }
+            }
+        }
         let gen = s.wg_pipe.ensure_chunk_full(
             s.worldgen, 2, cx, cz, mut s.end_chunks, mut s.gen_buf,
             mut s.light_scratch, thr, mut s.tx.cs, mut s.tx.cbuf,
@@ -601,6 +624,17 @@ fn ensure_chunk_loaded_dim(mut s: Server, dim: i32, cx: i32, cz: i32) needs { st
         if loaded is .Some(ch) {
             s.chunks.insert(key, move ch)
             return
+        }
+    }
+    for ldx in (-2i32)..=2i32 {
+        for ldz in (-2i32)..=2i32 {
+            let ncx = cx + ldx; let ncz = cz + ldz
+            let nk = crimson.chunk.chunk_key(ncx, ncz)
+            if s.chunks.get_view(nk) is .None {
+                if load_chunk_mca_into_server(mut s, 0, ncx, ncz, thr) is .Some(nch) {
+                    s.chunks.insert(nk, move nch)
+                }
+            }
         }
     }
     let gen = s.wg_pipe.ensure_chunk_full(
