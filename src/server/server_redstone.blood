@@ -911,6 +911,7 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
 }
 
 fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: i32, ry: i32, rz: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs , std.sys.Stdio } {
+    update_bubble_column(mut s, mut poll, dim, rx, ry, rz)
     // Bounded local 35x11x35 official Vanilla RedstoneWorld centered at (17, 5, 17) (radius 17 > 15-block wire decay)
     let sx = 35i32
     let sy = 11i32
@@ -1078,7 +1079,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
         let dummy_st: u16 = if cst == 0u16 { 1u16 } else { 0u16 }
         w = crimson_gameplay.redstone.set_state_silent(w, cpos, dummy_st)
         w = crimson_gameplay.redstone.set_block(w, s.block_meta, s.redstone_tables, cpos, cst, 3u32)
-        let is_timed_pulse_rs = cst == 8463u16 || (cst >= 25939u16 && cst <= 25953u16) || crimson.sim.is_button(cst)
+        let is_timed_pulse_rs = is_powered_pressure_plate(cst) || (cst >= 25939u16 && cst <= 25953u16) || crimson.sim.is_button(cst)
         if !is_timed_pulse_rs && cst != 0u16 && cst.to_u64() < s.block_meta.states.len() {
             let cbid = s.block_meta.states[cst.to_u64()].block_id
             w = crimson_gameplay.redstone.schedule_tick(w, cpos, cbid, 1i32, 0i32)
@@ -1238,7 +1239,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                             let is_rep_pow = nst >= 9117u16 && nst <= 9180u16 && ((nst - 9117u16) & 1u16) == 0u16
                             let is_cmp_pow = nst >= 13443u16 && nst <= 13458u16 && ((nst - 13443u16) & 1u16) == 0u16
                             let is_tgt_pow = nst >= 25939u16 && nst <= 25953u16
-                            let is_pp_pow = nst == 8463u16 || nst == 8529u16 || nst == 8541u16 || nst == 8543u16 || nst == 26929u16
+                            let is_pp_pow = is_powered_pressure_plate(nst)
                             if crimson.sim.is_redstone_power_source(nst) || is_obs_pow || is_rep_pow || is_cmp_pow || is_tgt_pow || is_pp_pow || (crimson.sim.is_redstone_wire(nst) && (((nst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16) || (crimson.sim.is_button(nst) && crimson.sim.is_button_powered(nst)) || (crimson.sim.is_lever(nst) && crimson.sim.is_lever_powered(nst)) {
                                 p_pow = true; break
                             }

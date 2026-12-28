@@ -226,6 +226,9 @@ pub struct Conn {
     pub xp_progress: f32,
     pub air_supply: i32,
     pub fire_ticks: i32,
+    pub freeze_ticks: i32,
+    pub last_sent_freeze: i32,
+    pub portal_ticks: i32,
     pub riding_eid: i32,
     pub eff_ids: Vec<i32>,
     pub eff_amps: Vec<i32>,
@@ -373,6 +376,9 @@ pub fn Conn.new(fd: i32) -> Conn {
         xp_progress: 0.0f32,
         air_supply: 300,
         fire_ticks: 0,
+        freeze_ticks: 0,
+        last_sent_freeze: 0,
+        portal_ticks: 0,
         riding_eid: -1,
         eff_ids: [],
         eff_amps: [],
@@ -1892,7 +1898,7 @@ fn run_tick(
                             } else if eid_v == 19 {
                                 let w_iv = if eamp >= 5 { 1 } else { 40 >> eamp }
                                 if (cur_dur % (if w_iv < 1 { 1 } else { w_iv })) == 0 {
-                                    apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_MAGIC, -1, "withered away")
+                                    apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_WITHER, -1, "withered away")
                                 }
                             } else if eid_v == 22 {
                                 let add_f = eamp + 1
@@ -2005,7 +2011,9 @@ fn run_tick(
                     let feet_water = feet_st >= 89u16 && feet_st <= 104u16
                     let in_lava = (feet_st >= 105u16 && feet_st <= 120u16) || (head_st >= 105u16 && head_st <= 120u16)
                     let fire_bid_env = s.ff_tables.states[s.ff_tables.fire_ids[0u64].to_u64()].block_id
-                    let in_fire = feet_st.to_u64() < s.block_meta.states.len() && s.block_meta.states[feet_st.to_u64()].block_id == fire_bid_env
+                    let in_soul_fire = feet_st == 5443u16 || head_st == 5443u16
+                    let in_fire = in_soul_fire || (feet_st.to_u64() < s.block_meta.states.len() && s.block_meta.states[feet_st.to_u64()].block_id == fire_bid_env)
+                    let in_bubble = head_st == 19480u16 || head_st == 19481u16
                     let below_env = world_get_block_dim(s, c.dim, pbx, floor_coord(c.y - 0.05), pbz)
                     let on_magma = below_env == 17655u16 && c.on_ground && !c.is_sneaking && crimson.survival.ItemStack.ench_level(c.inv.slots[8], 14) == 0
                     let in_lit_campfire = (feet_st >= 25063u16 && feet_st <= 25094u16 && ((feet_st - 25063u16) % 8u16) < 4u16)
@@ -2015,6 +2023,7 @@ fn run_tick(
                     if feet_water || in_water { c.fire_ticks = 0 }
                     tick_player_wave13_env(mut s, mut poll, mut c, pbx, pby, pbz, feet_st, below_env)
                     let fire_gr = gr_bool(s, "fire_damage")
+                    let fp_max = conn_fire_prot_max(c)
                     if on_magma && !conn_has_effect(c, 11) && fire_gr && (s.tick_count % 10i64) == 0i64 {
                         apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_HOT_FLOOR, -1, "discovered the floor was lava")
                     }
@@ -2023,14 +2032,18 @@ fn run_tick(
                         apply_damage(mut s, mut poll, mut c, cf_dmg, crimson.packets.DAMAGE_CAMPFIRE, -1, "went up in flames")
                     }
                     if in_lava && !conn_has_effect(c, 11) {
-                        c.fire_ticks = 300
+                        let lava_ft = 300 - ((300 * 15 * fp_max) / 100)
+                        c.fire_ticks = if lava_ft > 1 { lava_ft } else { 1 }
                         if fire_gr && (s.tick_count % 10i64) == 0i64 {
                             apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_LAVA, -1, "tried to swim in lava")
                         }
                     } else if in_fire && !conn_has_effect(c, 11) {
-                        if c.fire_ticks < 160 { c.fire_ticks = 160 }
+                        let fire_ft = 160 - ((160 * 15 * fp_max) / 100)
+                        let tgt_ft = if fire_ft > 1 { fire_ft } else { 1 }
+                        if c.fire_ticks < tgt_ft { c.fire_ticks = tgt_ft }
                         if fire_gr && (s.tick_count % 10i64) == 0i64 {
-                            apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_IN_FIRE, -1, "went up in flames")
+                            let f_dmg = if in_soul_fire { 2.0f32 } else { 1.0f32 }
+                            apply_damage(mut s, mut poll, mut c, f_dmg, crimson.packets.DAMAGE_IN_FIRE, -1, "went up in flames")
                         }
                     } else if c.fire_ticks > 0 {
                         c.fire_ticks -= 1
@@ -2038,7 +2051,8 @@ fn run_tick(
                             apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_ON_FIRE, -1, "burned to death")
                         }
                     }
-                    if in_water && !conn_has_effect(c, 12) {
+                    // Drowning: Bubble Columns (19480..19481), Water Breathing (12), Conduit Power (28) protect!
+                    if in_water && !in_bubble && !conn_has_effect(c, 12) && !conn_has_effect(c, 28) {
                         let resp_lvl = crimson.survival.ItemStack.ench_level(c.inv.slots[5], 31)
                         if resp_lvl == 0 || (s.tick_count % (resp_lvl + 1).to_i64()) == 0i64 {
                             c.air_supply -= 1
@@ -2053,6 +2067,8 @@ fn run_tick(
                         c.air_supply = if c.air_supply + 4 > 300 { 300 } else { c.air_supply + 4 }
                     }
                 }
+                // All-gamemode environment: pressure plates, void damage (incl. Creative), Nether portal delay!
+                tick_player_all_gm_env(mut s, mut poll, mut c)
                 // Sync player shared flags (on_fire/sneak/sprint/invis/glowing/glide) and air bubbles in ALL gamemodes!
                 if !c.dead {
                     let cur_eflags: u8 = (if c.fire_ticks > 0 { 0x01u8 } else { 0u8 })
@@ -2073,8 +2089,9 @@ fn run_tick(
                     }
                 }
                 c.ticks_since_rest += 1i64
-                if (s.tick_count % 40i64) == 0i64 && (c.gamemode == 0 || c.gamemode == 2) && !c.dead {
-                    if crimson.mob_brain.phantom_eligible(c.ticks_since_rest, s.day_time, s.srv_state.thundering, c.dim, c.y, true) {
+                if (s.tick_count % 40i64) == 0i64 && (c.gamemode == 0 || c.gamemode == 2) && !c.dead && gr_bool(s, "spawn_phantoms") && gr_bool(s, "spawn_mobs") {
+                    let sky_ok = has_sky_access(s, c.dim, floor_coord(c.x), floor_coord(c.y) + 2, floor_coord(c.z))
+                    if crimson.mob_brain.phantom_eligible(c.ticks_since_rest, s.day_time, s.srv_state.thundering, c.dim, c.y, sky_ok) {
                         let ph_near = false
                         for mi in 0..s.mobs.len() {
                             let pm = s.mobs[mi]

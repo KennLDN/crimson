@@ -2587,7 +2587,10 @@ fn apply_damage(
     cause_eid: i32,
     death_reason: str,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
-    if c.dead || c.gamemode == 1 || c.gamemode == 3 || amount <= 0.0f32 {
+    if c.dead || amount <= 0.0f32 {
+        return
+    }
+    if (c.gamemode == 1 || c.gamemode == 3) && damage_type != crimson.packets.DAMAGE_OUT_OF_WORLD {
         return
     }
     if c.invuln_ticks > 0 && damage_type != crimson.packets.DAMAGE_OUT_OF_WORLD {
@@ -2658,6 +2661,8 @@ fn apply_damage(
             || damage_type == crimson.packets.DAMAGE_ON_FIRE
             || damage_type == crimson.packets.DAMAGE_IN_WALL
             || damage_type == crimson.packets.DAMAGE_MAGIC
+            || damage_type == crimson.packets.DAMAGE_FREEZE
+            || damage_type == crimson.packets.DAMAGE_WITHER
         let dv_kind = if damage_type == crimson.packets.DAMAGE_FALL { crimson.deep_vanilla.DMG_FALL } else { crimson.deep_vanilla.DMG_GENERIC }
         if bypass_armor {
             if total_epf > 0 || res_lvl > 0 {
@@ -4152,32 +4157,7 @@ fn tick_player_wave13_env(
             }
         }
     }
-    // R120: Stone Pressure Plate (8464=off -> 8463=on) step activation & 20-tick auto-reset!
-    if feet_st == 8464u16 || feet_st == 8463u16 {
-        if feet_st == 8464u16 {
-            let _ = world_set_block_dim(mut s, c.dim, pbx, pby, pbz, 8463u16)
-            s.bcast.clear()
-            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, pbx, pby, pbz, 8463u16)
-            c.outbox.push_bytes(s.bcast.view_of())
-            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
-            process_redstone_tick(mut s, mut poll, c.dim, pbx, pby, pbz)
-        }
-        let refreshed = false
-        for ti in 0u64..s.timed_resets.len() {
-            let tr = s.timed_resets[ti]
-            if tr.dim == c.dim && tr.x == pbx && tr.y == pby && tr.z == pbz && tr.orig_state == 8464u16 {
-                tr.reset_tick = s.tick_count + 20i64
-                s.timed_resets[ti] = tr
-                refreshed = true
-                break
-            }
-        }
-        if !refreshed {
-            s.timed_resets.push(TimedResetRec {
-                dim: c.dim, x: pbx, y: pby, z: pbz, reset_tick: s.tick_count + 20i64, orig_state: 8464u16,
-            })
-        }
-    }
+    // All 17 pressure plate types handled in tick_player_all_gm_env (Survival, Creative & Adventure)
     // R117: Continuous Archaeology Brush tick (advances dusted every 10 ticks while brushing)!
     if c.brushing_active {
         let hslot_b = 36 + c.held_slot
@@ -4469,6 +4449,9 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
     c.eat_ticks = 0
     c.fall_distance = 0.0
     c.fire_ticks = 0
+    c.freeze_ticks = 0
+    c.last_sent_freeze = 0
+    c.portal_ticks = 0
     c.air_supply = 300
     c.is_gliding = false
     c.is_blocking = false
@@ -4532,6 +4515,7 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
     let r_dname = crimson.sim.dim_name_of(target_dim)
     crimson.packets.write_respawn_dim(mut c.outbox, mut s.tx, thr, target_dim, r_dname, c.gamemode, 0u8)
     crimson.packets.write_entity_float_meta(mut c.outbox, mut s.tx, thr, c.entity_id, 17u8, 0.0f32)
+    crimson.packets.write_entity_varint_meta(mut c.outbox, mut s.tx, thr, c.entity_id, 7u8, 0)
     crimson.packets.write_change_difficulty(mut c.outbox, mut s.tx, thr, difficulty_id_of(s.srv_state.difficulty))
     let flags: u8 = if c.gamemode == 1 { 0x0Du8 } else if c.gamemode == 3 { 0x07u8 } else { 0x00u8 }
     crimson.packets.write_player_abilities(mut c.outbox, mut s.tx, thr, flags, 0.05f32, 0.1f32)
@@ -4708,4 +4692,198 @@ fn shield_blocks_from_front(victim_yaw: f32, vx: f64, vz: f64, ax: f64, az: f64)
     let look_x = -std.f64.sin(yr)
     let look_z = std.f64.cos(yr)
     (look_x * dx + look_z * dz) > 0.0
+}
+
+
+fn is_powered_pressure_plate(st: u16) -> bool {
+    if st == 8463u16 || st == 26929u16 || st == 25232u16 || st == 25234u16 { return true }
+    if st >= 8529u16 && st <= 8550u16 && ((st - 8529u16) & 1u16) == 0u16 { return true }
+    if st >= 13412u16 && st <= 13426u16 { return true }
+    if st >= 13428u16 && st <= 13442u16 { return true }
+    false
+}
+
+fn pressure_plate_pair(st: u16) -> (u16, u16, i64) {
+    // Returns (on_state, off_state, reset_ticks); off_state == 0 means not a pressure plate
+    if st == 8463u16 || st == 8464u16 { return (8463u16, 8464u16, 20i64) }
+    if st == 26929u16 || st == 26930u16 { return (26929u16, 26930u16, 20i64) }
+    if st == 25232u16 || st == 25233u16 { return (25232u16, 25233u16, 20i64) }
+    if st == 25234u16 || st == 25235u16 { return (25234u16, 25235u16, 20i64) }
+    if st >= 8529u16 && st <= 8550u16 {
+        let base = st - ((st - 8529u16) & 1u16)
+        return (base, base + 1u16, 20i64)
+    }
+    if st >= 13411u16 && st <= 13426u16 { return (13412u16, 13411u16, 10i64) }
+    if st >= 13427u16 && st <= 13442u16 { return (13428u16, 13427u16, 10i64) }
+    (0u16, 0u16, 0i64)
+}
+
+fn has_sky_access(s: Server, dim: i32, x: i32, start_y: i32, z: i32) -> bool {
+    let max_y = if dim == crimson.sim.DIM_OVERWORLD { 319 } else { 255 }
+    let y = start_y
+    while y <= max_y {
+        let st = world_get_block_dim(s, dim, x, y, z)
+        if st != 0u16 && !s.tables.is_air(st) {
+            if st.to_u64() < s.block_meta.states.len() {
+                let fl = s.block_meta.states[st.to_u64()].flags
+                if (fl & crimson_gameplay.block_meta.FLAG_FULL_COLLISION) != 0u8
+                    || (fl & crimson_gameplay.block_meta.FLAG_REDSTONE_CONDUCTOR) != 0u8 {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        y += 1
+    }
+    true
+}
+
+fn conn_fire_prot_max(c: Conn) -> i32 {
+    let best = 0
+    for ai in 5u64..=8u64 {
+        let lvl = crimson.survival.ItemStack.ench_level(c.inv.slots[ai], 11)
+        if lvl > best { best = lvl }
+    }
+    best
+}
+
+fn conn_has_leather_armor(c: Conn) -> bool {
+    for ai in 5u64..=8u64 {
+        let id = c.inv.slots[ai].item_id
+        if id >= 1091 && id <= 1094 { return true }
+    }
+    false
+}
+
+fn tick_player_all_gm_env(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if c.dead { return }
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let pbx = floor_coord(c.x)
+    let pby = floor_coord(c.y)
+    let pbz = floor_coord(c.z)
+    let feet_st = world_get_block_dim(s, c.dim, pbx, pby, pbz)
+
+    let head_st_env = world_get_block_dim(s, c.dim, pbx, pby + 1, pbz)
+    // 1. Creative / Spectator clear fire immediately; Powder Snow ticksFrozen matches Vanilla (accumulates in Surv/Adv/Cre, thaws -2/t outside or with leather!)
+    if c.gamemode == 1 || c.gamemode == 3 {
+        if c.fire_ticks > 0 { c.fire_ticks = 0 }
+    }
+    let in_powder_e = feet_st == 32595u16 || head_st_env == 32595u16
+    let in_lava_e = (feet_st >= 105u16 && feet_st <= 120u16) || (head_st_env >= 105u16 && head_st_env <= 120u16)
+    if c.gamemode == 3 || c.fire_ticks > 0 || in_lava_e {
+        c.freeze_ticks = 0
+    } else if in_powder_e && !conn_has_leather_armor(c) {
+        if c.freeze_ticks < 140 { c.freeze_ticks += 1 }
+        if (c.gamemode == 0 || c.gamemode == 2) && c.freeze_ticks >= 140 && (s.tick_count % 40i64) == 0i64 && gr_bool(s, "freeze_damage") {
+            apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_FREEZE, -1, "froze to death")
+            if c.dead { return }
+        }
+    } else if c.freeze_ticks > 0 {
+        c.freeze_ticks = if c.freeze_ticks > 2 { c.freeze_ticks - 2 } else { 0 }
+    }
+    if c.freeze_ticks != c.last_sent_freeze {
+        crimson.packets.write_entity_varint_meta(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, 7u8, c.freeze_ticks)
+        c.last_sent_freeze = c.freeze_ticks
+    }
+
+    // 2. ALL 17 Pressure Plates (Survival, Creative & Adventure; NOT Spectator!)
+    if c.gamemode != 3 {
+        let (on_st, off_st, r_ticks) = pressure_plate_pair(feet_st)
+        if off_st != 0u16 {
+            if feet_st == off_st {
+                let _ = world_set_block_dim(mut s, c.dim, pbx, pby, pbz, on_st)
+                s.bcast.clear()
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, pbx, pby, pbz, on_st)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                process_redstone_tick(mut s, mut poll, c.dim, pbx, pby, pbz)
+            }
+            let refreshed = false
+            for ti in 0u64..s.timed_resets.len() {
+                let tr = s.timed_resets[ti]
+                if tr.dim == c.dim && tr.x == pbx && tr.y == pby && tr.z == pbz && tr.orig_state == off_st {
+                    tr.reset_tick = s.tick_count + r_ticks
+                    s.timed_resets[ti] = tr
+                    refreshed = true
+                    break
+                }
+            }
+            if !refreshed {
+                s.timed_resets.push(TimedResetRec {
+                    dim: c.dim, x: pbx, y: pby, z: pbz, reset_tick: s.tick_count + r_ticks, orig_state: off_st,
+                })
+            }
+        }
+    }
+
+    // 3. Void damage below min_y - 64 (kills Survival, Adventure AND Creative; 4 HP / 10t!)
+    if c.gamemode != 3 {
+        let void_y = if c.dim == crimson.sim.DIM_OVERWORLD { -128.0 } else { -64.0 }
+        if c.y < void_y && (s.tick_count % 10i64) == 0i64 {
+            apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
+            if c.dead { return }
+        }
+    }
+
+    // 4. Nether Portal delay (exact Vanilla: 80t Survival / 1t Creative via gamerules!)
+    let head_st = world_get_block_dim(s, c.dim, pbx, pby + 1, pbz)
+    let in_np = crimson.sim.is_nether_portal(feet_st) || crimson.sim.is_nether_portal(head_st)
+    if c.portal_cd == 0 && in_np {
+        let np_delay = if c.gamemode == 1 {
+            gr_int(s, "players_nether_portal_creative_delay", 1)
+        } else {
+            gr_int(s, "players_nether_portal_default_delay", 80)
+        }
+        c.portal_ticks += 1
+        if c.portal_ticks >= np_delay {
+            c.portal_ticks = 0
+            if c.dim == crimson.sim.DIM_OVERWORLD {
+                switch_dimension(mut s, mut poll, mut c, crimson.sim.DIM_THE_NETHER, c.x / 8.0, 64.0, c.z / 8.0)
+            } else if c.dim == crimson.sim.DIM_THE_NETHER {
+                let ox = c.x * 8.0
+                let oz = c.z * 8.0
+                let oy = (surface_y_at(mut s, floor_coord(ox), floor_coord(oz)) + 1).to_f64()
+                switch_dimension(mut s, mut poll, mut c, crimson.sim.DIM_OVERWORLD, ox, oy, oz)
+            }
+        }
+    } else if !in_np {
+        c.portal_ticks = 0
+    }
+}
+
+
+fn update_bubble_column(mut s: Server, mut poll: std.sys.Poller, dim: i32, wx: i32, wy: i32, wz: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let st0 = world_get_block_dim(s, dim, wx, wy, wz)
+    let st_up = world_get_block_dim(s, dim, wx, wy + 1, wz)
+    let st_dn = world_get_block_dim(s, dim, wx, wy - 1, wz)
+    let rel = st0 == 89u16 || st0 == 19480u16 || st0 == 19481u16 || st0 == 9081u16 || st0 == 17655u16
+        || st_up == 89u16 || st_up == 19480u16 || st_up == 19481u16
+        || st_dn == 9081u16 || st_dn == 17655u16 || st_dn == 19480u16 || st_dn == 19481u16
+    if !rel { return }
+    // Walk down to find support block below water/bubble column
+    let base_y = if st0 == 89u16 || st0 == 19480u16 || st0 == 19481u16 { wy } else { wy + 1 }
+    while base_y > -64 {
+        let bst = world_get_block_dim(s, dim, wx, base_y - 1, wz)
+        if bst == 89u16 || bst == 19480u16 || bst == 19481u16 {
+            base_y -= 1
+        } else {
+            break
+        }
+    }
+    let sup = world_get_block_dim(s, dim, wx, base_y - 1, wz)
+    let desired: u16 = if sup == 9081u16 { 19481u16 } else if sup == 17655u16 { 19480u16 } else { 89u16 }
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let y = base_y
+    while y <= 319 {
+        let cur = world_get_block_dim(s, dim, wx, y, wz)
+        if cur != 89u16 && cur != 19480u16 && cur != 19481u16 { break }
+        if cur != desired {
+            let _ = world_set_block_dim(mut s, dim, wx, y, wz, desired)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, wx, y, wz, desired)
+            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+        }
+        y += 1
+    }
 }

@@ -9,6 +9,7 @@ pub const DAMAGE_DRAGON_BREATH: i32 = 5
 pub const DAMAGE_DROWN: i32 = 6
 pub const DAMAGE_EXPLOSION: i32 = 9
 pub const DAMAGE_FALL: i32 = 10
+pub const DAMAGE_FREEZE: i32 = 17
 pub const DAMAGE_GENERIC: i32 = 18
 pub const DAMAGE_HOT_FLOOR: i32 = 20
 pub const DAMAGE_IN_FIRE: i32 = 21
@@ -23,6 +24,7 @@ pub const DAMAGE_PLAYER_EXPLOSION: i32 = 35
 pub const DAMAGE_SONIC_BOOM: i32 = 36
 pub const DAMAGE_STARVE: i32 = 40
 pub const DAMAGE_SWEET_BERRY_BUSH: i32 = 43
+pub const DAMAGE_WITHER: i32 = 49
 
 pub const MENU_GENERIC_9X3: i32 = 2
 pub const MENU_GENERIC_9X6: i32 = 5

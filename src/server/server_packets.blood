@@ -223,10 +223,7 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
                 }
             }
         }
-        let void_y = if c.dim == crimson.sim.DIM_OVERWORLD { -128.0 } else { -64.0 }
-        if ny < void_y {
-            apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
-        }
+        // Void damage handled every tick in tick_player_all_gm_env (Survival, Adventure & Creative)
     }
     if (c.gamemode == 0 || c.gamemode == 2) && !c.dead {
         let dist_h = std.f64.sqrt(hdx_ex * hdx_ex + hdz_ex * hdz_ex)
@@ -243,19 +240,7 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
     c.on_ground = on_ground
     c.moved_this_tick = true
 
-    // Nether & End portal transitions
-    if c.portal_cd == 0 && crimson.sim.is_nether_portal(in_st) {
-        if c.dim == crimson.sim.DIM_OVERWORLD {
-            switch_dimension(mut s, mut poll, mut c, crimson.sim.DIM_THE_NETHER, c.x / 8.0, 64.0, c.z / 8.0)
-            return
-        } else if c.dim == crimson.sim.DIM_THE_NETHER {
-            let ox = c.x * 8.0
-            let oz = c.z * 8.0
-            let oy = (surface_y_at(mut s, floor_coord(ox), floor_coord(oz)) + 1).to_f64()
-            switch_dimension(mut s, mut poll, mut c, crimson.sim.DIM_OVERWORLD, ox, oy, oz)
-            return
-        }
-    }
+    // End portal transition (Nether portal delay handled per-tick in tick_player_all_gm_env!)
     if c.portal_cd == 0 && in_st == 11615u16 {
         if c.dim == crimson.sim.DIM_THE_END {
             switch_dimension(mut s, mut poll, mut c, crimson.sim.DIM_OVERWORLD, s.spawn_x.to_f64() + 0.5, s.spawn_y.to_f64(), s.spawn_z.to_f64() + 0.5)
