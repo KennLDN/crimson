@@ -604,6 +604,10 @@ def build_block_loot(zf, reg, item_id, item_tags, blocks_json, pname_map, preds)
     for bnm, bid in blk_id.items():
         if bnm in blk_table_idx:
             block_tables[bid] = blk_table_idx[bnm]
+        else:
+            alt = bnm.replace(":wall_", ":").replace("_wall_", "_")
+            if alt != bnm and alt in blk_table_idx:
+                block_tables[bid] = blk_table_idx[alt]
 
     out = bytearray()
     out += struct.pack("<I", 0x544F4C43)  # "CLOT"

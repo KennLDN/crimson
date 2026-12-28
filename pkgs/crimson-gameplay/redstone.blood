@@ -735,6 +735,9 @@ fn state_get_signal(
     if k == crimson_gameplay.redstone_tables.RK_WEIGHTED_PLATE || k == crimson_gameplay.redstone_tables.RK_TARGET || k == crimson_gameplay.redstone_tables.RK_DAYLIGHT_DETECTOR {
         return meta.get_prop(state, crimson_gameplay.block_meta.PNAME_POWER)
     }
+    if state >= 2326u16 && state <= 2337u16 {
+        return 15i32
+    }
     0i32
 }
 
@@ -778,6 +781,10 @@ fn state_get_direct_signal(
     }
     if k == crimson_gameplay.redstone_tables.RK_WEIGHTED_PLATE {
         if dir == DIR_UP { return meta.get_prop(state, crimson_gameplay.block_meta.PNAME_POWER) }
+        return 0i32
+    }
+    if state >= 2326u16 && state <= 2337u16 {
+        if dir == DIR_UP { return 15i32 }
         return 0i32
     }
     0i32
@@ -2831,6 +2838,59 @@ pub fn trigger_pressure_plate(
 // Exact Vanilla world state.tick() Step
 // Order: 1) gameTime++  2) blockTicks  3) runBlockEvents  4) handlingTick=false  5) tickBlockEntities
 // ============================================================================
+
+/// Advance only in-flight PistonMovingBlockEntities to completion without advancing game_time
+/// or firing future scheduled ticks (preserves exact 2gt observer pulses & sticky piston spit).
+pub fn flush_moving_pistons(
+    move w: RedstoneWorld,
+    meta: crimson_gameplay.block_meta.BlockMetaTables,
+    rt: crimson_gameplay.redstone_tables.RedstoneTables,
+) -> RedstoneWorld {
+    let steps: i32 = 0i32
+    while w.moving_pistons.len() > 0u64 && steps < 5i32 {
+        let mp_len = w.moving_pistons.len()
+        let i: u64 = 0u64
+        while i < mp_len {
+            if !w.moving_pistons[i].removed {
+                w.moving_pistons[i].progress_o = w.moving_pistons[i].progress
+                if w.moving_pistons[i].progress_o >= 1.0f32 {
+                    let mp = w.moving_pistons[i]
+                    w.moving_pistons[i].removed = true
+                    if block_kind(meta, rt, get_state(w, mp.pos)) == crimson_gameplay.redstone_tables.RK_MOVING_PISTON {
+                        let new_st = update_from_neighbour_shapes(w, meta, rt, mp.moved_state, mp.pos)
+                        if meta.is_air(new_st) {
+                            w = set_block(w, meta, rt, mp.pos, mp.moved_state, 340u32)
+                            w = set_block(w, meta, rt, mp.pos, STATE_AIR, 3u32)
+                        } else {
+                            if meta.is_waterlogged(new_st) {
+                                new_st = meta.set_waterlogged(new_st, false)
+                            }
+                            w = set_block(w, meta, rt, mp.pos, new_st, 67u32)
+                            let nbid = meta.states[new_st.to_u64()].block_id
+                            w = neighbor_changed_at(w, meta, rt, mp.pos, nbid)
+                        }
+                    }
+                } else {
+                    let np = w.moving_pistons[i].progress + 0.5f32
+                    if np >= 1.0f32 { np = 1.0f32 }
+                    w.moving_pistons[i].progress = np
+                }
+            }
+            i = i + 1u64
+        }
+        let kept: Vec<MovingPiston> = Vec.with_capacity(w.moving_pistons.len())
+        i = 0u64
+        while i < w.moving_pistons.len() {
+            if !w.moving_pistons[i].removed {
+                kept.push(w.moving_pistons[i])
+            }
+            i = i + 1u64
+        }
+        w.moving_pistons = kept
+        steps = steps + 1i32
+    }
+    w
+}
 
 pub fn step_tick(
     move w: RedstoneWorld,

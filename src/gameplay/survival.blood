@@ -1197,8 +1197,9 @@ pub fn fuel_ticks(item_id: i32) -> i32 {
     if item_id == ITEM_OAK_PLANKS || item_id == ITEM_OAK_LOG || item_id == ITEM_CRAFTING_TABLE || item_id == ITEM_CHEST {
         return 300
     }
-    // Broad planks/logs ranges in MC 26.4.1
-    if (item_id >= 75 && item_id <= 90) || (item_id >= 175 && item_id <= 220) {
+    // Exact planks (75..88), saplings (89..98 -> 100t), logs/wood (175..226 -> 300t) in MC 26.4.1
+    if item_id >= 89 && item_id <= 98 { return 100 }
+    if (item_id >= 75 && item_id <= 88) || (item_id >= 175 && item_id <= 226) {
         return 300
     }
     0
@@ -1216,13 +1217,21 @@ pub fn food_values(item_id: i32) -> (i32, f32) {
 /// Returns melee attack damage for held item.
 pub fn melee_damage(item_id: i32) -> f32 {
     if item_id == 1048 || item_id == 1063 { return 4.0f32 } // wooden/golden sword
-    if item_id == 1058 { return 5.0f32 } // stone sword
+    if item_id == 1053 || item_id == 1058 { return 5.0f32 } // copper/stone sword
     if item_id == 1068 { return 6.0f32 } // iron sword
     if item_id == 1073 { return 7.0f32 } // diamond sword
     if item_id == 1078 { return 8.0f32 } // netherite sword
-    if item_id == 1051 { return 7.0f32 } // wooden axe
+    if item_id == 1051 || item_id == 1066 { return 7.0f32 } // wooden/golden axe
+    if item_id == 1056 { return 8.0f32 } // copper axe
     if item_id == 1061 || item_id == 1071 || item_id == 1076 { return 9.0f32 } // stone/iron/diamond axe
     if item_id == 1081 { return 10.0f32 } // netherite axe
+    if item_id == 1509 { return 9.0f32 } // trident
+    if item_id == 1399 { return 6.0f32 } // mace
+    if item_id == 1472 || item_id == 1476 { return 2.0f32 } // wooden/golden spear
+    if item_id == 1473 || item_id == 1474 { return 3.0f32 } // stone/copper spear
+    if item_id == 1475 { return 4.0f32 } // iron spear
+    if item_id == 1477 { return 5.0f32 } // diamond spear
+    if item_id == 1478 { return 6.0f32 } // netherite spear
     if item_id == ITEM_WOODEN_PICKAXE { return 2.0f32 }
     if item_id == ITEM_STONE_PICKAXE { return 3.0f32 }
     1.0f32

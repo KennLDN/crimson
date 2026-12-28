@@ -1640,6 +1640,57 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
         let ist = crimson.survival.ItemStack.of(it_id, it_cnt)
         spawn_item_entity_world(mut s, mut poll, c.dim, ist, sx, sy, sz, 0.0, 0.0, 0.0, pdelay)
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned item (id=$it_id x$it_cnt)")
+    } else if short == "arrow" || short == "spectral_arrow" || short == "snowball" || short == "egg" || short == "trident" || short == "ender_pearl" || short == "wind_charge" {
+        let p_etype: i32 = if short == "arrow" { 6 }
+            else if short == "spectral_arrow" { 128 }
+            else if short == "snowball" { 125 }
+            else if short == "egg" { 40 }
+            else if short == "trident" { 141 }
+            else if short == "ender_pearl" { 45 }
+            else { 149 }
+        let p_kind: u8 = if short == "arrow" || short == "spectral_arrow" || short == "trident" { 0u8 }
+            else if short == "ender_pearl" { 3u8 }
+            else if short == "egg" { 2u8 }
+            else { 1u8 }
+        let pvx = 0.0; let pvy = 0.0; let pvz = 0.0
+        if parts.len() >= 6u64 {
+            let snbt_m = join_parts_from(parts, 5u64)
+            let (mks, mvs) = crimson.cmd_engine.parse_snbt_kv(snbt_m, 58u8)
+            for mki in 0u64..mks.len() {
+                if mks[mki] == "Motion" {
+                    let mv = mvs[mki].trim()
+                    if mv.starts_with("[") && mv.ends_with("]") && mv.len() >= 2u64 {
+                        let inner_m = crimson.cmd_engine.str_slice(mv, 1u64, mv.len() - 1u64)
+                        let mp: Vec<str> = []
+                        for part_m in inner_m.split(",") { mp.push(part_m.trim()) }
+                        if mp.len() >= 3u64 {
+                            pvx = crimson.cmd_engine.parse_coord_f64(mp[0u64], 0.0)
+                            pvy = crimson.cmd_engine.parse_coord_f64(mp[1u64], 0.0)
+                            pvz = crimson.cmd_engine.parse_coord_f64(mp[2u64], 0.0)
+                        }
+                    }
+                }
+            }
+        }
+        let peid = s.next_entity_id
+        s.next_entity_id += 1
+        let puhi = next_rand(mut s)
+        let pulo = next_rand(mut s)
+        let pst = crimson_mobs.projectiles_vehicles.ProjectileState {
+            kind: p_kind, x: sx, y: sy, z: sz, vx: pvx, vy: pvy, vz: pvz,
+            in_ground: false, in_water: false, removed: false,
+            base_damage: if short == "trident" { 8.0 } else { 2.0 },
+            pierce_level: 0u8, crit: false,
+        }
+        s.projectiles.push(LiveProjectile {
+            eid: peid, dim: c.dim, owner_fd: -1, owner_eid: -1,
+            entity_type: p_etype, st: pst, potion_id: -1i16, flame: false, punch: 0, age: 0, dead: false,
+        })
+        s.bcast.clear()
+        crimson.packets.write_add_entity(mut s.bcast, mut s.tx, bthr, peid, puhi, pulo, p_etype, sx, sy, sz, 0.0f32, 0.0f32, 0, pvx, pvy, pvz)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned $short (id=$peid)")
     } else if short == "minecart" || short == "chest_minecart" || short == "furnace_minecart" || short == "tnt_minecart" || short == "hopper_minecart" || short.ends_with("_boat") || short.ends_with("_raft") {
         let vkind = if short == "minecart" { crimson.tech_mechanics.ENT_MINECART }
             else if short == "chest_minecart" { crimson.tech_mechanics.ENT_CHEST_MINECART }
@@ -2086,14 +2137,29 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
     } else if cmd == "data" && parts.len() >= 4 && parts[1] == "get" {
         if parts[2] == "entity" {
             let targets = resolve_selector_eids(mut s, c, parts[3], c.x, c.y, c.z, c.dim, c.entity_id)
+            let dpath = if parts.len() >= 5u64 { parts[4] } else { "" }
+            let dscale: f64 = if parts.len() >= 6u64 { crimson.cmd_engine.parse_coord_f64(parts[5], 0.0) } else { 1.0 }
             if targets.len() > 0u64 {
                 let teid = targets[0u64]
                 if teid == c.entity_id {
+                    let v_d: f64 = if dpath == "Health" { c.health.to_f64() }
+                        else if dpath == "XpLevel" { c.xp_level.to_f64() }
+                        else if dpath == "foodLevel" { c.food.to_f64() }
+                        else if dpath == "Air" { c.air_supply.to_f64() }
+                        else if dpath == "HurtTime" { c.invuln_ticks.to_f64() }
+                        else { 1.0 }
+                    s.last_cmd_result = floor_coord(v_d * dscale)
                     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "${c.name} has the following entity data: {Health:${c.health}f, XpLevel:${c.xp_level}, Pos:[${c.x}d,${c.y}d,${c.z}d]}")
                 } else {
                     for mi in 0u64..s.mobs.len() {
                         if !s.mobs[mi].dead && s.mobs[mi].eid == teid {
                             let mm = s.mobs[mi]
+                            let v_m: f64 = if dpath == "Health" { mm.health.to_f64() }
+                                else if dpath == "Fire" { mm.fire_ticks.to_f64() }
+                                else if dpath == "HurtTime" { mm.invuln_ticks.to_f64() }
+                                else if dpath == "Size" { mm.size.to_f64() }
+                                else { 1.0 }
+                            s.last_cmd_result = floor_coord(v_m * dscale)
                             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Entity $teid has data: {Health:${mm.health}f, Pos:[${mm.x}d,${mm.y}d,${mm.z}d]}")
                             break
                         }

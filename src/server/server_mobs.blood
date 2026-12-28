@@ -392,7 +392,7 @@ fn tick_natural_mob_spawning(mut s: Server, mut poll: std.sys.Poller) needs { st
                 let steps: i32 = 0
                 while y_cur > 0 && steps < 28 {
                     let st_c = world_get_block_dim(s, pdim, sx, y_cur, sz)
-                    let is_canopy = s.tables.is_air(st_c) || (st_c >= 274u16 && st_c <= 664u16) || (st_c >= 139u16 && st_c <= 220u16)
+                    let is_canopy = s.tables.is_air(st_c) || (st_c >= 267u16 && st_c <= 658u16) || (st_c >= 139u16 && st_c <= 266u16) || (st_c >= 22u16 && st_c <= 24u16)
                     if !is_canopy { break }
                     y_cur -= 1
                     steps += 1
@@ -429,7 +429,7 @@ fn tick_natural_mob_spawning(mut s: Server, mut poll: std.sys.Poller) needs { st
         let a1 = world_get_block_dim(s, pdim, sx, sh + 1, sz)
         let a2 = world_get_block_dim(s, pdim, sx, sh + 2, sz)
         if !s.tables.is_solid(g_st) || !s.tables.is_air(a1) || !s.tables.is_air(a2) { continue }
-        if g_st == crimson.blocks.BEDROCK || (g_st >= 274u16 && g_st <= 664u16) { continue }
+        if g_st == crimson.blocks.BEDROCK || (g_st >= 267u16 && g_st <= 658u16) { continue }
 
         let is_night = (s.day_time % 24000i64) >= 13000i64 && (s.day_time % 24000i64) < 23000i64
         let dim_u8: u8 = if pdim == crimson.sim.DIM_THE_NETHER { 1u8 } else if pdim == crimson.sim.DIM_THE_END { 2u8 } else { 0u8 }
@@ -466,7 +466,7 @@ fn tick_natural_mob_spawning(mut s: Server, mut poll: std.sys.Poller) needs { st
                     let stp: i32 = 0
                     while yc > 0 && stp < 28 {
                         let sc = world_get_block_dim(s, pdim, tx, yc, tz)
-                        if !(s.tables.is_air(sc) || (sc >= 274u16 && sc <= 664u16) || (sc >= 139u16 && sc <= 220u16)) { break }
+                        if !(s.tables.is_air(sc) || (sc >= 267u16 && sc <= 658u16) || (sc >= 139u16 && sc <= 220u16)) { break }
                         yc -= 1; stp += 1
                     }
                     yc
@@ -476,7 +476,7 @@ fn tick_natural_mob_spawning(mut s: Server, mut poll: std.sys.Poller) needs { st
             let ta1 = world_get_block_dim(s, pdim, tx, ty_g + 1, tz)
             let ta2 = world_get_block_dim(s, pdim, tx, ty_g + 2, tz)
             if !s.tables.is_solid(tg) || !s.tables.is_air(ta1) || !s.tables.is_air(ta2) { continue }
-            if tg == crimson.blocks.BEDROCK || (tg >= 274u16 && tg <= 664u16) { continue }
+            if tg == crimson.blocks.BEDROCK || (tg >= 267u16 && tg <= 658u16) { continue }
             let _ = spawn_mob_world(mut s, mut poll, pdim, kind, tx.to_f64() + 0.5, (ty_g + 1).to_f64(), tz.to_f64() + 0.5, -1)
         }
         break
@@ -660,7 +660,7 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                         }
                     }
                     broadcast_dim(mut s, mut poll, p.dim, s.bcast.view_of(), -1)
-                    s.mobs[mi] = m
+                    s.mobs[i] = m
                     if m.dead { on_mob_killed(mut s, mut poll, m) }
                 }
                 break
@@ -800,7 +800,7 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                     let dx = mm.x - p.st.x; let dy = mm.y - p.st.y; let dz = mm.z - p.st.z
                     if dx * dx + dy * dy + dz * dz <= 12.25 {
                         mm.vx += dx * 0.4; mm.vy = 0.65; mm.vz += dz * 0.4
-                        s.mobs[mi] = mm
+                        s.mobs[i] = mm
                     }
                 }
                 // L3: Breeze Wind Charge toggles doors, trapdoors, fence gates, levers, buttons & rings bells!
@@ -895,7 +895,7 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                                 }
                             }
                             broadcast_dim(mut s, mut poll, p.dim, s.bcast.view_of(), -1)
-                            s.mobs[mi] = m
+                            s.mobs[i] = m
                             if m.dead { on_mob_killed(mut s, mut poll, m) }
                         }
                     }
@@ -1097,6 +1097,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                 if !rpw && r_st >= 2338u16 && r_st <= 2349u16 {
                     set_block_world_bcast(mut s, mut poll, v.dim, vbx, vby, vbz, r_st - 12u16)
                     process_redstone_tick(mut s, mut poll, v.dim, vbx, vby, vbz)
+                    process_redstone_tick(mut s, mut poll, v.dim, vbx, vby - 1, vbz)
                     let tracked = false
                     for di in 0u64..s.active_detector_rails.len() {
                         let (dd, dx, dy, dz) = s.active_detector_rails[di]
@@ -1171,7 +1172,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                 let it = s.items[ii]
                 if it.dead || it.dim != v.dim { continue }
                 let dx = it.x - v.x; let dy = it.y - v.y; let dz = it.z - v.z
-                if dx * dx + dy * dy + dz * dz <= 2.25 {
+                if dx >= -1.0 && dx <= 1.0 && dz >= -1.0 && dz <= 1.0 && dy >= -0.5 && dy <= 2.5 {
                     let sucked_any = false
                     while !it.dead && !it.stack.is_empty() {
                         if hopper_try_insert_chest(mut s, ckey, crimson.survival.ItemStack.with_count(it.stack, 1u8)) {
@@ -1262,6 +1263,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                 if cur_d >= 2326u16 && cur_d <= 2337u16 {
                     set_block_world_bcast(mut s, mut poll, dd, dx, dy, dz, cur_d + 12u16)
                     process_redstone_tick(mut s, mut poll, dd, dx, dy, dz)
+                    process_redstone_tick(mut s, mut poll, dd, dx, dy - 1, dz)
                 }
             }
         }
@@ -1681,7 +1683,8 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                     sy_r += 1
                 }
             }
-            if m_in_water || m_in_rain {
+            let m_nether_heat = m.kind == crimson.sim.ENTITY_SNOW_GOLEM && m.dim == crimson.sim.DIM_THE_NETHER
+            if m_in_water || m_in_rain || m_nether_heat {
                 m.health = m.health - 1.0f32
                 s.bcast.clear()
                 crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
@@ -1722,6 +1725,31 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                     broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
                     if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
                 }
+            }
+        }
+        // Mob suffocation inside solid opaque full-cube blocks (1.0 HP / 10t, matching Vanilla isSuffocating)
+        if (s.tick_count % 10i64) == 0i64 && !m.dead
+            && m.kind != crimson.sim.ENTITY_VEX && m.kind != crimson.sim.ENTITY_PHANTOM
+            && m.kind != crimson.sim.ENTITY_ENDER_DRAGON && m.kind != crimson.sim.ENTITY_WITHER
+            && m.kind != crimson.sim.ENTITY_END_CRYSTAL && m.kind != 5
+            && !(s.mob_invuln.get(m.eid) ?? false)
+        {
+            let m_head_st = world_get_block_dim(s, m.dim, floor_coord(m.x), floor_coord(m.y + 0.8), floor_coord(m.z))
+            let head_suff = m_head_st.to_u64() < s.block_meta.states.len()
+                && (s.block_meta.states[m_head_st.to_u64()].flags & crimson_gameplay.block_meta.FLAG_REDSTONE_CONDUCTOR) != 0u8
+            if head_suff {
+                m.health = m.health - 1.0f32
+                s.bcast.clear()
+                crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
+                if m.health <= 0.0f32 {
+                    m.dead = true; any_dead = true
+                    crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
+                    crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
+                } else {
+                    crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                }
+                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
             }
         }
         if (m_in_lava || m_in_fire) && !mob_is_fire_immune(m.kind) {
@@ -1845,14 +1873,86 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             }
         }
 
-        // Creeper defuse when no survival target in range (so fuse doesn't freeze forever!)
-        if m.kind == crimson.sim.ENTITY_CREEPER && m.creeper_fuse > 0 && best_surv_pi < 0i64 {
+        // Force-ignited Creeper (Flint & Steel, boss_phase==1) NEVER defuses & always counts down to explosion!
+        if m.kind == crimson.sim.ENTITY_CREEPER && m.boss_phase == 1u8 && m.creeper_fuse > 0 && !m.no_ai {
+            m.creeper_fuse += 1
+            if m.creeper_fuse >= 30 {
+                m.dead = true
+                any_dead = true
+                s.bcast.clear()
+                crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
+                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                creeper_blasts_dim.push(m.dim)
+                creeper_blasts_x.push(m.x)
+                creeper_blasts_y.push(m.y + 0.5)
+                creeper_blasts_z.push(m.z)
+                creeper_blasts_pow.push(if m.is_charged { 6.0 } else { 3.0 })
+                s.mobs[i] = m
+                continue
+            }
+        } else if m.kind == crimson.sim.ENTITY_CREEPER && m.boss_phase == 0u8 && m.creeper_fuse > 0 && best_surv_pi < 0i64 {
+            // Creeper defuse when no survival target in range (so fuse doesn't freeze forever!)
             m.creeper_fuse -= 1
             if m.creeper_fuse == 0 {
                 s.bcast.clear()
                 crimson.packets.write_entity_varint_meta(mut s.bcast, mut s.tx, thr, m.eid, 16u8, -1)
                 broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
             }
+        }
+        // Tick mob status effects (Poison=18, Wither=19, Regeneration=9)
+        if s.mob_effects.len() > 0u64 && !m.dead {
+            let keep_me: Vec<(i32, i32, i32, i32)> = []
+            for mei in 0u64..s.mob_effects.len() {
+                let (me_eid, me_id, me_dur, me_amp) = s.mob_effects[mei]
+                if me_eid != m.eid {
+                    keep_me.push((me_eid, me_id, me_dur, me_amp))
+                    continue
+                }
+                let ndur = me_dur - 1
+                if me_id == 18 && !crimson.mob_engine.mob_is_undead(m.kind) && m.kind != crimson.sim.ENTITY_SPIDER && m.kind != 22 {
+                    let sh = if me_amp > 4 { 4 } else if me_amp < 0 { 0 } else { me_amp }
+                    let iv = if (25 >> sh) > 1 { 25 >> sh } else { 1 }
+                    if (me_dur % iv) == 0 && m.health > 1.0f32 {
+                        m.health = if m.health - 1.0f32 < 1.0f32 { 1.0f32 } else { m.health - 1.0f32 }
+                        s.bcast.clear()
+                        crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
+                        crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                        broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                    }
+                } else if me_id == 19 && m.kind != crimson.sim.ENTITY_WITHER && m.kind != 152 {
+                    let sh = if me_amp > 5 { 5 } else if me_amp < 0 { 0 } else { me_amp }
+                    let iv = if (40 >> sh) > 1 { 40 >> sh } else { 1 }
+                    if (me_dur % iv) == 0 {
+                        m.health = m.health - 1.0f32
+                        s.bcast.clear()
+                        crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
+                        if m.health <= 0.0f32 {
+                            m.health = 0.0f32
+                            m.dead = true
+                            any_dead = true
+                            crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
+                            crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
+                        } else {
+                            crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                        }
+                        broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                    }
+                } else if me_id == 9 && !crimson.mob_engine.mob_is_undead(m.kind) {
+                    let sh = if me_amp > 5 { 5 } else if me_amp < 0 { 0 } else { me_amp }
+                    let iv = if (50 >> sh) > 1 { 50 >> sh } else { 1 }
+                    if (me_dur % iv) == 0 && m.health < m.max_health {
+                        m.health = if m.health + 1.0f32 > m.max_health { m.max_health } else { m.health + 1.0f32 }
+                        s.bcast.clear()
+                        crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                        broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                    }
+                }
+                if ndur > 0 && !m.dead {
+                    keep_me.push((me_eid, me_id, ndur, me_amp))
+                }
+            }
+            s.mob_effects = keep_me
+            if m.dead { s.mobs[i] = m; continue }
         }
 
         // All live mobs (including NoAI) activate pressure plates they stand on!

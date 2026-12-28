@@ -126,7 +126,7 @@ fn set_block_world_bcast(mut s: Server, mut poll: std.sys.Poller, dim: i32, wx: 
 fn is_redstone_active_state(s: Server, st: u16) -> bool {
     if st == 0u16 { return false }
     if st >= 34970u16 && st <= 35001u16 { return true } // copper bulbs
-    if st >= 2350u16 && st <= 2384u16 { return true }   // powered/detector/activator rails
+    if (st >= 2350u16 && st <= 2361u16) || (st >= 2373u16 && st <= 2384u16) { return true }   // powered/detector/activator rails
     if st >= 32596u16 && st <= 33075u16 { return true } // sculk sensors + calibrated
     if st >= 680u16 && st <= 2029u16 { return true }    // note blocks
     if st >= 24991u16 && st <= 25022u16 { return true } // bells
@@ -173,7 +173,7 @@ fn on_block_changed_ex(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32, sched
                 crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + fdelay, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
             }
         }
-        if schedule_rs && (crimson.sim.is_redstone_wire(st) || crimson.sim.is_redstone_power_source(st) || crimson.sim.is_lamp(st) || crimson.sim.is_any_door(st) || crimson.sim.is_tnt(st) || crimson.sim.is_lever(st) || crimson.sim.is_button(st) || (st >= 2350u16 && st <= 2384u16) || (st >= 13443u16 && st <= 13458u16) || (st >= 9117u16 && st <= 9180u16) || (st >= 8555u16 && st <= 8564u16) || (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 13493u16 && st <= 13502u16) || (st >= 24970u16 && st <= 24985u16) || s.anvil_lut.state_block_name(st) == "minecraft:note_block") {
+        if schedule_rs && (crimson.sim.is_redstone_wire(st) || crimson.sim.is_redstone_power_source(st) || crimson.sim.is_lamp(st) || crimson.sim.is_any_door(st) || crimson.sim.is_tnt(st) || crimson.sim.is_lever(st) || crimson.sim.is_button(st) || ((st >= 2350u16 && st <= 2361u16) || (st >= 2373u16 && st <= 2384u16)) || (st >= 13443u16 && st <= 13458u16) || (st >= 9117u16 && st <= 9180u16) || (st >= 8555u16 && st <= 8564u16) || (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 13493u16 && st <= 13502u16) || (st >= 24970u16 && st <= 24985u16) || s.anvil_lut.state_block_name(st) == "minecraft:note_block") {
             crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, nx, ny, nz, crimson.sim.TICK_REDSTONE)
         }
         // R50: Concrete Powder (19232..19247), Dry Sponge (659), & Nether Portal (9100..=9101) validation tick!
@@ -182,6 +182,13 @@ fn on_block_changed_ex(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32, sched
         }
     }
     let self_st = world_get_block_dim(s, dim, wx, wy, wz)
+    if self_st == 25936u16 {
+        let cseq_s = s.rs_sub_tick_seq
+        s.rs_sub_tick_seq += 1u64
+        crimson.tech_mechanics.rs_sched_insert(mut s.rs_scheduled_ticks, crimson.tech_mechanics.RsSchedTick {
+            dim: dim, x: wx, y: wy, z: wz, block_id: 25936u16, trigger_tick: s.tick_count + 20i64, priority: 0, sub_tick_order: cseq_s,
+        })
+    }
     if schedule_rs && (self_st < 17662u16 || self_st > 17673u16) {
         let need_rs = is_redstone_active_state(s, self_st)
         if !need_rs {
@@ -1016,6 +1023,85 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
                         dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                         handled_d = true
                     }
+                } else if dst.item_id == 1279 {
+                    // Shears: shear unsheared Sheep or Snow Golem in front block
+                    let fx_c = tx_d.to_f64() + 0.5
+                    let fy_c = ty_d.to_f64() + 0.5
+                    let fz_c = tz_d.to_f64() + 0.5
+                    for smi in 0u64..s.mobs.len() {
+                        let sm = s.mobs[smi]
+                        if sm.dead || sm.dim != dim { continue }
+                        let sdx = sm.x - fx_c; let sdy = sm.y - ty_d.to_f64(); let sdz = sm.z - fz_c
+                        if sdx * sdx + sdy * sdy + sdz * sdz > 2.25 { continue }
+                        if sm.kind == crimson.sim.ENTITY_SHEEP && (sm.size & 16) == 0 {
+                            let w_id = 262 + (sm.size & 15)
+                            let w_cnt: u8 = (1u64 + (next_rand(mut s) % 3u64)).to_u8()
+                            sm.size = sm.size | 16
+                            s.mobs[smi] = sm
+                            spawn_item_entity_world(mut s, mut poll, dim, crimson.survival.ItemStack.of(w_id, w_cnt), sm.x, sm.y + 0.5, sm.z, 0.0, 0.2, 0.0, 10)
+                            s.bcast.clear()
+                            crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, sm.eid, 18u8, (sm.size & 31).to_u8())
+                            crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, "minecraft:entity.sheep.shear", 6, sm.x, sm.y, sm.z, 1.0f32, 1.0f32, s.tick_count)
+                            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                            let nd_s = dst.damage + 1
+                            dp[ci_u] = if nd_s >= 238 { crimson.survival.ItemStack.empty() } else { let ts = dst; ts.damage = nd_s; ts }
+                            handled_d = true
+                            break
+                        } else if sm.kind == 126 && sm.size == 0 {
+                            sm.size = 16
+                            s.mobs[smi] = sm
+                            spawn_item_entity_world(mut s, mut poll, dim, crimson.survival.ItemStack.of(447, 1u8), sm.x, sm.y + 1.2, sm.z, 0.0, 0.2, 0.0, 10)
+                            s.bcast.clear()
+                            crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, sm.eid, 16u8, 0u8)
+                            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                            let nd_s = dst.damage + 1
+                            dp[ci_u] = if nd_s >= 238 { crimson.survival.ItemStack.empty() } else { let ts = dst; ts.damage = nd_s; ts }
+                            handled_d = true
+                            break
+                        }
+                    }
+                } else if crimson.tech_mechanics.minecart_entity_for_item(dst.item_id) >= 0 {
+                    let bnm_r = s.anvil_lut.state_block_name(front_st)
+                    let is_rail = bnm_r == "minecraft:rail" || bnm_r == "minecraft:powered_rail" || bnm_r == "minecraft:detector_rail" || bnm_r == "minecraft:activator_rail"
+                    if is_rail {
+                        let mck = crimson.tech_mechanics.minecart_entity_for_item(dst.item_id)
+                        let veid = s.next_entity_id
+                        s.next_entity_id += 1
+                        let uhi = next_rand(mut s)
+                        let ulo = next_rand(mut s)
+                        let vx = tx_d.to_f64() + 0.5
+                        let vy = ty_d.to_f64() + 0.0625
+                        let vz = tz_d.to_f64() + 0.5
+                        s.vehicles.push(LiveVehicle {
+                            eid: veid, dim: dim, uuid_hi: uhi, uuid_lo: ulo, kind: mck,
+                            x: vx, y: vy, z: vz, vx: 0.0, vz: 0.0, yaw: 0.0f32, pitch: 0.0f32,
+                            rider_fd: -1, fuel_ticks: 0, dead: false,
+                        })
+                        s.bcast.clear()
+                        crimson.packets.write_add_entity(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, veid, uhi, ulo, mck, vx, vy, vz, 0.0f32, 0.0f32, 0, 0.0, 0.0, 0.0)
+                        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                        dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                        handled_d = true
+                    }
+                } else if dst.item_id >= 998 && dst.item_id <= 1019 && (s.tables.is_air(front_st) || s.tables.is_fluid(front_st)) {
+                    let bk = boat_entity_for_item(dst.item_id)
+                    let veid = s.next_entity_id
+                    s.next_entity_id += 1
+                    let uhi = next_rand(mut s)
+                    let ulo = next_rand(mut s)
+                    let vx = tx_d.to_f64() + 0.5
+                    let vy = ty_d.to_f64() + 0.1
+                    let vz = tz_d.to_f64() + 0.5
+                    s.vehicles.push(LiveVehicle {
+                        eid: veid, dim: dim, uuid_hi: uhi, uuid_lo: ulo, kind: bk,
+                        x: vx, y: vy, z: vz, vx: 0.0, vz: 0.0, yaw: 0.0f32, pitch: 0.0f32,
+                        rider_fd: -1, fuel_ticks: 0, dead: false,
+                    })
+                    s.bcast.clear()
+                    crimson.packets.write_add_entity(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, veid, uhi, ulo, bk, vx, vy, vz, 0.0f32, 0.0f32, 0, 0.0, 0.0, 0.0)
+                    broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                    dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    handled_d = true
                 } else if dst.item_id == 1239 {
                     // Bone Meal: advance growable crop stage in front of dispenser
                     let grown_st: u16 = if front_st >= 6867u16 && front_st < 6874u16 {
@@ -1033,12 +1119,59 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
                         handled_d = true
                     }
                 } else {
+                    // Check wearable armor equip onto player standing in front block!
+                    let eq_raw_d: u8 = if dst.item_id == 447 { 4u8 } else { item_equip_slot(s, dst.item_id) }
+                    let eq_slot_d: u8 = if eq_raw_d >= 1u8 && eq_raw_d <= 4u8 { 9u8 - eq_raw_d } else { 0u8 }
+                    if eq_slot_d >= 5u8 && eq_slot_d <= 8u8 {
+                        let fx_a = tx_d.to_f64() + 0.5
+                        let fy_a = ty_d.to_f64() + 0.5
+                        let fz_a = tz_d.to_f64() + 0.5
+                        let eq_fd: i32 = -1
+                        for pfi_a in 0u64..s.active_fds.len() {
+                            let afd_a = s.active_fds[pfi_a]
+                            if s.conns[afd_a.to_u64()] is .Some(pc_a) {
+                                if pc_a.state == .Play && !pc_a.dead && pc_a.dim == dim && pc_a.gamemode != 3 {
+                                    let adx = pc_a.x - fx_a; let ady = (pc_a.y + 0.9) - fy_a; let adz = pc_a.z - fz_a
+                                    if adx * adx + adz * adz <= 1.25 && ady >= -1.5 && ady <= 1.5 && pc_a.inv.slots[eq_slot_d.to_u64()].is_empty() {
+                                        eq_fd = afd_a
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if eq_fd >= 0 {
+                            let eidx = eq_fd.to_u64()
+                            let eheld = std.Vec.replace(mut s.conns, eidx, .None) ?? .None
+                            if eheld is .Some(ec) {
+                                let one_arm = crimson.survival.ItemStack.with_count(dst, 1u8)
+                                ec.inv.slots[eq_slot_d.to_u64()] = one_arm
+                                let st_id_a = crimson.survival.Inventory.next_state(mut ec.inv)
+                                crimson.packets.write_container_set_slot(mut ec.outbox, mut s.tx, ec.compression_threshold, 0, st_id_a, eq_slot_d.to_i16(), one_arm)
+                                broadcast_player_equipment(mut s, mut poll, ec)
+                                flush_or_dirty(mut s, mut poll, mut ec)
+                                let _ = std.Vec.replace(mut s.conns, eidx, .Some(move ec)) ?? .None
+                                dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                                handled_d = true
+                            }
+                        } else {
+                            let any_swapped = false
+                            for pfi_s in 0u64..s.active_fds.len() {
+                                let afd_s = s.active_fds[pfi_s]
+                                if s.conns[afd_s.to_u64()] is .None { any_swapped = true; break }
+                            }
+                            if any_swapped {
+                                s.pending_disp_armors.push(PendingDispArmor { dim: dim, x: tx_d, y: ty_d, z: tz_d, slot: eq_slot_d, item: crimson.survival.ItemStack.with_count(dst, 1u8) })
+                                dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                                handled_d = true
+                            }
+                        }
+                    }
                     let id_arr: i32 = match s.survival.item_by_name.get_view("arrow") { .Some(v) => v + 0, .None => -1 }
                     let id_sarr: i32 = match s.survival.item_by_name.get_view("spectral_arrow") { .Some(v) => v + 0, .None => -1 }
                     let id_tarr: i32 = match s.survival.item_by_name.get_view("tipped_arrow") { .Some(v) => v + 0, .None => -1 }
                     let id_sb: i32 = match s.survival.item_by_name.get_view("snowball") { .Some(v) => v + 0, .None => -1 }
                     let id_egg: i32 = match s.survival.item_by_name.get_view("egg") { .Some(v) => v + 0, .None => -1 }
-                    if dst.item_id == id_arr || dst.item_id == id_sarr || dst.item_id == id_tarr || dst.item_id == id_sb || dst.item_id == id_egg {
+                    if !handled_d && (dst.item_id == id_arr || dst.item_id == id_sarr || dst.item_id == id_tarr || dst.item_id == id_sb || dst.item_id == id_egg) {
                         let is_arr = dst.item_id == id_arr || dst.item_id == id_sarr || dst.item_id == id_tarr
                         let etype = if is_arr { crimson.sim.ENTITY_ARROW } else if dst.item_id == id_sb { 125 } else { 40 }
                         let pkind = if is_arr { crimson_mobs.projectiles_vehicles.PROJ_ARROW } else { crimson_mobs.projectiles_vehicles.PROJ_THROWABLE }
@@ -1249,11 +1382,9 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
         }
         w = crimson_gameplay.redstone.step_tick(w, s.block_meta, s.redstone_tables)
     }
-    // Finish any in-flight piston moving_piston blocks (exact Vanilla 2-tick piston stroke)
-    let psteps: i32 = 0
-    while w.moving_pistons.len() > 0u64 && psteps < 4 {
-        w = crimson_gameplay.redstone.step_tick(w, s.block_meta, s.redstone_tables)
-        psteps += 1
+    // Finish any in-flight piston moving_piston blocks without firing future scheduled ticks (preserves 2gt observer pulses!)
+    if w.moving_pistons.len() > 0u64 {
+        w = crimson_gameplay.redstone.flush_moving_pistons(w, s.block_meta, s.redstone_tables)
     }
     // R81: Exact Vanilla MC 26.4.1 Copper Bulb T-Flip-Flop (34970..35001: +0=lit+pow, +1=lit+unpow, +2=unlit+pow, +3=unlit+unpow)
     if has_copper_bulb {

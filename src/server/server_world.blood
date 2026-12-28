@@ -2922,10 +2922,17 @@ fn apply_damage(
     if (c.gamemode == 1 || c.gamemode == 3) && damage_type != crimson.packets.DAMAGE_OUT_OF_WORLD {
         return
     }
+    let eff_amount = amount
     if c.invuln_ticks > 0 && damage_type != crimson.packets.DAMAGE_OUT_OF_WORLD {
-        return
+        if amount <= c.last_hurt_dmg {
+            return
+        }
+        eff_amount = amount - c.last_hurt_dmg
+        c.last_hurt_dmg = amount
+    } else {
+        c.invuln_ticks = 10
+        c.last_hurt_dmg = amount
     }
-    c.invuln_ticks = 10
     let thr_blk = crimson.proto.COMPRESSION_THRESHOLD
     // Shield Blocking (1471): directional front-hemisphere block for melee & projectile attacks!
     if c.is_blocking && (damage_type == crimson.packets.DAMAGE_MOB_ATTACK || damage_type == crimson.packets.DAMAGE_PLAYER_ATTACK || damage_type == crimson.packets.DAMAGE_ARROW) {
@@ -2964,8 +2971,8 @@ fn apply_damage(
         }
     }
 
-    let final_dmg = amount
-    if damage_type == crimson.packets.DAMAGE_SONIC_BOOM || damage_type == crimson.packets.DAMAGE_MAGIC || damage_type == crimson.packets.DAMAGE_DRAGON_BREATH {
+    let final_dmg = eff_amount
+    if damage_type == crimson.packets.DAMAGE_SONIC_BOOM {
         let res_lvl_sb = 0
         for rei in 0u64..c.eff_ids.len() {
             if c.eff_ids[rei] == 10 && rei < c.eff_amps.len() {
@@ -3012,6 +3019,8 @@ fn apply_damage(
             || damage_type == crimson.packets.DAMAGE_ON_FIRE
             || damage_type == crimson.packets.DAMAGE_IN_WALL
             || damage_type == crimson.packets.DAMAGE_MAGIC
+            || damage_type == crimson.packets.DAMAGE_DRAGON_BREATH
+            || damage_type == crimson.packets.DAMAGE_GENERIC
             || damage_type == crimson.packets.DAMAGE_FREEZE
             || damage_type == crimson.packets.DAMAGE_WITHER
             || damage_type == crimson.packets.DAMAGE_OUTSIDE_BORDER
@@ -3677,6 +3686,77 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
     }
     if parts.len() < 3u64 { return }
     let tgt_s = parts[2]
+    // Support @e[...] mob entity selectors (with exact Vanilla undead reversal for Instant Health / Harming / Poison / Regen!)
+    if tgt_s.starts_with("@e") {
+        let targets_m = resolve_selector_eids(mut s, c, tgt_s, c.x, c.y, c.z, c.dim, c.entity_id)
+        let eff_id_m = if parts.len() >= 4u64 { mob_effect_id_from_name(parts[3]) } else { -1 }
+        let is_inst_m = eff_id_m == 5 || eff_id_m == 6 || eff_id_m == 22
+        let secs_m = if parts.len() >= 5u64 { parse_i32_simple(parts[4]) } else if is_inst_m { 1 } else { 30 }
+        let amp_m = if parts.len() >= 6u64 { parse_i32_simple(parts[5]) } else { 0 }
+        let dur_m = if is_inst_m { 1 } else if secs_m <= 0 { 600 } else { secs_m * 20 }
+        let bthr_m = crimson.proto.COMPRESSION_THRESHOLD
+        let applied_m: i32 = 0
+        for ti_m in 0u64..targets_m.len() {
+            let teid_m = targets_m[ti_m]
+            if teid_m == c.entity_id {
+                if act == "clear" { conn_clear_effects(mut s, mut c, eff_id_m); applied_m += 1 }
+                else if act == "give" && eff_id_m >= 0 {
+                    if eff_id_m == 6 { apply_instant_damage(mut s, mut poll, mut c, amp_m) }
+                    else { conn_give_effect(mut s, mut c, eff_id_m, dur_m, amp_m) }
+                    applied_m += 1
+                }
+                continue
+            }
+            for mi_e in 0u64..s.mobs.len() {
+                let mm = s.mobs[mi_e]
+                if mm.dead || mm.eid != teid_m { continue }
+                if act == "clear" {
+                    let keep_c: Vec<(i32, i32, i32, i32)> = []
+                    for ki in 0u64..s.mob_effects.len() {
+                        let (ke, kid, kd, ka) = s.mob_effects[ki]
+                        if ke != teid_m || (eff_id_m >= 0 && kid != eff_id_m) { keep_c.push((ke, kid, kd, ka)) }
+                    }
+                    s.mob_effects = keep_c
+                    applied_m += 1
+                } else if act == "give" && eff_id_m >= 0 {
+                    let undead = crimson.mob_engine.mob_is_undead(mm.kind)
+                    let sh_m = if amp_m > 5 { 5 } else if amp_m < 0 { 0 } else { amp_m }
+                    let do_heal: f32 = if (eff_id_m == 5 && !undead) { (4 << sh_m).to_f32() } else if (eff_id_m == 6 && undead) { (6 << sh_m).to_f32() } else { 0.0f32 }
+                    let do_hurt: f32 = if (eff_id_m == 6 && !undead) { (6 << sh_m).to_f32() } else if (eff_id_m == 5 && undead) { (4 << sh_m).to_f32() } else { 0.0f32 }
+                    if do_heal > 0.0f32 {
+                        mm.health = if mm.health + do_heal > mm.max_health { mm.max_health } else { mm.health + do_heal }
+                        s.mobs[mi_e] = mm
+                        s.bcast.clear()
+                        crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, bthr_m, mm.eid, 9u8, mm.health)
+                        broadcast_dim(mut s, mut poll, mm.dim, s.bcast.view_of(), -1)
+                    } else if do_hurt > 0.0f32 {
+                        mm.health = mm.health - do_hurt
+                        s.bcast.clear()
+                        crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, bthr_m, mm.eid, 0.0f32)
+                        if mm.health <= 0.0f32 {
+                            mm.health = 0.0f32
+                            mm.dead = true
+                            crimson.packets.write_entity_event(mut s.bcast, mut s.tx, bthr_m, mm.eid, 3u8)
+                            crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, bthr_m, mm.eid)
+                        } else {
+                            crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, bthr_m, mm.eid, 9u8, mm.health)
+                        }
+                        broadcast_dim(mut s, mut poll, mm.dim, s.bcast.view_of(), -1)
+                        s.mobs[mi_e] = mm
+                    } else if !is_inst_m {
+                        if !((eff_id_m == 18 || eff_id_m == 9) && undead) {
+                            s.mob_effects.push((mm.eid, eff_id_m, dur_m, amp_m))
+                        }
+                    }
+                    applied_m += 1
+                }
+                break
+            }
+        }
+        s.last_cmd_result = applied_m
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Applied effect to $applied_m target(s)")
+        return
+    }
     let pfd = if tgt_s != "@s" && tgt_s != "@p" && tgt_s != c.name { find_peer_fd_by_name(mut s, tgt_s, c.fd) } else { -1 }
     if pfd >= 0 {
         let oidx = pfd.to_u64()
@@ -3976,7 +4056,7 @@ fn try_wave9_block_interact(
         return true
     }
     if clicked >= 25063u16 && clicked <= 25126u16
-        && (held_click.item_id == 1049 || held_click.item_id == 1059 || held_click.item_id == 1064 || held_click.item_id == 1069 || held_click.item_id == 1074 || held_click.item_id == 1079)
+        && (held_click.item_id == 1049 || held_click.item_id == 1054 || held_click.item_id == 1059 || held_click.item_id == 1064 || held_click.item_id == 1069 || held_click.item_id == 1074 || held_click.item_id == 1079)
         && ((clicked - 25063u16) % 8u16) < 4u16 {
         let ext_cf = clicked + 4u16
         let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, ext_cf)
@@ -4204,9 +4284,12 @@ fn try_wave9_mob_interact(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
     let m = s.mobs[mi]
     if m.kind == crimson.sim.ENTITY_CREEPER && i_held.item_id == 1028 {
         m.creeper_fuse = 1
+        m.boss_phase = 1u8
         s.mobs[mi] = m
         apply_item_durability(mut s, mut c, hidx_i, 1)
         s.bcast.clear()
+        crimson.packets.write_entity_varint_meta(mut s.bcast, mut s.tx, bthr, m.eid, 16u8, 1)
+        crimson.packets.write_entity_bool_meta(mut s.bcast, mut s.tx, bthr, m.eid, 18u8, true)
         crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:item.flintandsteel.use", 6, m.x, m.y, m.z, 1.0f32, 1.0f32, s.tick_count)
         crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:entity.creeper.primed", 5, m.x, m.y, m.z, 1.0f32, 0.5f32, s.tick_count)
         c.outbox.push_bytes(s.bcast.view_of())
@@ -4593,7 +4676,7 @@ fn try_wave13_block_interact(
         if tied_any { return true }
     }
     // R170: Fire Charge (1394) ignites Nether Portal on obsidian or fire on clicked face & consumes 1!
-    if held.item_id == 1394 && held.count > 0u8 && !crimson.survival.is_furnace_block(clicked) && !(clicked >= 13493u16 && clicked <= 13502u16) && !(clicked >= 665u16 && clicked <= 676u16) && !(clicked >= 13612u16 && clicked <= 13623u16) && !(clicked >= 8642u16 && clicked <= 8649u16) {
+    if held.item_id == 1394 && held.count > 0u8 && !crimson.survival.is_furnace_block(clicked) && !crimson.survival.is_chest_block(clicked) && !crimson.survival.is_crafting_table_block(clicked) && !(clicked >= 13493u16 && clicked <= 13502u16) && !(clicked >= 665u16 && clicked <= 676u16) && !(clicked >= 13612u16 && clicked <= 13623u16) && !(clicked >= 17674u16 && clicked <= 17775u16) && !(clicked >= 24943u16 && clicked <= 24954u16) {
         let tx = bx + (if face == 4 { -1 } else if face == 5 { 1 } else { 0 })
         let ty = by + (if face == 0 { -1 } else if face == 1 { 1 } else { 0 })
         let tz = bz + (if face == 2 { -1 } else if face == 3 { 1 } else { 0 })

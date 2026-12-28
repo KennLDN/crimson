@@ -331,8 +331,12 @@ pub fn redstone_wire_state(power: i32, north: bool, south: bool, east: bool, wes
     BLOCK_REDSTONE_WIRE_MIN + e * 432u16 + n * 144u16 + p * 9u16 + s * 3u16 + w
 }
 
+pub fn is_detector_rail_powered(st: u16) -> bool {
+    st >= 2326u16 && st <= 2337u16
+}
+
 pub fn is_redstone_power_source(st: u16) -> bool {
-    st == BLOCK_REDSTONE_BLOCK || st == BLOCK_REDSTONE_TORCH_LIT || is_lever_powered(st) || is_button_powered(st)
+    st == BLOCK_REDSTONE_BLOCK || st == BLOCK_REDSTONE_TORCH_LIT || is_lever_powered(st) || is_button_powered(st) || is_detector_rail_powered(st)
 }
 
 /// Exact Vanilla redstone_wire directional output power check.

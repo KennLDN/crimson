@@ -228,7 +228,8 @@ pub fn is_compostable_item(item_id: i32) -> bool {
     // Seeds, wheat, leaves, saplings, apples, carrots, potatoes, kelp, sweet berries, bread, pumpkin pie, flowers
     item_id == 1088 || item_id == 1089 || item_id == 1030 || item_id == 1403
         || item_id == 1404 || item_id == 1090 || item_id == 1417
-        || (item_id >= 40 && item_id <= 60) // saplings/leaves
+        || (item_id >= 89 && item_id <= 98) // saplings
+        || (item_id >= 227 && item_id <= 240) // leaves
 }
 
 pub fn is_conduit_frame_block(st: u16) -> bool {

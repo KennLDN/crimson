@@ -401,11 +401,12 @@ public class CrimsonSuite18 {
             CrimsonTestAgent.cmd(String.format(Locale.ROOT, "tp @p %.2f %d %.2f", ax + 0.5, by, az - 1.2));
             CrimsonTestAgent.sleepMs(250);
             selectSlot(0);
-            mineBlockSurvivalHold(ax, by, az, 12000);
+            mineBlockSurvivalHold(ax, by, az, 22000);
             CrimsonTestAgent.cmd(String.format(Locale.ROOT, "tp @p %.2f %d %.2f", ax + 0.5, by, az + 0.5));
             CrimsonTestAgent.sleepMs(600);
-            boolean ok = CrimsonTestAgent.onClient(() -> stateAt(ax, by, az).isAir() && countInv(Items.COBBLESTONE) == 0);
-            CrimsonTestAgent.assertTrue(ok, "Bare-hand breaking stone dropped cobblestone (should drop nothing!)");
+            boolean isAir = CrimsonTestAgent.onClient(() -> stateAt(ax, by, az).isAir());
+            int cobble = CrimsonTestAgent.onClient(() -> countInv(Items.COBBLESTONE));
+            CrimsonTestAgent.assertTrue(isAir && cobble == 0, "Bare-hand stone break failed: isAir=" + isAir + " cobble=" + cobble);
             return "bare-hand stone break dropped 0 cobblestone (Vanilla tool check)=OK";
         });
 

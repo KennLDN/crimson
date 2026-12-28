@@ -190,6 +190,7 @@ pub struct Conn {
     pub exhaustion: f32,
     pub fall_distance: f64,
     pub invuln_ticks: i32,
+    pub last_hurt_dmg: f32,
     pub last_attack_tick: i64,
     pub regen_ticks: i32,
     pub dead: bool,
@@ -341,6 +342,7 @@ pub fn Conn.new(fd: i32) -> Conn {
         exhaustion: 0.0f32,
         fall_distance: 0.0,
         invuln_ticks: 0,
+        last_hurt_dmg: 0.0f32,
         last_attack_tick: -100i64,
         regen_ticks: 0,
         dead: false,
@@ -580,6 +582,16 @@ struct BreathCloud {
     pub ttl: i32,
 }
 
+@derive(Copy)
+pub struct PendingDispArmor {
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub slot: u8,
+    pub item: crimson.survival.ItemStack,
+}
+
 pub struct Server {
     pub conns: Vec<Option<Conn>>,
     pub active_fds: Vec<i32>,
@@ -716,6 +728,8 @@ pub struct Server {
     pub mob_air: Map<i32, i32>,
     pub mob_no_gravity: Map<i32, bool>,
     pub mob_invuln: Map<i32, bool>,
+    pub mob_effects: Vec<(i32, i32, i32, i32)>,
+    pub pending_disp_armors: Vec<PendingDispArmor>,
     pub query_challenge: i32,
     pub ops_list: Vec<Vec<u8>>,
     pub enforce_op: bool,
@@ -1083,6 +1097,8 @@ pub fn Server.new(
         mob_air: Map.new(),
         mob_no_gravity: Map.new(),
         mob_invuln: Map.new(),
+        mob_effects: [],
+        pending_disp_armors: [],
         query_challenge: 13374291,
         ops_list: [],
         enforce_op: false,
@@ -1733,6 +1749,47 @@ fn run_tick(
         flush_plugin_edits(mut s, mut poll)
     }
     let tp_ent0 = std.sys.Clock.now()
+    if s.pending_disp_armors.len() > 0u64 {
+        let pdas: Vec<PendingDispArmor> = []
+        for pi_cp in 0u64..s.pending_disp_armors.len() {
+            pdas.push(s.pending_disp_armors[pi_cp])
+        }
+        s.pending_disp_armors.clear()
+        for pi_da in 0u64..pdas.len() {
+            let pda = pdas[pi_da]
+            let pdim = pda.dim; let ptx = pda.x; let pty = pda.y; let ptz = pda.z; let peq_slot = pda.slot; let parm = pda.item
+            let fx_a = ptx.to_f64() + 0.5
+            let fy_a = pty.to_f64() + 0.5
+            let fz_a = ptz.to_f64() + 0.5
+            let eq_fd: i32 = -1
+            for pfi_a in 0u64..s.active_fds.len() {
+                let afd_a = s.active_fds[pfi_a]
+                if s.conns[afd_a.to_u64()] is .Some(pc_a) {
+                    if pc_a.state == .Play && !pc_a.dead && pc_a.dim == pdim && pc_a.gamemode != 3 {
+                        let adx = pc_a.x - fx_a; let ady = (pc_a.y + 0.9) - fy_a; let adz = pc_a.z - fz_a
+                        if adx * adx + adz * adz <= 1.25 && ady >= -1.5 && ady <= 1.5 && pc_a.inv.slots[peq_slot.to_u64()].is_empty() {
+                            eq_fd = afd_a
+                            break
+                        }
+                    }
+                }
+            }
+            if eq_fd >= 0 {
+                let eidx = eq_fd.to_u64()
+                let eheld = std.Vec.replace(mut s.conns, eidx, .None) ?? .None
+                if eheld is .Some(ec) {
+                    ec.inv.slots[peq_slot.to_u64()] = parm
+                    let st_id_a = crimson.survival.Inventory.next_state(mut ec.inv)
+                    crimson.packets.write_container_set_slot(mut ec.outbox, mut s.tx, ec.compression_threshold, 0, st_id_a, peq_slot.to_i16(), parm)
+                    broadcast_player_equipment(mut s, mut poll, ec)
+                    flush_or_dirty(mut s, mut poll, mut ec)
+                    let _ = std.Vec.replace(mut s.conns, eidx, .Some(move ec)) ?? .None
+                }
+            } else {
+                spawn_item_entity_world(mut s, mut poll, pdim, parm, fx_a, fy_a, fz_a, 0.0, 0.1, 0.0, 10)
+            }
+        }
+    }
     if s.vehicles.len() > 0u64 || s.sculk_sensors.len() > 0u64 || s.daylight_detectors.len() > 0u64 || s.active_detector_rails.len() > 0u64 || s.timed_resets.len() > 0u64 {
         tick_vehicles_and_tech(mut s, mut poll)
     }
@@ -1884,7 +1941,7 @@ fn run_tick(
             c.actions_this_tick = 0u32
             if c.state == .Play {
                 c.stat_play_time += 1
-                if c.invuln_ticks > 0 { c.invuln_ticks -= 1 }
+                if c.invuln_ticks > 0 { c.invuln_ticks -= 1; if c.invuln_ticks == 0 { c.last_hurt_dmg = 0.0f32 } }
                 if c.portal_cd > 0 { c.portal_cd -= 1 }
                 if c.awaiting_tp_ticks > 0 {
                     c.awaiting_tp_ticks -= 1
