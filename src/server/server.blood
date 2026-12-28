@@ -120,6 +120,7 @@ pub struct LiveVehicle {
     pub pitch: f32,
     pub rider_fd: i32,
     pub fuel_ticks: i32,
+    pub hit_dmg: f32,
     pub dead: bool,
 }
 
@@ -725,6 +726,8 @@ pub struct Server {
     pub mob_silent: Map<i32, bool>,
     pub mob_glowing: Map<i32, bool>,
     pub mob_has_helmet: Map<i32, bool>,
+    pub item_frame_items: Map<i32, crimson.survival.ItemStack>,
+    pub item_frame_rot: Map<i32, i32>,
     pub mob_air: Map<i32, i32>,
     pub mob_no_gravity: Map<i32, bool>,
     pub mob_invuln: Map<i32, bool>,
@@ -1094,6 +1097,8 @@ pub fn Server.new(
         mob_silent: Map.new(),
         mob_glowing: Map.new(),
         mob_has_helmet: Map.new(),
+        item_frame_items: Map.new(),
+        item_frame_rot: Map.new(),
         mob_air: Map.new(),
         mob_no_gravity: Map.new(),
         mob_invuln: Map.new(),
@@ -2101,7 +2106,7 @@ fn run_tick(
                         }
                     }
                     let feet_water = feet_st >= 89u16 && feet_st <= 104u16
-                    let in_lava = (feet_st >= 105u16 && feet_st <= 120u16) || (head_st >= 105u16 && head_st <= 120u16)
+                    let in_lava = (feet_st >= 105u16 && feet_st <= 120u16) || (head_st >= 105u16 && head_st <= 120u16) || feet_st == 11611u16
                     let fire_bid_env = s.ff_tables.states[s.ff_tables.fire_ids[0u64].to_u64()].block_id
                     let in_soul_fire = feet_st == 5443u16 || head_st == 5443u16
                     let in_fire = in_soul_fire || (feet_st.to_u64() < s.block_meta.states.len() && s.block_meta.states[feet_st.to_u64()].block_id == fire_bid_env)
@@ -2116,24 +2121,24 @@ fn run_tick(
                     tick_player_wave13_env(mut s, mut poll, mut c, pbx, pby, pbz, feet_st, below_env)
                     let fire_gr = gr_bool(s, "fire_damage")
                     let fp_max = conn_fire_prot_max(c)
-                    if on_magma && !conn_has_effect(c, 11) && fire_gr && (s.tick_count % 10i64) == 0i64 {
+                    if on_magma && !conn_has_effect(c, 11) && fire_gr {
                         apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_HOT_FLOOR, -1, "discovered the floor was lava")
                     }
-                    if (in_lit_campfire || in_lit_soul_cf) && !conn_has_effect(c, 11) && fire_gr && (s.tick_count % 10i64) == 0i64 {
+                    if (in_lit_campfire || in_lit_soul_cf) && !conn_has_effect(c, 11) && fire_gr {
                         let cf_dmg = if in_lit_soul_cf { 2.0f32 } else { 1.0f32 }
                         apply_damage(mut s, mut poll, mut c, cf_dmg, crimson.packets.DAMAGE_CAMPFIRE, -1, "went up in flames")
                     }
                     if in_lava && !conn_has_effect(c, 11) {
                         let lava_ft = 300 - ((300 * 15 * fp_max) / 100)
                         c.fire_ticks = if lava_ft > 1 { lava_ft } else { 1 }
-                        if fire_gr && (s.tick_count % 10i64) == 0i64 {
+                        if fire_gr {
                             apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_LAVA, -1, "tried to swim in lava")
                         }
                     } else if in_fire && !conn_has_effect(c, 11) {
                         let fire_ft = 160 - ((160 * 15 * fp_max) / 100)
                         let tgt_ft = if fire_ft > 1 { fire_ft } else { 1 }
                         if c.fire_ticks < tgt_ft { c.fire_ticks = tgt_ft }
-                        if fire_gr && (s.tick_count % 10i64) == 0i64 {
+                        if fire_gr {
                             let f_dmg = if in_soul_fire { 2.0f32 } else { 1.0f32 }
                             apply_damage(mut s, mut poll, mut c, f_dmg, crimson.packets.DAMAGE_IN_FIRE, -1, "went up in flames")
                         }

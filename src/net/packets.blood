@@ -2162,15 +2162,19 @@ pub fn write_add_player_entity(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: 
     write_add_entity(mut out, mut tx, thr, eid, uuid_hi, uuid_lo, crimson.blocks.ENTITY_PLAYER, x, y, z, yaw, pitch, 0, 0.0, 0.0, 0.0)
 }
 
-pub fn write_item_entity_metadata(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, item: crimson.survival.ItemStack) {
+pub fn write_entity_slot_meta(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, idx: u8, item: crimson.survival.ItemStack) {
     tx.body.clear()
     crimson.proto.push_varint(mut tx.body, 102)
     crimson.proto.push_varint(mut tx.body, eid)
-    tx.body.push_byte(8u8)
+    tx.body.push_byte(idx)
     crimson.proto.push_varint(mut tx.body, 7)
     push_slot_with_pool(mut tx.body, item, tx.nested_pool, tx.nested_is_bundle, 0)
     tx.body.push_byte(0xFFu8)
     tx.emit(mut out, thr)
+}
+
+pub fn write_item_entity_metadata(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, item: crimson.survival.ItemStack) {
+    write_entity_slot_meta(mut out, mut tx, thr, eid, 8u8, item)
 }
 
 pub fn write_entity_flags_and_air(mut out: std.bytes.Bytes, mut tx: PacketTx, thr: i32, eid: i32, flags: u8, air: i32) {

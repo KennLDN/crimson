@@ -741,6 +741,20 @@ fn resolve_selector_eids(
             let (ok, d2) = selector_matches_common(s, spec, vv.eid, vtn, vtn, false, 0, vv.x, vv.y, vv.z, ox, oy, oz)
             if ok { eids.push(vv.eid); d2s.push(d2) }
         }
+        if c.bobber_eid >= 0 && c.dim == odim && (spec.kind != 4u8 || self_eid == c.bobber_eid) {
+            let (ok, d2) = selector_matches_common(s, spec, c.bobber_eid, "fishing_bobber", "fishing_bobber", false, 0, c.x, c.y, c.z, ox, oy, oz)
+            if ok { eids.push(c.bobber_eid); d2s.push(d2) }
+        }
+        for fi_b in 0u64..s.active_fds.len() {
+            let pfd_b = s.active_fds[fi_b]
+            if pfd_b == c.fd { continue }
+            if s.conns[pfd_b.to_u64()] is .Some(pc_b) {
+                if pc_b.state == .Play && pc_b.dim == odim && pc_b.bobber_eid >= 0 && (spec.kind != 4u8 || self_eid == pc_b.bobber_eid) {
+                    let (ok, d2) = selector_matches_common(s, spec, pc_b.bobber_eid, "fishing_bobber", "fishing_bobber", false, 0, pc_b.x, pc_b.y, pc_b.z, ox, oy, oz)
+                    if ok { eids.push(pc_b.bobber_eid); d2s.push(d2) }
+                }
+            }
+        }
     }
     // Sort by distance if nearest (1) or furthest (2)
     if (spec.sort_mode == 1u8 || spec.sort_mode == 2u8) && eids.len() > 1u64 {
@@ -1186,6 +1200,8 @@ fn apply_summon_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, mob_i
     let send_silent = false
     let no_grav = false
     let send_no_grav = false
+    let cr_ignited = false
+    let cr_fuse: i32 = 30
     let pass_kinds: Vec<i32> = []
     for ki in 0u64..ks.len() {
         let k = ks[ki]
@@ -1247,6 +1263,10 @@ fn apply_summon_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, mob_i
         } else if k == "powered" && nm.kind == crimson.sim.ENTITY_CREEPER {
             nm.is_charged = parse_snbt_bool(v)
             send_powered = true
+        } else if k == "ignited" && nm.kind == crimson.sim.ENTITY_CREEPER {
+            cr_ignited = parse_snbt_bool(v)
+        } else if k == "Fuse" && nm.kind == crimson.sim.ENTITY_CREEPER {
+            cr_fuse = parse_snbt_num_i32(v, 30)
         } else if k == "Tags" && v.len() >= 2u64 && v.byte(0u64) == 91u8 && v.byte(v.len() - 1u64) == 93u8 {
             let tb = std.bytes.Bytes.new()
             for ti in 1u64..(v.len() - 1u64) { tb.push_byte(v.byte(ti)) }
@@ -1317,6 +1337,10 @@ fn apply_summon_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, mob_i
                 }
             }
         }
+    }
+    if nm.kind == crimson.sim.ENTITY_CREEPER && cr_ignited {
+        nm.boss_phase = 1u8
+        nm.creeper_fuse = if cr_fuse >= 30 { 1 } else if cr_fuse <= 0 { 29 } else { 30 - cr_fuse }
     }
     s.mobs[mob_idx] = nm
     s.bcast.clear()
@@ -1412,7 +1436,7 @@ fn init_setblock_container(mut s: Server, dim: i32, bx: i32, by: i32, bz: i32, s
         s.hopper_keys.push(sb_pk)
         s.hopper_dims.insert(sb_pk, dim)
     }
-    if (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) {
+    if (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 37576u16 && st <= 37623u16) {
         let dp_sb: Vec<crimson.survival.ItemStack> = Vec.with_capacity(9)
         for _ in 0..9u64 { dp_sb.push(crimson.survival.ItemStack.empty()) }
         s.dispensers.insert(sb_pk, move dp_sb)
@@ -1576,6 +1600,25 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
             let cm = spawn_mob_world(mut s, mut poll, c.dim, ckind, cx_l, cy_l, cz_l, c.fd)
             crimson.packets.write_add_entity(mut c.outbox, mut s.tx, thr, cm.eid, cm.uuid_hi, cm.uuid_lo, cm.kind, cm.x, cm.y, cm.z, cm.yaw, cm.pitch, 0, 0.0, 0.0, 0.0)
         }
+        // Power any Lightning Rod at strike block or 1 block below (8-tick Vanilla redstone pulse)
+        let lrx = floor_coord(sx); let lry = floor_coord(sy); let lrz = floor_coord(sz)
+        for dy_lr in 0..=1i32 {
+            let rby = lry - dy_lr
+            let lrst = world_get_block_dim(s, c.dim, lrx, rby, lrz)
+            if lrst >= 35450u16 && lrst <= 35473u16 && ((lrst - 35450u16) % 4u16) >= 2u16 {
+                let pwr_lr = lrst - 2u16
+                let _ = world_set_block_dim(mut s, c.dim, lrx, rby, lrz, pwr_lr)
+                s.bcast.clear()
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, lrx, rby, lrz, pwr_lr)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                process_redstone_tick(mut s, mut poll, c.dim, lrx, rby, lrz)
+                s.timed_resets.push(TimedResetRec {
+                    dim: c.dim, x: lrx, y: rby, z: lrz, reset_tick: s.tick_count + 8i64, orig_state: lrst,
+                })
+                break
+            }
+        }
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned lightning_bolt (id=$leid)")
     } else if short == "tnt" {
         let eid = s.next_entity_id
@@ -1653,6 +1696,7 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
             else if short == "egg" { 2u8 }
             else { 1u8 }
         let pvx = 0.0; let pvy = 0.0; let pvz = 0.0
+        let p_flame = false
         if parts.len() >= 6u64 {
             let snbt_m = join_parts_from(parts, 5u64)
             let (mks, mvs) = crimson.cmd_engine.parse_snbt_kv(snbt_m, 58u8)
@@ -1669,6 +1713,8 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
                             pvz = crimson.cmd_engine.parse_coord_f64(mp[2u64], 0.0)
                         }
                     }
+                } else if mks[mki] == "Fire" {
+                    if parse_snbt_num_i32(mvs[mki], 0) > 0 { p_flame = true }
                 }
             }
         }
@@ -1684,10 +1730,13 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
         }
         s.projectiles.push(LiveProjectile {
             eid: peid, dim: c.dim, owner_fd: -1, owner_eid: -1,
-            entity_type: p_etype, st: pst, potion_id: -1i16, flame: false, punch: 0, age: 0, dead: false,
+            entity_type: p_etype, st: pst, potion_id: -1i16, flame: p_flame, punch: 0, age: 0, dead: false,
         })
         s.bcast.clear()
         crimson.packets.write_add_entity(mut s.bcast, mut s.tx, bthr, peid, puhi, pulo, p_etype, sx, sy, sz, 0.0f32, 0.0f32, 0, pvx, pvy, pvz)
+        if p_flame {
+            crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, bthr, peid, 0u8, 0x01u8)
+        }
         c.outbox.push_bytes(s.bcast.view_of())
         broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned $short (id=$peid)")
@@ -1698,17 +1747,37 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
             else if short == "tnt_minecart" { crimson.tech_mechanics.ENT_TNT_MINECART }
             else if short == "hopper_minecart" { crimson.tech_mechanics.ENT_HOPPER_MINECART }
             else { crimson_mobs.entity_tables.find_entity_type(s.entity_reg, short) }
+        let vvx = 0.0; let vvy = 0.0; let vvz = 0.0
+        if parts.len() >= 6u64 {
+            let snbt_v = join_parts_from(parts, 5u64)
+            let (vks, vvs) = crimson.cmd_engine.parse_snbt_kv(snbt_v, 58u8)
+            for vki in 0u64..vks.len() {
+                if vks[vki] == "Motion" {
+                    let vv_s = vvs[vki].trim()
+                    if vv_s.starts_with("[") && vv_s.ends_with("]") && vv_s.len() >= 2u64 {
+                        let inner_v = crimson.cmd_engine.str_slice(vv_s, 1u64, vv_s.len() - 1u64)
+                        let vp: Vec<str> = []
+                        for part_v in inner_v.split(",") { vp.push(part_v.trim()) }
+                        if vp.len() >= 3u64 {
+                            vvx = crimson.cmd_engine.parse_coord_f64(vp[0u64], 0.0)
+                            vvy = crimson.cmd_engine.parse_coord_f64(vp[1u64], 0.0)
+                            vvz = crimson.cmd_engine.parse_coord_f64(vp[2u64], 0.0)
+                        }
+                    }
+                }
+            }
+        }
         let veid = s.next_entity_id
         s.next_entity_id += 1
         let uhi = next_rand(mut s)
         let ulo = next_rand(mut s)
         s.vehicles.push(LiveVehicle {
             eid: veid, dim: c.dim, uuid_hi: uhi, uuid_lo: ulo, kind: if vkind >= 0 { vkind } else { crimson.tech_mechanics.ENT_MINECART },
-            x: sx, y: sy, z: sz, vx: 0.0, vz: 0.0, yaw: c.yaw, pitch: 0.0f32,
-            rider_fd: -1, fuel_ticks: 0, dead: false,
+            x: sx, y: sy, z: sz, vx: vvx, vz: vvz, yaw: c.yaw, pitch: 0.0f32,
+            rider_fd: -1, fuel_ticks: 0, hit_dmg: 0.0f32, dead: false,
         })
         s.bcast.clear()
-        crimson.packets.write_add_entity(mut s.bcast, mut s.tx, bthr, veid, uhi, ulo, if vkind >= 0 { vkind } else { crimson.tech_mechanics.ENT_MINECART }, sx, sy, sz, c.yaw, 0.0f32, 0, 0.0, 0.0, 0.0)
+        crimson.packets.write_add_entity(mut s.bcast, mut s.tx, bthr, veid, uhi, ulo, if vkind >= 0 { vkind } else { crimson.tech_mechanics.ENT_MINECART }, sx, sy, sz, c.yaw, 0.0f32, 0, vvx, vvy, vvz)
         c.outbox.push_bytes(s.bcast.view_of())
         broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned $short (id=$veid)")
@@ -2144,6 +2213,10 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                 if teid == c.entity_id {
                     let v_d: f64 = if dpath == "Health" { c.health.to_f64() }
                         else if dpath == "XpLevel" { c.xp_level.to_f64() }
+                        else if dpath == "XpTotal" { c.xp_total.to_f64() }
+                        else if dpath == "Pos[0]" { c.x }
+                        else if dpath == "Pos[1]" { c.y }
+                        else if dpath == "Pos[2]" { c.z }
                         else if dpath == "foodLevel" { c.food.to_f64() }
                         else if dpath == "Air" { c.air_supply.to_f64() }
                         else if dpath == "HurtTime" { c.invuln_ticks.to_f64() }
@@ -2155,12 +2228,30 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                         if !s.mobs[mi].dead && s.mobs[mi].eid == teid {
                             let mm = s.mobs[mi]
                             let v_m: f64 = if dpath == "Health" { mm.health.to_f64() }
+                                else if dpath == "Pos[0]" { mm.x }
+                                else if dpath == "Pos[1]" { mm.y }
+                                else if dpath == "Pos[2]" { mm.z }
                                 else if dpath == "Fire" { mm.fire_ticks.to_f64() }
                                 else if dpath == "HurtTime" { mm.invuln_ticks.to_f64() }
                                 else if dpath == "Size" { mm.size.to_f64() }
+                                else if dpath == "Sitting" { if mm.boss_phase == 1u8 { 1.0 } else { 0.0 } }
                                 else { 1.0 }
                             s.last_cmd_result = floor_coord(v_m * dscale)
                             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Entity $teid has data: {Health:${mm.health}f, Pos:[${mm.x}d,${mm.y}d,${mm.z}d]}")
+                            break
+                        }
+                    }
+                    for vi_d in 0u64..s.vehicles.len() {
+                        if !s.vehicles[vi_d].dead && s.vehicles[vi_d].eid == teid {
+                            let vv_d = s.vehicles[vi_d]
+                            let v_v: f64 = if dpath == "Pos[0]" { vv_d.x }
+                                else if dpath == "Pos[1]" { vv_d.y }
+                                else if dpath == "Pos[2]" { vv_d.z }
+                                else if dpath == "Motion[0]" { vv_d.vx }
+                                else if dpath == "Motion[2]" { vv_d.vz }
+                                else { 1.0 }
+                            s.last_cmd_result = floor_coord(v_v * dscale)
+                            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Entity $teid has data: {Pos:[${vv_d.x}d,${vv_d.y}d,${vv_d.z}d]}")
                             break
                         }
                     }
@@ -4031,7 +4122,10 @@ fn give_item_to_target_conn(mut s: Server, mut poll: std.sys.Poller, mut target:
         if pot_override >= 0i16 {
             let pst = crimson.survival.ItemStack.with_potion(1295, 1u8, pot_override)
             for _ in 0..clamped_cnt {
-                let _ = inv_add_stack(s, mut target.inv, pst)
+                let pleft = inv_add_stack(s, mut target.inv, pst)
+                if pleft > 0u8 {
+                    spawn_item_entity_world(mut s, mut poll, target.dim, crimson.survival.ItemStack.with_count(pst, pleft), target.x, target.y + 0.5, target.z, 0.0, 0.0, 0.0, 0)
+                }
             }
             let st_id0 = crimson.survival.Inventory.next_state(mut target.inv)
             crimson.packets.write_container_set_content(mut target.outbox, mut s.tx, thr, 0, st_id0, target.inv.slots, target.inv.carried)
@@ -4205,9 +4299,15 @@ fn give_item_to_target_conn(mut s: Server, mut poll: std.sys.Poller, mut target:
                             }
                         }
                         if crimson.survival.ItemStack.has_any_components(gst) || gst.is_stored_ench {
-                            let _ = inv_add_stack(s, mut target.inv, gst)
+                            let gleft = inv_add_stack(s, mut target.inv, gst)
+                            if gleft > 0u8 {
+                                spawn_item_entity_world(mut s, mut poll, target.dim, crimson.survival.ItemStack.with_count(gst, gleft), target.x, target.y + 0.5, target.z, 0.0, 0.0, 0.0, 0)
+                            }
                         } else {
-                            let _ = inv_add_item(s, mut target.inv, iid, clamped_cnt.to_u8())
+                            let gleft = inv_add_item(s, mut target.inv, iid, clamped_cnt.to_u8())
+                            if gleft > 0u8 {
+                                spawn_item_entity_world(mut s, mut poll, target.dim, crimson.survival.ItemStack.of(iid, gleft), target.x, target.y + 0.5, target.z, 0.0, 0.0, 0.0, 0)
+                            }
                         }
                         fire_inv_adv(mut s, mut target, iid)
                     }

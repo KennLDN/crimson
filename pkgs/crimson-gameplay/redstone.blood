@@ -738,6 +738,12 @@ fn state_get_signal(
     if state >= 2326u16 && state <= 2337u16 {
         return 15i32
     }
+    if state >= 13387u16 && state <= 13410u16 {
+        return get_container_analog(w, pos)
+    }
+    if state >= 32596u16 && state <= 33075u16 {
+        return meta.get_prop(state, crimson_gameplay.block_meta.PNAME_POWER)
+    }
     0i32
 }
 
@@ -772,6 +778,9 @@ fn state_get_direct_signal(
             return 15i32
         }
         return 0i32
+    }
+    if state >= 13387u16 && state <= 13410u16 {
+        return if dir == DIR_UP { get_container_analog(w, pos) } else { 0i32 }
     }
     if k == crimson_gameplay.redstone_tables.RK_PRESSURE_PLATE {
         if dir == DIR_UP && is_bool_true(meta.get_prop(state, crimson_gameplay.block_meta.PNAME_POWERED)) {

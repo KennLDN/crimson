@@ -567,28 +567,62 @@ fn close_open_container(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) ne
             spawn_item_in_front(mut s, mut poll, mut c, crimson.survival.ItemStack.with_count(car, left))
         }
     }
+    let prev_bp1 = c.open_block_pos
+    let prev_bp2 = c.open_block_pos2
+    let prev_mt = c.open_menu_type
     c.open_container_id = 0
     c.open_menu_type = 0
     c.open_block_pos = 0i64
     c.open_block_pos2 = 0i64
     c.drag_mode = -1
     c.drag_slots.clear()
+    if prev_mt == crimson.packets.MENU_GENERIC_9X3 || prev_mt == crimson.packets.MENU_GENERIC_9X6 {
+        if prev_bp1 != 0i64 && prev_bp1 != -1i64 {
+            let (td1, tx1, ty1, tz1) = crimson.proto.unpack_dim_block_pos(prev_bp1)
+            let tst1 = world_get_block_dim(s, td1, tx1, ty1, tz1)
+            if tst1 >= 13387u16 && tst1 <= 13410u16 { on_block_changed(mut s, td1, tx1, ty1, tz1) }
+        }
+        if prev_bp2 != 0i64 && prev_bp2 != -1i64 {
+            let (td2, tx2, ty2, tz2) = crimson.proto.unpack_dim_block_pos(prev_bp2)
+            let tst2 = world_get_block_dim(s, td2, tx2, ty2, tz2)
+            if tst2 >= 13387u16 && tst2 <= 13410u16 { on_block_changed(mut s, td2, tx2, ty2, tz2) }
+        }
+    }
     sync_active_container(mut s, mut c)
 }
 
-fn consume_craft_inputs(mut c: Conn, is_table: bool) {
+fn craft_remainder_item(item_id: i32) -> i32 {
+    if item_id == 1152 || item_id == 1153 || item_id == 1154 || item_id == 1158 { return 1151 } // buckets -> bucket
+    if item_id == 1559 || item_id == 1466 || item_id == 1295 { return 1294 } // honey_bottle/dragon_breath/potion -> glass_bottle
+    if item_id == 1084 || item_id == 1465 || item_id == 1427 || item_id == 1518 { return 1029 } // stews -> bowl
+    0
+}
+
+fn consume_craft_inputs(s: Server, mut c: Conn, is_table: bool) {
     if is_table {
         for i in 1..10u64 {
             let st = c.craft3[i]
             if !st.is_empty() {
-                c.craft3[i] = if st.count > 1u8 { crimson.survival.ItemStack.with_count(st, st.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                let rem = craft_remainder_item(st.item_id)
+                if st.count > 1u8 {
+                    c.craft3[i] = crimson.survival.ItemStack.with_count(st, st.count - 1u8)
+                    if rem > 0 { let _ = inv_add_stack(s, mut c.inv, crimson.survival.ItemStack.of(rem, 1u8)) }
+                } else {
+                    c.craft3[i] = if rem > 0 { crimson.survival.ItemStack.of(rem, 1u8) } else { crimson.survival.ItemStack.empty() }
+                }
             }
         }
     } else {
         for i in 1..5u64 {
             let st = c.inv.slots[i]
             if !st.is_empty() {
-                c.inv.slots[i] = if st.count > 1u8 { crimson.survival.ItemStack.with_count(st, st.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                let rem = craft_remainder_item(st.item_id)
+                if st.count > 1u8 {
+                    c.inv.slots[i] = crimson.survival.ItemStack.with_count(st, st.count - 1u8)
+                    if rem > 0 { let _ = inv_add_stack(s, mut c.inv, crimson.survival.ItemStack.of(rem, 1u8)) }
+                } else {
+                    c.inv.slots[i] = if rem > 0 { crimson.survival.ItemStack.of(rem, 1u8) } else { crimson.survival.ItemStack.empty() }
+                }
             }
         }
     }
@@ -853,7 +887,7 @@ fn handle_container_click(
                 if can_take {
                     let nc = if c.inv.carried.is_empty() { out_st.count } else { c.inv.carried.count + out_st.count }
                     c.inv.carried = crimson.survival.ItemStack.with_count(out_st, nc)
-                    consume_craft_inputs(mut c, cid != 0)
+                    consume_craft_inputs(s, mut c, cid != 0)
                     fire_inv_adv(mut s, mut c, out_st.item_id)
                 }
             }
@@ -959,7 +993,7 @@ fn handle_container_click(
                 if left == out_st.count { break }
                 fire_inv_adv(mut s, mut c, out_st.item_id)
                 fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_RECIPE_UNLOCKED, s.anvil_lut.item_name(out_st.item_id))
-                consume_craft_inputs(mut c, cid != 0)
+                consume_craft_inputs(s, mut c, cid != 0)
                 if left > 0u8 { break }
             }
         } else if si >= 0 {
@@ -1259,6 +1293,43 @@ fn handle_container_click(
                         set_menu_slot(mut s, mut c, cid, si, if left > 0u8 { crimson.survival.ItemStack.with_count(cur, left) } else { crimson.survival.ItemStack.empty() })
                     }
                 }
+            }
+        }
+    } else if mode == 2 && si >= 0 && (is_craft_out || is_furnace_out) {
+        let hb_o: i32 = if button >= 0i8 && button < 9i8 { 36 + button.to_i32() } else if button == 40i8 { 45 } else { -1 }
+        if hb_o >= 0 && c.inv.slots[hb_o.to_u64()].is_empty() {
+            if is_craft_out {
+                if cid == 0 { recompute_craft2(s, mut c) } else { recompute_craft3(s, mut c) }
+                let out_st = get_menu_slot(s, c, cid, 0)
+                if !out_st.is_empty() {
+                    c.inv.slots[hb_o.to_u64()] = out_st
+                    consume_craft_inputs(s, mut c, cid != 0)
+                    fire_inv_adv(mut s, mut c, out_st.item_id)
+                }
+            } else if is_furnace_out {
+                let out_st = get_menu_slot(s, c, cid, 2)
+                if !out_st.is_empty() {
+                    c.inv.slots[hb_o.to_u64()] = out_st
+                    set_menu_slot(mut s, mut c, cid, 2, crimson.survival.ItemStack.empty())
+                    add_player_xp(mut s, mut c, out_st.count.to_i32())
+                }
+            }
+        }
+    } else if mode == 4 && si >= 0 && (is_craft_out || is_furnace_out) {
+        if is_craft_out {
+            if cid == 0 { recompute_craft2(s, mut c) } else { recompute_craft3(s, mut c) }
+            let out_st = get_menu_slot(s, c, cid, 0)
+            if !out_st.is_empty() {
+                consume_craft_inputs(s, mut c, cid != 0)
+                fire_inv_adv(mut s, mut c, out_st.item_id)
+                spawn_item_in_front(mut s, mut poll, mut c, out_st)
+            }
+        } else if is_furnace_out {
+            let out_st = get_menu_slot(s, c, cid, 2)
+            if !out_st.is_empty() {
+                set_menu_slot(mut s, mut c, cid, 2, crimson.survival.ItemStack.empty())
+                add_player_xp(mut s, mut c, out_st.count.to_i32())
+                spawn_item_in_front(mut s, mut poll, mut c, out_st)
             }
         }
     } else if mode == 2 && si >= 0 && !is_craft_out && !is_furnace_out && !is_ws_out {

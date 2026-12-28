@@ -89,6 +89,25 @@ fn spawn_item_in_front(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, sta
     spawn_item_entity(mut s, mut poll, mut c, stack, c.x, c.y + 1.32, c.z, vx, vy, vz, 40)
 }
 
+fn block_has_collision(s: Server, st: u16) -> bool {
+    let idx = st.to_u64()
+    if idx < s.collision_tables.states.len() {
+        let sid = s.collision_tables.states[idx].shape_id.to_u64()
+        if sid < s.collision_tables.shapes.len() {
+            return s.collision_tables.shapes[sid].count > 0u16
+        }
+    }
+    s.tables.is_solid(st)
+}
+
+fn block_is_full_solid(s: Server, st: u16) -> bool {
+    let idx = st.to_u64()
+    if idx < s.block_meta.states.len() {
+        return (s.block_meta.states[idx].flags & crimson_gameplay.block_meta.FLAG_FULL_COLLISION) != 0u8
+    }
+    s.tables.is_solid(st)
+}
+
 fn is_fireproof_item(iid: i32) -> bool {
     iid == 123 || iid == 142 || iid == 1046 || iid == 1047
         || (iid >= 1078 && iid <= 1082)
@@ -153,7 +172,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
             it.vz += ifz * 2.5
             let inx = it.x + it.vx
             let inz = it.z + it.vz
-            if !s.tables.is_solid(world_get_block_dim(s, it.dim, floor_coord(inx), floor_coord(it.y), floor_coord(inz))) {
+            if !block_has_collision(s, world_get_block_dim(s, it.dim, floor_coord(inx), floor_coord(it.y), floor_coord(inz))) {
                 it.x = inx; it.z = inz
             }
             it.vx *= 0.85; it.vz *= 0.85
@@ -165,24 +184,24 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
         }
 
         // Exact axis-separated Vanilla ItemEntity physics (0.25x0.25 AABB, half=0.125):
-        // Never teleports up into adjacent solid blocks (e.g. 2x2 dark oak trunks) and
-        // re-checks floor support every tick so items fall if the supporting block is broken.
+        // Uses real per-state collision shapes so items sit cleanly on non-colliding blocks
+        // (pressure plates, rails, torches, wires, buttons, flowers) without getting ejected.
         let half_it = 0.125
         if it.on_ground {
             let sup_st = world_get_block_dim(s, it.dim, floor_coord(it.x), floor_coord(it.y - 0.06), floor_coord(it.z))
-            if !s.tables.is_solid(sup_st) {
+            if !block_has_collision(s, sup_st) {
                 it.on_ground = false
             }
         }
-        // If embedded inside a solid block (e.g. block placed on top), push out toward nearest open neighbor
+        // If embedded inside a full-collision block (e.g. block placed on top), push out toward nearest open neighbor
         let cur_b = world_get_block_dim(s, it.dim, floor_coord(it.x), floor_coord(it.y + 0.05), floor_coord(it.z))
-        if s.tables.is_solid(cur_b) {
+        if block_is_full_solid(s, cur_b) {
             let ibx = floor_coord(it.x); let iby = floor_coord(it.y + 0.05); let ibz = floor_coord(it.z)
-            if !s.tables.is_solid(world_get_block_dim(s, it.dim, ibx - 1, iby, ibz)) { it.vx = -0.1; it.x = ibx.to_f64() - half_it; it.on_ground = false }
-            else if !s.tables.is_solid(world_get_block_dim(s, it.dim, ibx + 1, iby, ibz)) { it.vx = 0.1; it.x = (ibx + 1).to_f64() + half_it; it.on_ground = false }
-            else if !s.tables.is_solid(world_get_block_dim(s, it.dim, ibx, iby, ibz - 1)) { it.vz = -0.1; it.z = ibz.to_f64() - half_it; it.on_ground = false }
-            else if !s.tables.is_solid(world_get_block_dim(s, it.dim, ibx, iby, ibz + 1)) { it.vz = 0.1; it.z = (ibz + 1).to_f64() + half_it; it.on_ground = false }
-            else if !s.tables.is_solid(world_get_block_dim(s, it.dim, ibx, iby + 1, ibz)) { it.y = (iby + 1).to_f64() + 0.05; it.on_ground = false }
+            if !block_has_collision(s, world_get_block_dim(s, it.dim, ibx - 1, iby, ibz)) { it.vx = -0.1; it.x = ibx.to_f64() - half_it; it.on_ground = false }
+            else if !block_has_collision(s, world_get_block_dim(s, it.dim, ibx + 1, iby, ibz)) { it.vx = 0.1; it.x = (ibx + 1).to_f64() + half_it; it.on_ground = false }
+            else if !block_has_collision(s, world_get_block_dim(s, it.dim, ibx, iby, ibz - 1)) { it.vz = -0.1; it.z = ibz.to_f64() - half_it; it.on_ground = false }
+            else if !block_has_collision(s, world_get_block_dim(s, it.dim, ibx, iby, ibz + 1)) { it.vz = 0.1; it.z = (ibz + 1).to_f64() + half_it; it.on_ground = false }
+            else if !block_has_collision(s, world_get_block_dim(s, it.dim, ibx, iby + 1, ibz)) { it.y = (iby + 1).to_f64() + 0.05; it.on_ground = false }
         }
         let moved_it = false
         if !it.on_ground || (it.vx * it.vx + it.vz * it.vz) > 0.00001 {
@@ -196,7 +215,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
             if it.vy < 0.0 {
                 let by = floor_coord(ny)
                 let below = world_get_block_dim(s, it.dim, fx, by, fz)
-                if s.tables.is_solid(below) {
+                if block_has_collision(s, below) {
                     it.y = (by + 1).to_f64() + 0.01
                     it.vy = 0.0
                     it.on_ground = true
@@ -207,7 +226,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
             } else if it.vy > 0.0 {
                 let cy = floor_coord(ny + 0.25)
                 let above = world_get_block_dim(s, it.dim, fx, cy, fz)
-                if s.tables.is_solid(above) {
+                if block_has_collision(s, above) {
                     it.y = cy.to_f64() - 0.251
                     it.vy = 0.0
                 } else {
@@ -220,7 +239,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
             if it.vx != 0.0 {
                 let nx = it.x + it.vx
                 let edge_x = if it.vx > 0.0 { nx + half_it } else { nx - half_it }
-                if s.tables.is_solid(world_get_block_dim(s, it.dim, floor_coord(edge_x), fy, fz)) {
+                if block_has_collision(s, world_get_block_dim(s, it.dim, floor_coord(edge_x), fy, fz)) {
                     it.vx = 0.0
                 } else {
                     it.x = nx
@@ -231,7 +250,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
             if it.vz != 0.0 {
                 let nz = it.z + it.vz
                 let edge_z = if it.vz > 0.0 { nz + half_it } else { nz - half_it }
-                if s.tables.is_solid(world_get_block_dim(s, it.dim, fx2, fy, floor_coord(edge_z))) {
+                if block_has_collision(s, world_get_block_dim(s, it.dim, fx2, fy, floor_coord(edge_z))) {
                     it.vz = 0.0
                 } else {
                     it.z = nz
@@ -2935,7 +2954,7 @@ fn apply_damage(
     }
     let thr_blk = crimson.proto.COMPRESSION_THRESHOLD
     // Shield Blocking (1471): directional front-hemisphere block for melee & projectile attacks!
-    if c.is_blocking && (damage_type == crimson.packets.DAMAGE_MOB_ATTACK || damage_type == crimson.packets.DAMAGE_PLAYER_ATTACK || damage_type == crimson.packets.DAMAGE_ARROW) {
+    if c.is_blocking && (damage_type == crimson.packets.DAMAGE_MOB_ATTACK || damage_type == crimson.packets.DAMAGE_PLAYER_ATTACK || damage_type == crimson.packets.DAMAGE_ARROW || damage_type == crimson.packets.DAMAGE_EXPLOSION || damage_type == crimson.packets.DAMAGE_PLAYER_EXPLOSION) {
         let sh_slot: i64 = if c.inv.slots[45].item_id == 1471 { 45i64 }
             else if c.inv.slots[36 + c.held_slot].item_id == 1471 { (36 + c.held_slot).to_i64() }
             else { -1i64 }
@@ -3399,6 +3418,52 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Teleported to $dest_label")
             return
         }
+        if parts[1].starts_with("@e") {
+            let teids = resolve_selector_eids(mut s, c, parts[1], c.x, c.y, c.z, c.dim, c.entity_id)
+            let moved_e: i32 = 0
+            for ti_e in 0u64..teids.len() {
+                let te = teids[ti_e]
+                for mi_t in 0u64..s.mobs.len() {
+                    if !s.mobs[mi_t].dead && s.mobs[mi_t].eid == te {
+                        let mt = s.mobs[mi_t]
+                        mt.dim = eff_dim; mt.x = dx; mt.y = dy; mt.z = dz; mt.vx = 0.0; mt.vy = 0.0; mt.vz = 0.0
+                        s.mobs[mi_t] = mt
+                        s.bcast.clear()
+                        crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, mt.eid, mt.x, mt.y, mt.z, mt.yaw, mt.pitch, mt.on_ground)
+                        if c.dim == eff_dim { c.outbox.push_bytes(s.bcast.view_of()) }
+                        broadcast_dim(mut s, mut poll, eff_dim, s.bcast.view_of(), c.fd)
+                        moved_e += 1
+                    }
+                }
+                for ii_t in 0u64..s.items.len() {
+                    if !s.items[ii_t].dead && s.items[ii_t].eid == te {
+                        let it_t = s.items[ii_t]
+                        it_t.dim = eff_dim; it_t.x = dx; it_t.y = dy; it_t.z = dz; it_t.vx = 0.0; it_t.vy = 0.0; it_t.vz = 0.0
+                        s.items[ii_t] = it_t
+                        s.bcast.clear()
+                        crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, it_t.eid, it_t.x, it_t.y, it_t.z, 0.0f32, 0.0f32, true)
+                        if c.dim == eff_dim { c.outbox.push_bytes(s.bcast.view_of()) }
+                        broadcast_dim(mut s, mut poll, eff_dim, s.bcast.view_of(), c.fd)
+                        moved_e += 1
+                    }
+                }
+                for vi_t in 0u64..s.vehicles.len() {
+                    if !s.vehicles[vi_t].dead && s.vehicles[vi_t].eid == te {
+                        let vt = s.vehicles[vi_t]
+                        vt.dim = eff_dim; vt.x = dx; vt.y = dy; vt.z = dz; vt.vx = 0.0; vt.vz = 0.0
+                        s.vehicles[vi_t] = vt
+                        s.bcast.clear()
+                        crimson.packets.write_teleport_entity(mut s.bcast, mut s.tx, bthr, vt.eid, vt.x, vt.y, vt.z, vt.yaw, vt.pitch, true)
+                        if c.dim == eff_dim { c.outbox.push_bytes(s.bcast.view_of()) }
+                        broadcast_dim(mut s, mut poll, eff_dim, s.bcast.view_of(), c.fd)
+                        moved_e += 1
+                    }
+                }
+            }
+            s.last_cmd_result = moved_e
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Teleported $moved_e entities to $dest_label")
+            return
+        }
         let sfd = find_peer_fd_by_name(mut s, parts[1], c.fd)
         if sfd < 0 {
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Player not found: ${parts[1]}")
@@ -3619,7 +3684,9 @@ fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts:
     if parts.len() >= 3 {
         let spec = crimson.cmd_engine.parse_snbt_item_spec(parts[2])
         let short_i = strip_mc_prefix(spec.item_name)
-        if s.survival.item_by_name.get_view(short_i) is .Some(iid) {
+        if short_i == "*" {
+            filter_iid = -1
+        } else if s.survival.item_by_name.get_view(short_i) is .Some(iid) {
             filter_iid = iid + 0
             if spec.comp_keys.len() > 0u64 {
                 want_st = crimson.survival.ItemStack.of(filter_iid, 1u8)
@@ -3721,8 +3788,8 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
                 } else if act == "give" && eff_id_m >= 0 {
                     let undead = crimson.mob_engine.mob_is_undead(mm.kind)
                     let sh_m = if amp_m > 5 { 5 } else if amp_m < 0 { 0 } else { amp_m }
-                    let do_heal: f32 = if (eff_id_m == 5 && !undead) { (4 << sh_m).to_f32() } else if (eff_id_m == 6 && undead) { (6 << sh_m).to_f32() } else { 0.0f32 }
-                    let do_hurt: f32 = if (eff_id_m == 6 && !undead) { (6 << sh_m).to_f32() } else if (eff_id_m == 5 && undead) { (4 << sh_m).to_f32() } else { 0.0f32 }
+                    let do_heal: f32 = if (eff_id_m == 5 && !undead) || (eff_id_m == 6 && undead) { (4 << sh_m).to_f32() } else { 0.0f32 }
+                    let do_hurt: f32 = if (eff_id_m == 6 && !undead) || (eff_id_m == 5 && undead) { (6 << sh_m).to_f32() } else { 0.0f32 }
                     if do_heal > 0.0f32 {
                         mm.health = if mm.health + do_heal > mm.max_health { mm.max_health } else { mm.health + do_heal }
                         s.mobs[mi_e] = mm
@@ -4128,6 +4195,34 @@ fn try_wave9_block_interact(
             }
         }
     }
+    if (cdl_bn == "minecraft:candle" || cdl_bn.ends_with("_candle"))
+        && held_click.is_empty()
+        && s.block_meta.get_prop(clicked, crimson_gameplay.block_meta.PNAME_LIT) == 0
+    {
+        let idx_cdl2 = clicked.to_u64()
+        if idx_cdl2 < s.anvil_lut.state_prop_len.len() {
+            let plen_c2 = s.anvil_lut.state_prop_len[idx_cdl2].to_u64()
+            let poff_c2 = s.anvil_lut.state_prop_off[idx_cdl2].to_u64()
+            let pks_c2: Vec<str> = []
+            let pvs_c2: Vec<str> = []
+            for pi_c2 in 0u64..plen_c2 {
+                let pk_c2 = s.anvil_lut.strings[s.anvil_lut.prop_key_sid[poff_c2 + pi_c2].to_u64()].clone()
+                let pv_c2 = s.anvil_lut.strings[s.anvil_lut.prop_val_sid[poff_c2 + pi_c2].to_u64()].clone()
+                pks_c2.push(pk_c2.clone())
+                if pk_c2 == "lit" { pvs_c2.push("false") } else { pvs_c2.push(pv_c2) }
+            }
+            let unlit_cdl = s.anvil_lut.resolve_state(cdl_bn, pks_c2, pvs_c2)
+            if unlit_cdl != clicked && unlit_cdl != 0u16 {
+                let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, unlit_cdl)
+                s.bcast.clear()
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, unlit_cdl)
+                crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:block.candle.extinguish", 4, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 1.0f32, 1.0f32, s.tick_count)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                return true
+            }
+        }
+    }
     false
 }
 
@@ -4282,6 +4377,33 @@ fn try_wave9_mob_interact(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
     let thr = c.compression_threshold
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
     let m = s.mobs[mi]
+    if m.kind == 76 || m.kind == 62 {
+        // Item Frame / Glow Item Frame: insert held item if empty, else rotate 0..7!
+        let has_item = match s.item_frame_items.get_view(m.eid) { .Some(st) => !st.is_empty(), .None => false }
+        if !has_item && !i_held.is_empty() {
+            let one = crimson.survival.ItemStack.with_count(i_held, 1u8)
+            s.item_frame_items.insert(m.eid, one)
+            s.item_frame_rot.insert(m.eid, 0)
+            s.bcast.clear()
+            crimson.packets.write_entity_slot_meta(mut s.bcast, mut s.tx, bthr, m.eid, 9u8, one)
+            crimson.packets.write_entity_varint_meta(mut s.bcast, mut s.tx, bthr, m.eid, 10u8, 0)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            if c.gamemode != 1 {
+                c.inv.slots[hidx_i] = if i_held.count > 1u8 { crimson.survival.ItemStack.with_count(i_held, i_held.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+                crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx_i.to_i16(), c.inv.slots[hidx_i])
+            }
+        } else if has_item {
+            let nrot = ((s.item_frame_rot.get(m.eid) ?? 0) + 1) % 8
+            s.item_frame_rot.insert(m.eid, nrot)
+            s.bcast.clear()
+            crimson.packets.write_entity_varint_meta(mut s.bcast, mut s.tx, bthr, m.eid, 10u8, nrot)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        }
+        return true
+    }
     if m.kind == crimson.sim.ENTITY_CREEPER && i_held.item_id == 1028 {
         m.creeper_fuse = 1
         m.boss_phase = 1u8
@@ -4310,18 +4432,20 @@ fn try_wave9_mob_interact(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
         }
         return true
     }
-    if m.kind == crimson.sim.ENTITY_SHEEP && i_held.item_id == 1279 && (m.size & 16) == 0 {
-        let w_id = 262 + (m.size & 15)
-        let w_cnt: u8 = (1u64 + (next_rand(mut s) % 3u64)).to_u8()
-        m.size = m.size | 16
-        s.mobs[mi] = m
-        spawn_item_entity(mut s, mut poll, mut c, crimson.survival.ItemStack.of(w_id, w_cnt), m.x, m.y + 0.5, m.z, 0.0, 0.2, 0.0, 10)
-        apply_item_durability(mut s, mut c, hidx_i, 1)
-        s.bcast.clear()
-        crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, bthr, m.eid, 18u8, (m.size & 31).to_u8())
-        crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:entity.sheep.shear", 6, m.x, m.y, m.z, 1.0f32, 1.0f32, s.tick_count)
-        c.outbox.push_bytes(s.bcast.view_of())
-        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+    if m.kind == crimson.sim.ENTITY_SHEEP && i_held.item_id == 1279 {
+        if (m.size & 16) == 0 {
+            let w_id = 262 + (m.size & 15)
+            let w_cnt: u8 = (1u64 + (next_rand(mut s) % 3u64)).to_u8()
+            m.size = m.size | 16
+            s.mobs[mi] = m
+            spawn_item_entity(mut s, mut poll, mut c, crimson.survival.ItemStack.of(w_id, w_cnt), m.x, m.y + 0.5, m.z, 0.0, 0.2, 0.0, 10)
+            apply_item_durability(mut s, mut c, hidx_i, 1)
+            s.bcast.clear()
+            crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, bthr, m.eid, 18u8, (m.size & 31).to_u8())
+            crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:entity.sheep.shear", 6, m.x, m.y, m.z, 1.0f32, 1.0f32, s.tick_count)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        }
         return true
     }
     // Wave 13 (R112): Iron Golem heal with Iron Ingot (1041) +25 HP & DATA_HEALTH_ID sync!
@@ -4338,6 +4462,17 @@ fn try_wave9_mob_interact(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
             let st_id = crimson.survival.Inventory.next_state(mut c.inv)
             crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx_i.to_i16(), c.inv.slots[hidx_i])
         }
+        return true
+    }
+    // Tamed Wolf sitting toggle (right-click by owner when not holding breed meat)!
+    if m.kind == crimson.sim.ENTITY_WOLF && m.owner_fd == c.fd && i_held.item_id != 1284 && i_held.item_id != 1285 && i_held.item_id != 1438 {
+        m.boss_phase = if m.boss_phase == 0u8 { 1u8 } else { 0u8 }
+        if m.boss_phase == 1u8 { m.vx = 0.0; m.vz = 0.0; m.target_eid = -1 }
+        s.mobs[mi] = m
+        s.bcast.clear()
+        crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, bthr, m.eid, 18u8, 4u8 | m.boss_phase)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
         return true
     }
     // Wave 13 (R127): Cat taming with Raw Cod (1214) or Raw Salmon (1215)!
@@ -4552,6 +4687,72 @@ fn try_wave13_block_interact(
 ) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let thr = c.compression_threshold
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    // Pumpkin (10479) + Shears (1279) -> Carved Pumpkin (9102=N,9103=S,9104=W,9105=E) + 4 pumpkin_seeds (1282)!
+    if clicked == 10479u16 && held.item_id == 1279 && c.gamemode != 2 {
+        let cp_st: u16 = if face == 2 { 9102u16 }
+            else if face == 3 { 9103u16 }
+            else if face == 4 { 9104u16 }
+            else if face == 5 { 9105u16 }
+            else {
+                let yw = c.yaw
+                while yw < 0.0f32 { yw += 360.0f32 }
+                while yw >= 360.0f32 { yw -= 360.0f32 }
+                if yw >= 45.0f32 && yw < 135.0f32 { 9105u16 }
+                else if yw >= 135.0f32 && yw < 225.0f32 { 9103u16 }
+                else if yw >= 225.0f32 && yw < 315.0f32 { 9104u16 }
+                else { 9102u16 }
+            }
+        let fdx: f64 = if cp_st == 9104u16 { -0.65 } else if cp_st == 9105u16 { 0.65 } else { 0.0 }
+        let fdz: f64 = if cp_st == 9102u16 { -0.65 } else if cp_st == 9103u16 { 0.65 } else { 0.0 }
+        let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, cp_st)
+        s.bcast.clear()
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, cp_st)
+        crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:block.pumpkin.carve", 4, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 1.0f32, 1.0f32, s.tick_count)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        on_block_changed(mut s, c.dim, bx, by, bz)
+        spawn_item_entity(mut s, mut poll, mut c, crimson.survival.ItemStack.of(1282, 4u8), bx.to_f64() + 0.5 + fdx, by.to_f64() + 0.4, bz.to_f64() + 0.5 + fdz, fdx * 0.12, 0.1, fdz * 0.12, 10)
+        apply_item_durability(mut s, mut c, hidx, 1)
+        return true
+    }
+    // Armor Stand (1430 -> 5) & Item Frame / Glow Item Frame (1400/1401 -> 76/62) placement
+    if c.gamemode != 2 && c.gamemode != 3 && (held.item_id == 1430 || held.item_id == 1400 || held.item_id == 1401) && held.count > 0u8 {
+        let tx = bx + (if face == 4 { -1 } else if face == 5 { 1 } else { 0 })
+        let ty = by + (if face == 0 { -1 } else if face == 1 { 1 } else { 0 })
+        let tz = bz + (if face == 2 { -1 } else if face == 3 { 1 } else { 0 })
+        if !is_within_world_border(s, tx, tz) { return true }
+        let ekind = if held.item_id == 1430 { 5 } else if held.item_id == 1401 { 62 } else { 76 }
+        let max_hp = if ekind == 5 { 2.0f32 } else { 1.0f32 }
+        let ex = tx.to_f64() + 0.5
+        let ey = if ekind == 5 { ty.to_f64() } else { ty.to_f64() + 0.5 }
+        let ez = tz.to_f64() + 0.5
+        let eid = s.next_entity_id
+        s.next_entity_id += 1
+        let uhi = next_rand(mut s)
+        let ulo = next_rand(mut s)
+        let edata = if ekind == 5 { 0 } else { face }
+        let dm = crimson.sim.MobEntity {
+            eid: eid, dim: c.dim, uuid_hi: uhi, uuid_lo: ulo, kind: ekind,
+            x: ex, y: ey, z: ez, vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: c.yaw + 180.0f32, pitch: 0.0f32, health: max_hp, max_health: max_hp,
+            invuln_ticks: 0, attack_cd: 0, ai_timer: 9999,
+            fire_ticks: 0, creeper_fuse: 0, size: edata,
+            owner_fd: -1, love_ticks: 0, is_baby: false, boss_phase: 0u8, target_eid: -1,
+            villager_xp: 0, villager_level: 1, trade_uses: [0, 0, 0, 0, 0, 0, 0],
+            is_charged: false, no_ai: true, fall_dist: 0.0f32, on_ground: true, dead: false,
+        }
+        s.mobs.push(dm)
+        s.bcast.clear()
+        crimson.packets.write_add_entity(mut s.bcast, mut s.tx, bthr, eid, uhi, ulo, ekind, ex, ey, ez, c.yaw + 180.0f32, 0.0f32, edata, 0.0, 0.0, 0.0)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        if c.gamemode != 1 {
+            c.inv.slots[hidx] = if held.count > 1u8 { crimson.survival.ItemStack.with_count(held, held.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+            let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+            crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
+        }
+        return true
+    }
     // Wave 15: Cauldron (11607..11614) bucket & bottle interactions
     if clicked >= 11607u16 && clicked <= 11614u16 {
         if (held.item_id == 1152 || held.item_id == 1153 || held.item_id == 1154) && held.count > 0u8 {
@@ -5075,7 +5276,8 @@ fn tick_player_wave13_env(
         apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_CACTUS, -1, "was pricked to death")
     }
     // Sweet Berry Bush (age 1..3 = 25128..25130; age 0 = 25127 does NOT deal damage in Vanilla!)
-    if feet_st >= 25128u16 && feet_st <= 25130u16 && c.moved_this_tick && (s.tick_count % 10i64) == 0i64 {
+    // Apply on any moving tick; standard invuln_ticks (10t) inside apply_damage throttles rate just like Vanilla.
+    if feet_st >= 25128u16 && feet_st <= 25130u16 && c.moved_this_tick {
         apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_SWEET_BERRY_BUSH, -1, "was poked to death by a sweet berry bush")
     }
     // Suffocation inside opaque full-collision blocks (1.0 HP / 10 ticks, DAMAGE_IN_WALL)!
@@ -5173,6 +5375,17 @@ fn handle_lectern_interact(mut s: Server, mut poll: std.sys.Poller, mut c: Conn,
         let page = s.lectern_pages.get(pk) ?? 0
         crimson.packets.write_open_screen(mut c.outbox, mut s.tx, thr, cid, crimson.packets.MENU_LECTERN, "Lectern")
         crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, cid, 0i16, page.to_i16())
+    }
+}
+
+fn alert_owner_wolves(mut s: Server, owner_fd: i32, dim: i32, target_eid: i32) {
+    for wi_a in 0u64..s.mobs.len() {
+        let wm = s.mobs[wi_a]
+        if wm.dead || wm.dim != dim || wm.kind != crimson.sim.ENTITY_WOLF { continue }
+        if wm.owner_fd == owner_fd && wm.boss_phase == 0u8 && wm.eid != target_eid {
+            wm.target_eid = target_eid
+            s.mobs[wi_a] = wm
+        }
     }
 }
 
@@ -5698,6 +5911,14 @@ fn has_sky_access(s: Server, dim: i32, x: i32, start_y: i32, z: i32) -> bool {
         y += 1
     }
     true
+}
+
+fn is_within_world_border(s: Server, bx: i32, bz: i32) -> bool {
+    let half = s.srv_state.border.size * 0.5
+    let fx = bx.to_f64() + 0.5
+    let fz = bz.to_f64() + 0.5
+    fx >= s.srv_state.border.cx - half && fx <= s.srv_state.border.cx + half
+        && fz >= s.srv_state.border.cz - half && fz <= s.srv_state.border.cz + half
 }
 
 fn conn_fire_prot_max(c: Conn) -> i32 {

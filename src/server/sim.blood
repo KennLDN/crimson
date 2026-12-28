@@ -168,6 +168,11 @@ pub fn lava_level(st: u16) -> i32 {
 
 pub fn is_gravity_block(st: u16) -> bool {
     st == BLOCK_SAND || st == BLOCK_RED_SAND || st == BLOCK_GRAVEL
+        || (st >= 122u16 && st <= 125u16)
+        || (st >= 128u16 && st <= 131u16)
+        || st == 11625u16
+        || (st >= 13375u16 && st <= 13386u16)
+        || (st >= 19232u16 && st <= 19247u16)
 }
 
 pub fn is_tnt(st: u16) -> bool {
@@ -335,8 +340,20 @@ pub fn is_detector_rail_powered(st: u16) -> bool {
     st >= 2326u16 && st <= 2337u16
 }
 
+pub fn is_lightning_rod_powered(st: u16) -> bool {
+    st >= 35450u16 && st <= 35473u16 && ((st - 35450u16) % 4u16) < 2u16
+}
+
+pub fn is_pressure_plate_powered(st: u16) -> bool {
+    if st == 8463u16 || st == 26929u16 || st == 25232u16 || st == 25234u16 { return true }
+    if st >= 8529u16 && st <= 8550u16 && ((st - 8529u16) & 1u16) == 0u16 { return true }
+    if st >= 13412u16 && st <= 13426u16 { return true }
+    if st >= 13428u16 && st <= 13442u16 { return true }
+    false
+}
+
 pub fn is_redstone_power_source(st: u16) -> bool {
-    st == BLOCK_REDSTONE_BLOCK || st == BLOCK_REDSTONE_TORCH_LIT || is_lever_powered(st) || is_button_powered(st) || is_detector_rail_powered(st)
+    st == BLOCK_REDSTONE_BLOCK || st == BLOCK_REDSTONE_TORCH_LIT || is_lever_powered(st) || is_button_powered(st) || is_detector_rail_powered(st) || is_lightning_rod_powered(st) || is_pressure_plate_powered(st)
 }
 
 /// Exact Vanilla redstone_wire directional output power check.
@@ -427,6 +444,7 @@ pub struct FallingBlock {
     pub state: u16,
     pub x: f64,
     pub y: f64,
+    pub start_y: f64,
     pub z: f64,
     pub vy: f64,
     pub age: i32,
