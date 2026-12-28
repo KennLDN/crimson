@@ -76,19 +76,38 @@ pub fn is_push_only_block(st: u16) -> bool {
 }
 
 pub fn is_immovable_block(st: u16) -> bool {
-    // Bedrock (88), Obsidian (4925), Crying Obsidian (26003), Respawn Anchor (26004..=26008),
-    // Reinforced Deepslate (37559), Barrier (14793..=14794), Command Blocks (12123..=12134, 17623..=17646),
-    // End Portal Frame (11616..=11623), End Portal (11615), Spawner (4963/2341), Extended Pistons/Heads
-    st == 88u16 || st == 4925u16 || st == 26003u16 || st == 37559u16
+    // Bedrock (88), Obsidian (4925), Crying Obsidian (26006), Respawn Anchor (26007..=26011),
+    // Lodestone (26016), Reinforced Deepslate (37559), Barrier (14793..=14794),
+    // Command Blocks (12123..=12134, 17623..=17646), End Portal (11615), End Portal Frame (11616..=11623),
+    // Spawner (5444), Extended Pistons/Heads, and Java Edition Block Entities (chests, furnaces, barrels,
+    // hoppers, dispensers, droppers, brewing stands, beacons, enchanting tables, jukeboxes, lecterns,
+    // chiseled bookshelves, campfires, beehives, sculk sensors, decorated pots, crafters, vaults, trial spawners)
+    st == 88u16 || st == 4925u16 || st == 26006u16 || st == 26016u16 || st == 37559u16
+        || st == 5444u16 || st == 11598u16 || st == 12135u16
         || (st >= 14793u16 && st <= 14794u16)
         || (st >= 12123u16 && st <= 12134u16)
         || (st >= 17623u16 && st <= 17646u16)
-        || (st >= 26004u16 && st <= 26008u16)
+        || (st >= 26007u16 && st <= 26011u16)
         || (st >= 11615u16 && st <= 11623u16)
-        || st == 4963u16 || st == 2341u16
         || (st >= 2350u16 && st <= 2355u16) // extended sticky piston
         || (st >= 2373u16 && st <= 2378u16) // extended normal piston
         || (st >= 2385u16 && st <= 2408u16) // piston_head
+        || (st >= 5543u16 && st <= 5566u16) // chest
+        || (st >= 13387u16 && st <= 13410u16) // trapped_chest
+        || (st >= 11730u16 && st <= 11737u16) // ender_chest
+        || (st >= 24928u16 && st <= 24955u16) // barrel, smoker, blast_furnace
+        || (st >= 6883u16 && st <= 6890u16) // furnace
+        || (st >= 13493u16 && st <= 13502u16) // hopper
+        || (st >= 665u16 && st <= 676u16) // dispenser
+        || (st >= 13612u16 && st <= 13623u16) // dropper
+        || (st >= 11599u16 && st <= 11606u16) // brewing_stand
+        || (st >= 9044u16 && st <= 9047u16) // jukebox
+        || (st >= 24970u16 && st <= 24985u16) // lectern
+        || (st >= 3836u16 && st <= 4091u16) // chiseled_bookshelf
+        || (st >= 25063u16 && st <= 25126u16) // campfire, soul_campfire
+        || (st >= 25954u16 && st <= 26001u16) // bee_nest, beehive
+        || (st >= 32596u16 && st <= 33075u16) // sculk_sensor, calibrated_sculk_sensor
+        || (st >= 37560u16 && st <= 37667u16) // decorated_pot, crafter, trial_spawner, vault
 }
 
 pub fn is_sticky_block(st: u16) -> bool {

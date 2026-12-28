@@ -315,7 +315,9 @@ fn on_mob_killed_inner(mut s: Server, mut poll: std.sys.Poller, m: crimson.sim.M
 }
 
 fn on_mob_killed(mut s: Server, mut poll: std.sys.Poller, m: crimson.sim.MobEntity) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
-    spawn_vanilla_entity_loot_world(mut s, mut poll, m.dim, m.kind, m.x, m.y, m.z)
+    if !m.is_baby {
+        spawn_vanilla_entity_loot_world(mut s, mut poll, m.dim, m.kind, m.x, m.y, m.z, m.fire_ticks > 0)
+    }
     let dummy = std.bytes.Bytes.new()
     on_mob_killed_inner(mut s, mut poll, m, mut dummy, false, crimson.proto.COMPRESSION_THRESHOLD)
 }
@@ -1159,7 +1161,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                 if dx * dx + dy * dy + dz * dz <= 2.25 {
                     let sucked_any = false
                     while !it.dead && !it.stack.is_empty() {
-                        if hopper_try_insert_chest(mut s, ckey, it.stack.item_id) {
+                        if hopper_try_insert_chest(mut s, ckey, crimson.survival.ItemStack.with_count(it.stack, 1u8)) {
                             sucked_any = true
                             if it.stack.count > 1u8 {
                                 it.stack = crimson.survival.ItemStack.with_count(it.stack, it.stack.count - 1u8)
@@ -1183,8 +1185,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
             if s.chests.remove(above_pk) is .Some(src) {
                 for si in 0u64..27u64 {
                     if !src[si].is_empty() {
-                        let iid = src[si].item_id
-                        if hopper_try_insert_chest(mut s, ckey, iid) {
+                        if hopper_try_insert_chest(mut s, ckey, crimson.survival.ItemStack.with_count(src[si], 1u8)) {
                             src[si] = if src[si].count > 1u8 { crimson.survival.ItemStack.with_count(src[si], src[si].count - 1u8) } else { crimson.survival.ItemStack.empty() }
                             break
                         }
@@ -1509,25 +1510,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
         let m_prev_yaw = m.yaw
         if m.invuln_ticks > 0 { m.invuln_ticks -= 1 }
         if m.attack_cd > 0 { m.attack_cd -= 1 }
-        if m.no_ai {
-            if m.kind == crimson.sim.ENTITY_CREEPER && m.creeper_fuse > 0 {
-                m.creeper_fuse += 1
-                if m.creeper_fuse >= 30 {
-                    m.dead = true
-                    any_dead = true
-                    s.bcast.clear()
-                    crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
-                    broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
-                    creeper_blasts_dim.push(m.dim)
-                    creeper_blasts_x.push(m.x)
-                    creeper_blasts_y.push(m.y + 0.5)
-                    creeper_blasts_z.push(m.z)
-                    creeper_blasts_pow.push(if m.is_charged { 6.0 } else { 3.0 })
-                }
-            }
-            s.mobs[i] = m
-            continue
-        }
+
 
         // Official Vanilla world state.tickNonPassenger: skip entity physics/AI when chunk is not loaded!
         let m_ck = crimson.chunk.chunk_key(crimson.chunk.floor_div(floor_coord(m.x), 16), crimson.chunk.floor_div(floor_coord(m.z), 16))
@@ -1668,7 +1651,66 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
         let m_feet_st = world_get_block_dim(s, m.dim, floor_coord(m.x), floor_coord(m.y), floor_coord(m.z))
         let m_in_water = m_feet_st >= 89u16 && m_feet_st <= 104u16
         let m_in_lava = m_feet_st >= 105u16 && m_feet_st <= 120u16
-        let m_in_fire = m_feet_st >= 4962u16 && m_feet_st <= 5474u16
+        let m_in_fire = m_feet_st >= 4931u16 && m_feet_st <= 5443u16
+        // Water-sensitive mobs (Blaze, Snow Golem, Enderman, Strider): 1 HP / 10t in water or open-sky rain!
+        let m_water_sensitive = m.kind == crimson.sim.ENTITY_BLAZE
+            || m.kind == crimson.sim.ENTITY_SNOW_GOLEM
+            || m.kind == crimson.sim.ENTITY_ENDERMAN
+            || m.kind == crimson.sim.ENTITY_STRIDER
+        if m_water_sensitive && (s.tick_count % 10i64) == 0i64 {
+            let m_in_rain = false
+            if !m_in_water && m.dim == crimson.sim.DIM_OVERWORLD && s.srv_state.raining {
+                m_in_rain = true
+                let mbx_r = floor_coord(m.x); let mby_r = floor_coord(m.y) + 1; let mbz_r = floor_coord(m.z)
+                let sy_r = mby_r
+                while sy_r < 320 {
+                    if !s.tables.is_air(world_get_block_dim(s, m.dim, mbx_r, sy_r, mbz_r)) { m_in_rain = false; break }
+                    sy_r += 1
+                }
+            }
+            if m_in_water || m_in_rain {
+                m.health = m.health - 1.0f32
+                s.bcast.clear()
+                crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
+                if m.health <= 0.0f32 {
+                    m.dead = true; any_dead = true
+                    crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
+                    crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
+                } else {
+                    crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                }
+                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
+            }
+        }
+        // Water-breathing aquatic mobs (fish, squid, tadpole) suffocate on land (exact Vanilla air supply = 300t, 2 HP / 20t at 0)!
+        let m_needs_water = m.kind == crimson.sim.ENTITY_COD || m.kind == crimson.sim.ENTITY_SALMON
+            || m.kind == crimson.sim.ENTITY_PUFFERFISH || m.kind == crimson.sim.ENTITY_TROPICAL_FISH
+            || m.kind == crimson.sim.ENTITY_SQUID || m.kind == crimson.sim.ENTITY_GLOW_SQUID
+            || m.kind == crimson.sim.ENTITY_TADPOLE
+        if m_needs_water {
+            if m_in_water {
+                let _ = s.mob_air.remove(m.eid)
+            } else {
+                let cur_air = s.mob_air.get(m.eid) ?? 300
+                let nxt_air = if cur_air > 0 { cur_air - 1 } else { 0 }
+                s.mob_air.insert(m.eid, nxt_air)
+                if nxt_air <= 0 && (s.tick_count % 20i64) == 0i64 {
+                    m.health = m.health - 2.0f32
+                    s.bcast.clear()
+                    crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
+                    if m.health <= 0.0f32 {
+                        m.dead = true; any_dead = true
+                        crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
+                        crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
+                    } else {
+                        crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                    }
+                    broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                    if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
+                }
+            }
+        }
         if (m_in_lava || m_in_fire) && !mob_is_fire_immune(m.kind) {
             if m.fire_ticks == 0 {
                 s.bcast.clear()
@@ -1800,23 +1842,29 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             }
         }
 
-        // Enderman water damage (1.0 HP) + safe teleport-dodge!
-        if m.kind == crimson.sim.ENTITY_ENDERMAN && m_in_water {
-            if (s.tick_count % 10i64) == 0i64 {
-                m.health = m.health - 1.0f32
-                s.bcast.clear()
-                crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
-                if m.health <= 0.0f32 {
+        // NoAI skips AI goals & physics, AFTER environmental hazards (fire, lava, sun, water/rain, suffocation, peaceful)!
+        if m.no_ai {
+            if m.kind == crimson.sim.ENTITY_CREEPER && m.creeper_fuse > 0 {
+                m.creeper_fuse += 1
+                if m.creeper_fuse >= 30 {
                     m.dead = true
                     any_dead = true
-                    crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
+                    s.bcast.clear()
                     crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
-                } else {
-                    crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                    broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                    creeper_blasts_dim.push(m.dim)
+                    creeper_blasts_x.push(m.x)
+                    creeper_blasts_y.push(m.y + 0.5)
+                    creeper_blasts_z.push(m.z)
+                    creeper_blasts_pow.push(if m.is_charged { 6.0 } else { 3.0 })
                 }
-                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
-                if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
             }
+            s.mobs[i] = m
+            continue
+        }
+
+        // Enderman safe teleport-dodge in water (water/rain damage is handled in unified water-sensitive block above)!
+        if m.kind == crimson.sim.ENTITY_ENDERMAN && m_in_water {
             let _ = try_enderman_safe_teleport(mut s, mut m)
         }
 
@@ -3059,9 +3107,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             m.y = ny
             m.on_ground = false
         }
-        // Mob Lava / Void damage (exact Vanilla: 4 HP / 10t in lava if not fire-immune, 4 HP / 10t below void!)
-        let m_env_st = world_get_block_dim(s, m.dim, floor_coord(m.x), floor_coord(m.y), floor_coord(m.z))
-        let m_in_lava = m_env_st >= 105u16 && m_env_st <= 120u16
+        // Mob Void damage (4 HP / 10t below void; lava & fire are handled once at top of tick_mobs)
         let m_void_y = if m.dim == crimson.sim.DIM_OVERWORLD { -128.0 } else { -64.0 }
         if m.y < m_void_y && (s.tick_count % 10i64) == 0i64 {
             m.health = m.health - 4.0f32
@@ -3076,29 +3122,6 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             }
             broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
             if m.dead { s.mobs[i] = m; continue }
-        } else if m_in_lava && !mob_is_fire_immune(m.kind) {
-            if m.fire_ticks < 300 {
-                if m.fire_ticks == 0 {
-                    s.bcast.clear()
-                    crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, thr, m.eid, 0u8, 0x01u8)
-                    broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
-                }
-                m.fire_ticks = 300
-            }
-            if (s.tick_count % 10i64) == 0i64 {
-                m.health = m.health - 4.0f32
-                s.bcast.clear()
-                crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
-                if m.health <= 0.0f32 {
-                    m.dead = true; any_dead = true
-                    crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
-                    crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
-                } else {
-                    crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
-                }
-                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
-                if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
-            }
         }
 
         if (m.vx * m.vx + m.vz * m.vz) > 0.0009 && m.invuln_ticks == 0 {
@@ -3283,7 +3306,9 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 }
                 broadcast_dim(mut s, mut poll, ma.dim, s.bcast.view_of(), -1)
                 if ma.dead {
-                    spawn_vanilla_entity_loot_world(mut s, mut poll, ma.dim, ma.kind, ma.x, ma.y, ma.z)
+                    if !ma.is_baby {
+                        spawn_vanilla_entity_loot_world(mut s, mut poll, ma.dim, ma.kind, ma.x, ma.y, ma.z, ma.fire_ticks > 0)
+                    }
                 }
             }
             s.mobs[ci] = ma
@@ -3663,6 +3688,7 @@ fn spawn_vanilla_entity_loot_world(
     mx: f64,
     my: f64,
     mz: f64,
+    on_fire: bool,
 ) needs { std.sys.Poll, std.sys.Net } {
     if !gr_bool(s, "mob_drops") { return }
     let tidx = find_entity_loot_idx_by_type(s.entity_reg, s.entity_loot_db, entity_type_id)
@@ -3677,9 +3703,17 @@ fn spawn_vanilla_entity_loot_world(
     for i in 0..drops.len() {
         let d = drops[i]
         if d.item_id > 0u16 && d.count > 0u8 {
+            let mut_id = d.item_id.to_i32()
+            if on_fire {
+                if mut_id == 1425 { mut_id = 1426 }
+                else {
+                    let ck = campfire_cooked_item(mut_id)
+                    if ck > 0 { mut_id = ck }
+                }
+            }
             let rx = (rand_unit(mut s) - 0.5) * 0.12
             let rz = (rand_unit(mut s) - 0.5) * 0.12
-            spawn_item_entity_world(mut s, mut poll, dim, crimson.survival.ItemStack.of(d.item_id.to_i32(), d.count), mx, my + 0.5, mz, rx, 0.2, rz, 10)
+            spawn_item_entity_world(mut s, mut poll, dim, crimson.survival.ItemStack.of(mut_id, d.count), mx, my + 0.5, mz, rx, 0.2, rz, 10)
         }
     }
 }
@@ -3693,6 +3727,7 @@ fn spawn_vanilla_entity_loot(
     my: f64,
     mz: f64,
     killed_by_player: bool,
+    mob_on_fire: bool,
 ) needs { std.sys.Poll, std.sys.Net } {
     if !gr_bool(s, "mob_drops") { return }
     let tidx = find_entity_loot_idx_by_type(s.entity_reg, s.entity_loot_db, entity_type_id)
@@ -3700,9 +3735,9 @@ fn spawn_vanilla_entity_loot(
     let loot_lvl = if killed_by_player {
         crimson.survival.ItemStack.ench_level(c.inv.slots[36 + c.held_slot], 18).to_u8()
     } else { 0u8 }
-    let fire_asp = if killed_by_player {
+    let fire_asp = mob_on_fire || (if killed_by_player {
         crimson.survival.ItemStack.ench_level(c.inv.slots[36 + c.held_slot], 10) > 0
-    } else { false }
+    } else { false })
     let ctx = crimson_mobs.entity_loot.LootCtx {
         flags: if killed_by_player { 1u8 } else { 0u8 },
         looting: loot_lvl,

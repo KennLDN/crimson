@@ -2700,7 +2700,8 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             break
                         }
                         // Cat / Parrot taming (TamableAnimal DATA_FLAGS_ID = 18, bit 0x04 = tamed)!
-                        if (m.kind == crimson.sim.ENTITY_CAT && (i_held.item_id == 1246 || i_held.item_id == 1247))
+                        // MC 26.4.1 item IDs: cod=1214, salmon=1215, wheat_seeds=1088
+                        if (m.kind == crimson.sim.ENTITY_CAT && (i_held.item_id == 1214 || i_held.item_id == 1215))
                             || (m.kind == crimson.sim.ENTITY_PARROT && i_held.item_id == 1088) {
                             if m.owner_fd < 0 {
                                 m.owner_fd = c.fd
@@ -3304,16 +3305,20 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                             broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
                                             s.mobs[smi] = sm
                                             if sm.dead {
-                                                spawn_vanilla_entity_loot(mut s, mut poll, mut c, sm.kind, sm.x, sm.y, sm.z, true)
+                                                if !sm.is_baby {
+                                                    spawn_vanilla_entity_loot(mut s, mut poll, mut c, sm.kind, sm.x, sm.y, sm.z, true, sm.fire_ticks > 0)
+                                                }
                                                 on_mob_killed_conn(mut s, mut poll, mut c, sm)
                                             }
                                         }
                                     }
                                 }
                                 if m.dead {
-                                    spawn_vanilla_entity_loot(mut s, mut poll, mut c, m.kind, m.x, m.y, m.z, true)
-                                    let xp_gain: i32 = if m.kind == crimson.sim.ENTITY_ENDER_DRAGON { 12000 } else if m.kind == crimson.sim.ENTITY_WITHER { 50 } else { 5 }
-                                    add_player_xp(mut s, mut c, xp_gain)
+                                    if !m.is_baby {
+                                        spawn_vanilla_entity_loot(mut s, mut poll, mut c, m.kind, m.x, m.y, m.z, true, m.fire_ticks > 0)
+                                        let xp_gain: i32 = if m.kind == crimson.sim.ENTITY_ENDER_DRAGON { 12000 } else if m.kind == crimson.sim.ENTITY_WITHER { 50 } else { 5 }
+                                        add_player_xp(mut s, mut c, xp_gain)
+                                    }
                                     crimson_server_core.stats_increment(mut c.stats, crimson_server_core.STAT_KILLED, str_to_vec_u8("mob"), 1)
                                     c.stat_mob_kills += 1
                                     let prev_k = c.stat_killed_kinds.get(m.kind) ?? 0

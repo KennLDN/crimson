@@ -127,10 +127,10 @@ fn is_redstone_active_state(s: Server, st: u16) -> bool {
     if st == 0u16 { return false }
     if st >= 34970u16 && st <= 35001u16 { return true } // copper bulbs
     if st >= 2350u16 && st <= 2384u16 { return true }   // powered/detector/activator rails
-    if st >= 25627u16 && st <= 25730u16 { return true } // sculk sensors
-    if st >= 677u16 && st <= 1476u16 { return true }    // note blocks
-    if st >= 25015u16 && st <= 25062u16 { return true } // bells
-    if st >= 37532u16 && st <= 37579u16 { return true } // crafters
+    if st >= 32596u16 && st <= 33075u16 { return true } // sculk sensors + calibrated
+    if st >= 680u16 && st <= 2029u16 { return true }    // note blocks
+    if st >= 24991u16 && st <= 25022u16 { return true } // bells
+    if st >= 37576u16 && st <= 37623u16 { return true } // crafters
     if st.to_u64() < s.block_meta.states.len() {
         let bid = s.block_meta.states[st.to_u64()].block_id.to_u64()
         if bid < s.redstone_tables.blocks.len() {
@@ -1040,7 +1040,7 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
                 // Dropper inserts directly into a facing container (chest/barrel/hopper/dispenser/furnace)!
                 let target_st_d = world_get_block_dim(s, dim, tx_d, ty_d, tz_d)
                 let target_pk_d = crimson.proto.pack_block_pos(tx_d, ty_d, tz_d)
-                let ins_ok = hopper_try_insert_target(mut s, dim, tx_d, ty_d, tz_d, target_pk_d, target_st_d, fdy == -1, dst.item_id)
+                let ins_ok = hopper_try_insert_target(mut s, dim, tx_d, ty_d, tz_d, target_pk_d, target_st_d, fdy == -1, crimson.survival.ItemStack.with_count(dst, 1u8))
                 if ins_ok {
                     dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                     on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
@@ -1099,7 +1099,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                 if st_here == 0u16 { continue }
                 let maybe_analog = (st_here >= 13443u16 && st_here <= 13458u16)
                     || (st_here >= 34970u16 && st_here <= 35001u16)
-                    || (st_here >= 25627u16 && st_here <= 25730u16)
+                    || (st_here >= 32596u16 && st_here <= 33075u16)
                 if !maybe_analog && st_here.to_u64() < s.block_meta.states.len() {
                     let bid_a = s.block_meta.states[st_here.to_u64()].block_id.to_u64()
                     if bid_a < s.redstone_tables.blocks.len() {
@@ -1409,10 +1409,28 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                                 }
                             }
                         }
-                        let (can_push, cluster) = crimson.world_mechanics.resolve_piston_cluster(
+                        let (can_push_raw, cluster) = crimson.world_mechanics.resolve_piston_cluster(
                             pstates, gs_p, px_p, py_p, pz_p, fdx, fdy, fdz,
                             px_p + fdx, py_p + fdy, pz_p + fdz, true,
                         )
+                        let can_push = can_push_raw
+                        if can_push {
+                            for ci_v in 0u64..cluster.len() {
+                                let vst = cluster[ci_v].state
+                                if vst.to_u64() < s.block_meta.states.len() {
+                                    let vinfo = s.block_meta.states[vst.to_u64()]
+                                    if vinfo.hardness < 0.0f32 { can_push = false; break }
+                                    let vbid = vinfo.block_id.to_u64()
+                                    if vbid < s.redstone_tables.blocks.len() {
+                                        let rbi = s.redstone_tables.blocks[vbid]
+                                        if rbi.push_reaction == crimson_gameplay.redstone_tables.PR_IMMOVEABLE
+                                            || (rbi.flags & crimson_gameplay.redstone_tables.RFLAG_BLOCK_ENTITY) != 0u8 {
+                                            can_push = false; break
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if can_push {
                             for ci_p in 0u64..cluster.len() {
                                 let pb = cluster[ci_p]
@@ -1447,10 +1465,28 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                                     }
                                 }
                             }
-                            let (can_pull, cluster) = crimson.world_mechanics.resolve_piston_cluster(
+                            let (can_pull_raw, cluster) = crimson.world_mechanics.resolve_piston_cluster(
                                 pstates, gs_p, px_p, py_p, pz_p, -fdx, -fdy, -fdz,
                                 px_p + fdx * 2, py_p + fdy * 2, pz_p + fdz * 2, false,
                             )
+                            let can_pull = can_pull_raw
+                            if can_pull {
+                                for ci_v in 0u64..cluster.len() {
+                                    let vst = cluster[ci_v].state
+                                    if vst.to_u64() < s.block_meta.states.len() {
+                                        let vinfo = s.block_meta.states[vst.to_u64()]
+                                        if vinfo.hardness < 0.0f32 { can_pull = false; break }
+                                        let vbid = vinfo.block_id.to_u64()
+                                        if vbid < s.redstone_tables.blocks.len() {
+                                            let rbi = s.redstone_tables.blocks[vbid]
+                                            if rbi.push_reaction == crimson_gameplay.redstone_tables.PR_IMMOVEABLE
+                                                || (rbi.flags & crimson_gameplay.redstone_tables.RFLAG_BLOCK_ENTITY) != 0u8 {
+                                                can_pull = false; break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if can_pull && cluster.len() > 0u64 {
                                 for ci_p in 0u64..cluster.len() {
                                     let pb = cluster[ci_p]

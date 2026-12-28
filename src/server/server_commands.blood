@@ -1223,6 +1223,8 @@ fn apply_summon_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, mob_i
                 nm.health = hp
                 send_health = true
             }
+        } else if k == "Air" {
+            s.mob_air.insert(nm.eid, parse_snbt_num_i32(v, 300))
         } else if k == "IsBaby" {
             nm.is_baby = parse_snbt_bool(v)
             send_baby = true
@@ -1394,7 +1396,7 @@ fn init_setblock_container(mut s: Server, dim: i32, bx: i32, by: i32, bz: i32, s
     let _ = s.hoppers.remove(sb_pk)
     let _ = s.dispensers.remove(sb_pk)
     let _ = s.furnaces.remove(sb_pk)
-    if crimson.survival.is_chest_block(st) {
+    if crimson.survival.is_chest_block(st) || (st >= 17674u16 && st <= 17775u16) {
         s.player_placed_chests.insert(sb_pk, true)
         let nc_sb: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
         for _ in 0..27u64 { nc_sb.push(crimson.survival.ItemStack.empty()) }
@@ -3148,6 +3150,48 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             }
             match st_opt {
                 .Some(st) => {
+                    let sb_mode = if parts.len() >= 6 { parts[5] } else { "replace" }
+                    let old_sb_st = world_get_block_dim(s, c.dim, bx, by, bz)
+                    if sb_mode == "keep" && !s.tables.is_air(old_sb_st) {
+                        s.last_cmd_result = 0
+                        true
+                    } else {
+                    if sb_mode == "destroy" && !s.tables.is_air(old_sb_st) {
+                        let dpk = crimson.proto.pack_block_pos(bx, by, bz)
+                        close_block_container_viewers(mut s, mut poll, c.dim, dpk, -1)
+                        let sh_drop = false
+                        if s.chests.remove(dpk) is .Some(ch) {
+                            if old_sb_st >= 17674u16 && old_sb_st <= 17775u16 {
+                                let sh_it = pack_shulker_break_item(mut s.tx, old_sb_st, ch)
+                                spawn_item_entity_world(mut s, mut poll, c.dim, sh_it, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+                                sh_drop = true
+                            } else {
+                                for ci in 0..ch.len() {
+                                    if !ch[ci].is_empty() {
+                                        spawn_item_entity_world(mut s, mut poll, c.dim, ch[ci], bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+                                    }
+                                }
+                            }
+                        }
+                        if s.furnaces.remove(dpk) is .Some(f) {
+                            if !f.input.is_empty() { spawn_item_entity_world(mut s, mut poll, c.dim, f.input, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+                            if !f.fuel.is_empty() { spawn_item_entity_world(mut s, mut poll, c.dim, f.fuel, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+                            if !f.output.is_empty() { spawn_item_entity_world(mut s, mut poll, c.dim, f.output, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+                        }
+                        if s.hoppers.remove(dpk) is .Some(hp) {
+                            for hi in 0..hp.len() {
+                                if !hp[hi].is_empty() { spawn_item_entity_world(mut s, mut poll, c.dim, hp[hi], bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+                            }
+                        }
+                        if s.dispensers.remove(dpk) is .Some(dp) {
+                            for di in 0..dp.len() {
+                                if !dp[di].is_empty() { spawn_item_entity_world(mut s, mut poll, c.dim, dp[di], bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+                            }
+                        }
+                        if !sh_drop {
+                            spawn_vanilla_block_loot(mut s, mut poll, c.dim, bx, by, bz, old_sb_st, 0u16, 0.0f32)
+                        }
+                    }
                     let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, st)
                     init_setblock_container(mut s, c.dim, bx, by, bz, st)
                     register_tech_block(mut s, c.dim, bx, by, bz, st)
@@ -3182,6 +3226,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                     s.last_cmd_result = 1
                     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set ($bx, $by, $bz) to $raw_spec")
                     true
+                    }
                 },
                 .None => {
                     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Unknown block: $raw_spec")

@@ -89,6 +89,13 @@ fn spawn_item_in_front(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, sta
     spawn_item_entity(mut s, mut poll, mut c, stack, c.x, c.y + 1.32, c.z, vx, vy, vz, 40)
 }
 
+fn is_fireproof_item(iid: i32) -> bool {
+    iid == 123 || iid == 142 || iid == 1046 || iid == 1047
+        || (iid >= 1078 && iid <= 1082)
+        || (iid >= 1115 && iid <= 1118)
+        || iid == 1435 || iid == 1478 || iid == 1514 || iid == 1607
+}
+
 fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
     let thr = crimson.proto.COMPRESSION_THRESHOLD
     let any_dead = false
@@ -105,6 +112,34 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
             broadcast_dim(mut s, mut poll, it.dim, s.bcast.view_of(), -1)
             s.items[i] = move it
             continue
+        }
+
+        // Environmental item destruction: lava/fire (Netherite survives!), cactus (destroys ALL items)!
+        let it_bx = floor_coord(it.x)
+        let it_by = floor_coord(it.y + 0.05)
+        let it_bz = floor_coord(it.z)
+        let it_st = world_get_block_dim(s, it.dim, it_bx, it_by, it_bz)
+        let it_below_st = world_get_block_dim(s, it.dim, it_bx, floor_coord(it.y - 0.12), it_bz)
+        let it_in_lava = it_st >= 105u16 && it_st <= 120u16
+        let it_in_fire = it_st >= 4931u16 && it_st <= 5443u16
+        let it_on_cactus = (it_st >= 9010u16 && it_st <= 9025u16)
+            || (it_below_st >= 9010u16 && it_below_st <= 9025u16)
+            || (world_get_block_dim(s, it.dim, floor_coord(it.x - 0.15), it_by, it_bz) >= 9010u16 && world_get_block_dim(s, it.dim, floor_coord(it.x - 0.15), it_by, it_bz) <= 9025u16)
+            || (world_get_block_dim(s, it.dim, floor_coord(it.x + 0.15), it_by, it_bz) >= 9010u16 && world_get_block_dim(s, it.dim, floor_coord(it.x + 0.15), it_by, it_bz) <= 9025u16)
+            || (world_get_block_dim(s, it.dim, it_bx, it_by, floor_coord(it.z - 0.15)) >= 9010u16 && world_get_block_dim(s, it.dim, it_bx, it_by, floor_coord(it.z - 0.15)) <= 9025u16)
+            || (world_get_block_dim(s, it.dim, it_bx, it_by, floor_coord(it.z + 0.15)) >= 9010u16 && world_get_block_dim(s, it.dim, it_bx, it_by, floor_coord(it.z + 0.15)) <= 9025u16)
+        if it_on_cactus || ((it_in_lava || it_in_fire) && !is_fireproof_item(it.stack.item_id)) {
+            it.dead = true
+            any_dead = true
+            s.bcast.clear()
+            crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, it.eid)
+            broadcast_dim(mut s, mut poll, it.dim, s.bcast.view_of(), -1)
+            s.items[i] = move it
+            continue
+        }
+        if it_in_lava && is_fireproof_item(it.stack.item_id) {
+            if it.vy < 0.04 { it.vy = 0.04 }
+            it.on_ground = false
         }
 
         // Flowing water/lava current push on dropped items (exact Vanilla water-stream transport!)
@@ -2304,20 +2339,23 @@ fn hopper_unpack_y(pk: i64) -> i32 {
     if (raw & 0x800) != 0 { raw - 0x1000 } else { raw }
 }
 
-fn hopper_try_insert_chest(mut s: Server, dst_pk: i64, item_id: i32) -> bool {
+fn hopper_try_insert_chest(mut s: Server, dst_pk: i64, item: crimson.survival.ItemStack) -> bool {
+    let max_s = item_max_stack(s, item.item_id)
     if s.chests.remove(dst_pk) is .Some(ch) {
         let ok = false
-        for i in 0..27u64 {
-            if ch[i].item_id == item_id && ch[i].count < 64u8 {
-                ch[i] = crimson.survival.ItemStack.of(item_id, ch[i].count + 1u8)
-                ok = true
-                break
+        if max_s > 1u8 {
+            for i in 0..27u64 {
+                if !ch[i].is_empty() && ch[i].count < max_s && crimson.survival.ItemStack.same_meta(ch[i], item) {
+                    ch[i] = crimson.survival.ItemStack.with_count(ch[i], ch[i].count + 1u8)
+                    ok = true
+                    break
+                }
             }
         }
         if !ok {
             for i in 0..27u64 {
                 if ch[i].is_empty() {
-                    ch[i] = crimson.survival.ItemStack.of(item_id, 1u8)
+                    ch[i] = crimson.survival.ItemStack.with_count(item, 1u8)
                     ok = true
                     break
                 }
@@ -2329,20 +2367,23 @@ fn hopper_try_insert_chest(mut s: Server, dst_pk: i64, item_id: i32) -> bool {
     false
 }
 
-fn hopper_try_insert_hopper(mut s: Server, dst_pk: i64, item_id: i32) -> bool {
+fn hopper_try_insert_hopper(mut s: Server, dst_pk: i64, item: crimson.survival.ItemStack) -> bool {
+    let max_s = item_max_stack(s, item.item_id)
     if s.hoppers.remove(dst_pk) is .Some(hp) {
         let ok = false
-        for i in 0..5u64 {
-            if hp[i].item_id == item_id && hp[i].count < 64u8 {
-                hp[i] = crimson.survival.ItemStack.of(item_id, hp[i].count + 1u8)
-                ok = true
-                break
+        if max_s > 1u8 {
+            for i in 0..5u64 {
+                if !hp[i].is_empty() && hp[i].count < max_s && crimson.survival.ItemStack.same_meta(hp[i], item) {
+                    hp[i] = crimson.survival.ItemStack.with_count(hp[i], hp[i].count + 1u8)
+                    ok = true
+                    break
+                }
             }
         }
         if !ok {
             for i in 0..5u64 {
                 if hp[i].is_empty() {
-                    hp[i] = crimson.survival.ItemStack.of(item_id, 1u8)
+                    hp[i] = crimson.survival.ItemStack.with_count(item, 1u8)
                     ok = true
                     break
                 }
@@ -2360,15 +2401,19 @@ fn furnace_kind_for_state(st: u16) -> u8 {
     else { 0u8 }
 }
 
-fn hopper_try_insert_target(mut s: Server, dim: i32, tx: i32, ty: i32, tz: i32, dst_pk: i64, dst_st: u16, is_top_feed: bool, item_id: i32) -> bool {
-    if crimson.survival.is_chest_block(dst_st) {
+fn hopper_try_insert_target(mut s: Server, dim: i32, tx: i32, ty: i32, tz: i32, dst_pk: i64, dst_st: u16, is_top_feed: bool, item: crimson.survival.ItemStack) -> bool {
+    let is_shulker_dst = dst_st >= 17674u16 && dst_st <= 17775u16
+    if is_shulker_dst && is_shulker_box_item(item.item_id) {
+        return false
+    }
+    if crimson.survival.is_chest_block(dst_st) || is_shulker_dst {
         if s.chests.get_view(dst_pk) is .None {
             let nc: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
             for _ in 0..27u64 { nc.push(crimson.survival.ItemStack.empty()) }
             s.chests.insert(dst_pk, move nc)
             s.chest_keys.push(dst_pk)
         }
-        return hopper_try_insert_chest(mut s, dst_pk, item_id)
+        return hopper_try_insert_chest(mut s, dst_pk, item)
     }
     if dst_st >= 13493u16 && dst_st <= 13502u16 {
         if s.hoppers.get_view(dst_pk) is .None {
@@ -2378,7 +2423,7 @@ fn hopper_try_insert_target(mut s: Server, dim: i32, tx: i32, ty: i32, tz: i32, 
             s.hopper_keys.push(dst_pk)
             s.hopper_dims.insert(dst_pk, dim)
         }
-        return hopper_try_insert_hopper(mut s, dst_pk, item_id)
+        return hopper_try_insert_hopper(mut s, dst_pk, item)
     }
     if (dst_st >= 665u16 && dst_st <= 676u16) || (dst_st >= 13612u16 && dst_st <= 13623u16) {
         if s.dispensers.get_view(dst_pk) is .None {
@@ -2388,17 +2433,19 @@ fn hopper_try_insert_target(mut s: Server, dim: i32, tx: i32, ty: i32, tz: i32, 
         }
         if s.dispensers.remove(dst_pk) is .Some(dp) {
             let ok = false
-            let max_s = item_max_stack(s, item_id)
-            for i in 0..9u64 {
-                if dp[i].item_id == item_id && dp[i].count < max_s {
-                    dp[i] = crimson.survival.ItemStack.of(item_id, dp[i].count + 1u8)
-                    ok = true; break
+            let max_s = item_max_stack(s, item.item_id)
+            if max_s > 1u8 {
+                for i in 0..9u64 {
+                    if !dp[i].is_empty() && dp[i].count < max_s && crimson.survival.ItemStack.same_meta(dp[i], item) {
+                        dp[i] = crimson.survival.ItemStack.with_count(dp[i], dp[i].count + 1u8)
+                        ok = true; break
+                    }
                 }
             }
             if !ok {
                 for i in 0..9u64 {
                     if dp[i].is_empty() {
-                        dp[i] = crimson.survival.ItemStack.of(item_id, 1u8)
+                        dp[i] = crimson.survival.ItemStack.with_count(item, 1u8)
                         ok = true; break
                     }
                 }
@@ -2415,25 +2462,25 @@ fn hopper_try_insert_target(mut s: Server, dim: i32, tx: i32, ty: i32, tz: i32, 
         }
         if s.furnaces.remove(dst_pk) is .Some(f) {
             let ok = false
-            let max_s = item_max_stack(s, item_id)
+            let max_s = item_max_stack(s, item.item_id)
             if is_top_feed {
                 // Top hopper feeds input slot (0)
                 if f.input.is_empty() {
-                    f.input = crimson.survival.ItemStack.of(item_id, 1u8)
+                    f.input = crimson.survival.ItemStack.with_count(item, 1u8)
                     ok = true
-                } else if f.input.item_id == item_id && f.input.count < max_s {
-                    f.input = crimson.survival.ItemStack.of(item_id, f.input.count + 1u8)
+                } else if max_s > 1u8 && f.input.count < max_s && crimson.survival.ItemStack.same_meta(f.input, item) {
+                    f.input = crimson.survival.ItemStack.with_count(f.input, f.input.count + 1u8)
                     ok = true
                 }
             } else {
                 // Side hopper feeds fuel slot (1) only if valid fuel!
-                let ft = crimson_entities.recipes_be.furnace_burn_duration(s.recipe_db, f.kind, item_id.to_u16())
+                let ft = crimson_entities.recipes_be.furnace_burn_duration(s.recipe_db, f.kind, item.item_id.to_u16())
                 if ft > 0 {
                     if f.fuel.is_empty() {
-                        f.fuel = crimson.survival.ItemStack.of(item_id, 1u8)
+                        f.fuel = crimson.survival.ItemStack.with_count(item, 1u8)
                         ok = true
-                    } else if f.fuel.item_id == item_id && f.fuel.count < max_s {
-                        f.fuel = crimson.survival.ItemStack.of(item_id, f.fuel.count + 1u8)
+                    } else if max_s > 1u8 && f.fuel.count < max_s && crimson.survival.ItemStack.same_meta(f.fuel, item) {
+                        f.fuel = crimson.survival.ItemStack.with_count(f.fuel, f.fuel.count + 1u8)
                         ok = true
                     }
                 }
@@ -2446,30 +2493,32 @@ fn hopper_try_insert_target(mut s: Server, dim: i32, tx: i32, ty: i32, tz: i32, 
 }
 
 fn hopper_try_pull_above(mut s: Server, above_pk: i64, above_st: u16, mut hp: Vec<crimson.survival.ItemStack>) -> bool {
-    // 1. Pull from chest/barrel above
+    // 1. Pull from chest/barrel/shulker above
     if s.chests.remove(above_pk) is .Some(src) {
         let pulled = false
         for si in 0..27u64 {
             if !src[si].is_empty() {
-                let iid = src[si].item_id
-                let max_s = item_max_stack(s, iid)
+                let st_src = src[si]
+                let max_s = item_max_stack(s, st_src.item_id)
                 let placed = false
-                for hi in 0..5u64 {
-                    if hp[hi].item_id == iid && hp[hi].count < max_s {
-                        hp[hi] = crimson.survival.ItemStack.of(iid, hp[hi].count + 1u8)
-                        placed = true; break
+                if max_s > 1u8 {
+                    for hi in 0..5u64 {
+                        if !hp[hi].is_empty() && hp[hi].count < max_s && crimson.survival.ItemStack.same_meta(hp[hi], st_src) {
+                            hp[hi] = crimson.survival.ItemStack.with_count(hp[hi], hp[hi].count + 1u8)
+                            placed = true; break
+                        }
                     }
                 }
                 if !placed {
                     for hi in 0..5u64 {
                         if hp[hi].is_empty() {
-                            hp[hi] = crimson.survival.ItemStack.of(iid, 1u8)
+                            hp[hi] = crimson.survival.ItemStack.with_count(st_src, 1u8)
                             placed = true; break
                         }
                     }
                 }
                 if placed {
-                    src[si] = if src[si].count > 1u8 { crimson.survival.ItemStack.of(iid, src[si].count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    src[si] = if st_src.count > 1u8 { crimson.survival.ItemStack.with_count(st_src, st_src.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                     pulled = true; break
                 }
             }
@@ -2482,46 +2531,49 @@ fn hopper_try_pull_above(mut s: Server, above_pk: i64, above_st: u16, mut hp: Ve
         if s.furnaces.remove(above_pk) is .Some(f) {
             let pulled = false
             if !f.output.is_empty() {
-                let iid = f.output.item_id
-                let max_s = item_max_stack(s, iid)
+                let st_out = f.output
+                let max_s = item_max_stack(s, st_out.item_id)
                 let placed = false
-                for hi in 0..5u64 {
-                    if hp[hi].item_id == iid && hp[hi].count < max_s {
-                        hp[hi] = crimson.survival.ItemStack.of(iid, hp[hi].count + 1u8)
-                        placed = true; break
+                if max_s > 1u8 {
+                    for hi in 0..5u64 {
+                        if !hp[hi].is_empty() && hp[hi].count < max_s && crimson.survival.ItemStack.same_meta(hp[hi], st_out) {
+                            hp[hi] = crimson.survival.ItemStack.with_count(hp[hi], hp[hi].count + 1u8)
+                            placed = true; break
+                        }
                     }
                 }
                 if !placed {
                     for hi in 0..5u64 {
                         if hp[hi].is_empty() {
-                            hp[hi] = crimson.survival.ItemStack.of(iid, 1u8)
+                            hp[hi] = crimson.survival.ItemStack.with_count(st_out, 1u8)
                             placed = true; break
                         }
                     }
                 }
                 if placed {
-                    f.output = if f.output.count > 1u8 { crimson.survival.ItemStack.of(iid, f.output.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    f.output = if st_out.count > 1u8 { crimson.survival.ItemStack.with_count(st_out, st_out.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                     pulled = true
                 }
             } else if !f.fuel.is_empty() && f.fuel.item_id == 1151 {
                 // Empty bucket in fuel slot is extractable from below in Vanilla!
+                let st_fl = f.fuel
                 let placed = false
                 for hi in 0..5u64 {
-                    if hp[hi].item_id == 1151 && hp[hi].count < 16u8 {
-                        hp[hi] = crimson.survival.ItemStack.of(1151, hp[hi].count + 1u8)
+                    if !hp[hi].is_empty() && hp[hi].count < 16u8 && crimson.survival.ItemStack.same_meta(hp[hi], st_fl) {
+                        hp[hi] = crimson.survival.ItemStack.with_count(hp[hi], hp[hi].count + 1u8)
                         placed = true; break
                     }
                 }
                 if !placed {
                     for hi in 0..5u64 {
                         if hp[hi].is_empty() {
-                            hp[hi] = crimson.survival.ItemStack.of(1151, 1u8)
+                            hp[hi] = crimson.survival.ItemStack.with_count(st_fl, 1u8)
                             placed = true; break
                         }
                     }
                 }
                 if placed {
-                    f.fuel = if f.fuel.count > 1u8 { crimson.survival.ItemStack.of(1151, f.fuel.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    f.fuel = if st_fl.count > 1u8 { crimson.survival.ItemStack.with_count(st_fl, st_fl.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                     pulled = true
                 }
             }
@@ -2534,25 +2586,27 @@ fn hopper_try_pull_above(mut s: Server, above_pk: i64, above_st: u16, mut hp: Ve
         let pulled = false
         for si in 0..9u64 {
             if !dp[si].is_empty() {
-                let iid = dp[si].item_id
-                let max_s = item_max_stack(s, iid)
+                let st_dp = dp[si]
+                let max_s = item_max_stack(s, st_dp.item_id)
                 let placed = false
-                for hi in 0..5u64 {
-                    if hp[hi].item_id == iid && hp[hi].count < max_s {
-                        hp[hi] = crimson.survival.ItemStack.of(iid, hp[hi].count + 1u8)
-                        placed = true; break
+                if max_s > 1u8 {
+                    for hi in 0..5u64 {
+                        if !hp[hi].is_empty() && hp[hi].count < max_s && crimson.survival.ItemStack.same_meta(hp[hi], st_dp) {
+                            hp[hi] = crimson.survival.ItemStack.with_count(hp[hi], hp[hi].count + 1u8)
+                            placed = true; break
+                        }
                     }
                 }
                 if !placed {
                     for hi in 0..5u64 {
                         if hp[hi].is_empty() {
-                            hp[hi] = crimson.survival.ItemStack.of(iid, 1u8)
+                            hp[hi] = crimson.survival.ItemStack.with_count(st_dp, 1u8)
                             placed = true; break
                         }
                     }
                 }
                 if placed {
-                    dp[si] = if dp[si].count > 1u8 { crimson.survival.ItemStack.of(iid, dp[si].count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    dp[si] = if st_dp.count > 1u8 { crimson.survival.ItemStack.with_count(st_dp, st_dp.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                     pulled = true; break
                 }
             }
@@ -2611,29 +2665,29 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
         if s.hoppers.remove(pk) is .Some(hp) {
             for si in 0..5u64 {
                 if !hp[si].is_empty() {
-                    let iid = hp[si].item_id
+                    let st_hp = hp[si]
                     let dst_st = world_get_block_dim(s, dim, tx, ty, tz)
                     let pushed = if dst_pk != pk {
-                        hopper_try_insert_target(mut s, dim, tx, ty, tz, dst_pk, dst_st, hoff == 0, iid)
+                        hopper_try_insert_target(mut s, dim, tx, ty, tz, dst_pk, dst_st, hoff == 0, crimson.survival.ItemStack.with_count(st_hp, 1u8))
                     } else { false }
                     if pushed {
-                        hp[si] = if hp[si].count > 1u8 { crimson.survival.ItemStack.of(iid, hp[si].count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                        hp[si] = if st_hp.count > 1u8 { crimson.survival.ItemStack.with_count(st_hp, st_hp.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                         moved = true
                         break
                     }
                 }
             }
-            // 2. Pull 1 item from container above (chest/barrel/furnace/dispenser) or dropped ItemEntity above
+            // 2. Pull 1 item from container above (chest/barrel/shulker/furnace/dispenser) or dropped ItemEntity above
             let above_pk = crimson.proto.pack_block_pos(hx, hy + 1, hz)
             let above_st = world_get_block_dim(s, dim, hx, hy + 1, hz)
-            let is_above_cont = crimson.survival.is_chest_block(above_st) || crimson.survival.is_furnace_block(above_st) || (above_st >= 665u16 && above_st <= 676u16) || (above_st >= 13612u16 && above_st <= 13623u16)
+            let is_above_cont = crimson.survival.is_chest_block(above_st) || (above_st >= 17674u16 && above_st <= 17775u16) || crimson.survival.is_furnace_block(above_st) || (above_st >= 665u16 && above_st <= 676u16) || (above_st >= 13612u16 && above_st <= 13623u16)
             if is_above_cont {
                 if hopper_try_pull_above(mut s, above_pk, above_st, mut hp) {
                     moved = true
                     on_block_changed(mut s, dim, hx, hy + 1, hz)
                 }
             } else {
-                // Suck up dropped ItemEntity directly above hopper
+                // Suck up dropped ItemEntity directly above hopper (preserving full metadata & max_stack!)
                 for ii in 0..s.items.len() {
                     let it = s.items[ii]
                     if !it.dead && it.dim == dim && !it.stack.is_empty() {
@@ -2641,24 +2695,28 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
                         let iy = floor_coord(it.y)
                         let iz = floor_coord(it.z)
                         if ix == hx && iz == hz && (iy == hy || iy == hy + 1) {
-                            let iid = it.stack.item_id
-                            let left = it.stack.count
-                            for hi in 0..5u64 {
-                                if left == 0u8 { break }
-                                if hp[hi].item_id == iid && hp[hi].count < 64u8 {
-                                    let add = if left < 64u8 - hp[hi].count { left } else { 64u8 - hp[hi].count }
-                                    hp[hi] = crimson.survival.ItemStack.of(iid, hp[hi].count + add)
-                                    left -= add
+                            let st_it = it.stack
+                            let max_s = item_max_stack(s, st_it.item_id)
+                            let left = st_it.count
+                            if max_s > 1u8 {
+                                for hi in 0..5u64 {
+                                    if left == 0u8 { break }
+                                    if !hp[hi].is_empty() && hp[hi].count < max_s && crimson.survival.ItemStack.same_meta(hp[hi], st_it) {
+                                        let add = if left < max_s - hp[hi].count { left } else { max_s - hp[hi].count }
+                                        hp[hi] = crimson.survival.ItemStack.with_count(hp[hi], hp[hi].count + add)
+                                        left -= add
+                                    }
                                 }
                             }
                             for hi in 0..5u64 {
                                 if left == 0u8 { break }
                                 if hp[hi].is_empty() {
-                                    hp[hi] = crimson.survival.ItemStack.of(iid, left)
-                                    left = 0u8
+                                    let put = if left <= max_s { left } else { max_s }
+                                    hp[hi] = crimson.survival.ItemStack.with_count(st_it, put)
+                                    left -= put
                                 }
                             }
-                            if left < it.stack.count {
+                            if left < st_it.count {
                                 moved = true
                                 if left == 0u8 {
                                     it.dead = true
@@ -2666,7 +2724,7 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
                                     crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, bthr, it.eid)
                                     broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
                                 } else {
-                                    it.stack = crimson.survival.ItemStack.of(iid, left)
+                                    it.stack = crimson.survival.ItemStack.with_count(st_it, left)
                                 }
                                 s.items[ii] = it
                                 break
@@ -3179,14 +3237,19 @@ fn find_peer_fd_by_name(mut s: Server, target_name: str, skip_fd: i32) -> i32 {
 }
 
 fn flower_item_to_potted_state(iid: i32) -> u16 {
-    if iid == 89 { 12786u16 }       // oak_sapling -> potted_oak_sapling
+    if iid == 326 { 12785u16 }      // torchflower
+    else if iid == 89 { 12786u16 }  // oak_sapling
     else if iid == 90 { 12787u16 }  // spruce_sapling
     else if iid == 91 { 12788u16 }  // birch_sapling
     else if iid == 92 { 12789u16 }  // jungle_sapling
     else if iid == 93 { 12790u16 }  // acacia_sapling
+    else if iid == 94 { 12791u16 }  // cherry_sapling
     else if iid == 95 { 12792u16 }  // dark_oak_sapling
-    else if iid == 310 { 12797u16 } // dandelion -> potted_dandelion
-    else if iid == 314 { 12799u16 } // poppy -> potted_poppy
+    else if iid == 96 { 12793u16 }  // pale_oak_sapling
+    else if iid == 97 { 12795u16 }  // mangrove_propagule
+    else if iid == 251 { 12796u16 } // fern
+    else if iid == 310 { 12797u16 } // dandelion
+    else if iid == 314 { 12799u16 } // poppy
     else if iid == 315 { 12800u16 } // blue_orchid
     else if iid == 316 { 12801u16 } // allium
     else if iid == 317 { 12802u16 } // azure_bluet
@@ -3198,20 +3261,34 @@ fn flower_item_to_potted_state(iid: i32) -> u16 {
     else if iid == 323 { 12808u16 } // cornflower
     else if iid == 324 { 12809u16 } // lily_of_the_valley
     else if iid == 325 { 12810u16 } // wither_rose
-    else if iid == 329 { 12812u16 } // red_mushroom
-    else if iid == 328 { 12813u16 } // brown_mushroom
-    else if iid == 344 { 12815u16 } // cactus
-    else if iid == 352 { 12816u16 } // bamboo
+    else if iid == 330 { 12811u16 } // red_mushroom
+    else if iid == 329 { 12812u16 } // brown_mushroom
+    else if iid == 256 { 12813u16 } // dead_bush
+    else if iid == 429 { 12814u16 } // cactus
+    else if iid == 352 { 19477u16 } // bamboo
+    else if iid == 332 { 26012u16 } // crimson_fungus
+    else if iid == 333 { 26013u16 } // warped_fungus
+    else if iid == 334 { 26014u16 } // crimson_roots
+    else if iid == 335 { 26015u16 } // warped_roots
+    else if iid == 254 { 37547u16 } // azalea
+    else if iid == 255 { 37548u16 } // flowering_azalea
+    else if iid == 312 { 37837u16 } // open_eyeblossom
+    else if iid == 313 { 37838u16 } // closed_eyeblossom
     else { 0u16 }
 }
 
 fn potted_state_to_flower_item(st: u16) -> i32 {
-    if st == 12786u16 { 89 }
+    if st == 12785u16 { 326 }
+    else if st == 12786u16 { 89 }
     else if st == 12787u16 { 90 }
     else if st == 12788u16 { 91 }
     else if st == 12789u16 { 92 }
     else if st == 12790u16 { 93 }
+    else if st == 12791u16 { 94 }
     else if st == 12792u16 { 95 }
+    else if st == 12793u16 { 96 }
+    else if st == 12795u16 { 97 }
+    else if st == 12796u16 { 251 }
     else if st == 12797u16 { 310 }
     else if st == 12799u16 { 314 }
     else if st == 12800u16 { 315 }
@@ -3225,11 +3302,20 @@ fn potted_state_to_flower_item(st: u16) -> i32 {
     else if st == 12808u16 { 323 }
     else if st == 12809u16 { 324 }
     else if st == 12810u16 { 325 }
+    else if st == 12811u16 { 330 }
     else if st == 12812u16 { 329 }
-    else if st == 12813u16 { 328 }
-    else if st == 12815u16 { 344 }
-    else if st == 12816u16 { 352 }
-    else { 314 }
+    else if st == 12813u16 { 256 }
+    else if st == 12814u16 { 429 }
+    else if st == 19477u16 { 352 }
+    else if st == 26012u16 { 332 }
+    else if st == 26013u16 { 333 }
+    else if st == 26014u16 { 334 }
+    else if st == 26015u16 { 335 }
+    else if st == 37547u16 { 254 }
+    else if st == 37548u16 { 255 }
+    else if st == 37837u16 { 312 }
+    else if st == 37838u16 { 313 }
+    else { 0 }
 }
 
 fn substitute_self_token(parts: Vec<str>, self_name: str) -> str {
@@ -3796,8 +3882,9 @@ fn try_wave9_block_interact(
         }
         return true
     }
-    if clicked >= 12785u16 && clicked <= 12826u16 {
-        let ret_fl = potted_state_to_flower_item(clicked)
+    let ret_fl_check = potted_state_to_flower_item(clicked)
+    if ret_fl_check > 0 {
+        let ret_fl = ret_fl_check
         let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, 12784u16)
         s.bcast.clear()
         crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, 12784u16)
@@ -3810,6 +3897,47 @@ fn try_wave9_block_interact(
         let st_id = crimson.survival.Inventory.next_state(mut c.inv)
         crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
         return true
+    }
+    // Respawn Anchor (26007..=26011): Glowstone (457) charges up to 4; using charged anchor sets spawn in Nether or explodes in Overworld/End!
+    if clicked >= 26007u16 && clicked <= 26011u16 {
+        if held_click.item_id == 457 && held_click.count > 0u8 && clicked < 26011u16 {
+            let n_anc = clicked + 1u16
+            let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, n_anc)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, n_anc)
+            crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:block.respawn_anchor.charge", 4, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 1.0f32, 1.0f32, s.tick_count)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            if c.gamemode == 0 {
+                c.inv.slots[hidx_click] = if held_click.count > 1u8 { crimson.survival.ItemStack.with_count(held_click, held_click.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+                crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx_click.to_i16(), c.inv.slots[hidx_click])
+            }
+            return true
+        }
+        if clicked >= 26008u16 {
+            if c.dim == crimson.sim.DIM_THE_NETHER {
+                c.has_respawn = true
+                c.respawn_x = bx
+                c.respawn_y = by + 1
+                c.respawn_z = bz
+                c.respawn_dim = c.dim
+                crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Respawn point set")
+                s.bcast.clear()
+                crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:block.respawn_anchor.set_spawn", 4, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 1.0f32, 1.0f32, s.tick_count)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                return true
+            } else {
+                let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, 0u16)
+                s.bcast.clear()
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, 0u16)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                explode(mut s, mut poll, c.dim, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 5.0)
+                return true
+            }
+        }
     }
     if held_click.item_id == 1556 && ((clicked >= 33216u16 && clicked <= 33219u16) || (clicked >= 34970u16 && clicked <= 34985u16)) {
         let waxed_st = if clicked >= 34970u16 { clicked + 16u16 } else { clicked + 4u16 }
@@ -4218,10 +4346,10 @@ fn axe_strip_state(clicked: u16) -> u16 {
 
 fn composter_item_chance(item_id: i32) -> i32 {
     if item_id == 1242 || item_id == 1417 { return 100 } // cake, pumpkin_pie
-    if item_id == 596 || item_id == 1090 || item_id == 1405 || item_id == 1250 { return 85 } // hay_block, bread, baked_potato, cookie
-    if item_id == 1089 || item_id == 1403 || item_id == 1404 || item_id == 1463 || item_id == 1030 || item_id == 446 || item_id == 508 { return 65 } // wheat, carrot, potato, beetroot, apple, pumpkin, melon
-    if item_id == 1280 || item_id == 417 { return 50 } // melon_slice, sugar_cane
-    if item_id == 1088 || item_id == 1464 || item_id == 1281 || item_id == 1282 || (item_id >= 89 && item_id <= 97) || (item_id >= 227 && item_id <= 236) { return 30 } // seeds, saplings, leaves
+    if item_id == 596 || item_id == 1090 || item_id == 1405 || item_id == 1260 { return 85 } // hay_block, bread, baked_potato, cookie
+    if item_id == 1089 || item_id == 1403 || item_id == 1404 || item_id == 1463 || item_id == 1030 || item_id == 446 || item_id == 499 { return 65 } // wheat, carrot, potato, beetroot, apple, pumpkin, melon
+    if item_id == 1280 || item_id == 339 { return 50 } // melon_slice, sugar_cane
+    if item_id == 1088 || item_id == 1464 || item_id == 1281 || item_id == 1282 || item_id == 1283 || (item_id >= 89 && item_id <= 97) || (item_id >= 227 && item_id <= 236) { return 30 } // seeds, dried_kelp, saplings, leaves
     0
 }
 
