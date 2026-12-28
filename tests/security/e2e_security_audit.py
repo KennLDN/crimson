@@ -35,7 +35,7 @@ import e2e_protocol779 as p
 PORT = 25615
 WORK_DIR = "/home/kenn/projects/crimson-e2e-harness/sec_audit_run"
 DATA_SRC = "/home/kenn/projects/crimson/data"
-BINARY = "/home/kenn/projects/crimson/blood"
+BINARY = "/home/kenn/projects/crimson/crimson"
 
 ITEM_DIAMOND = 1035
 ITEM_STONE = 1

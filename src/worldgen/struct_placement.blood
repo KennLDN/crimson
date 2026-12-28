@@ -448,7 +448,17 @@ pub fn StructWorldCtx.is_structure_chunk(mut ctx: StructWorldCtx, set_id: i32, c
         }
         placed = (gx * p1 + sx == cx) && (gz * p1 + sz == cz)
     } else {
-        // ConcentricRingsStructurePlacement
+        // ConcentricRingsStructurePlacement:
+        // Exact geometric lower bound: circle 0 minimum radius is 2.75*distance chunks minus 7-chunk biome search (112b) + rounding.
+        // Skip computing all 128 rings when (cx, cz) is strictly inside the stronghold-free inner disc!
+        if !ctx.sh_rings_ready {
+            let min_r = (p1 * 11) / 4 - 10
+            if min_r > 0 {
+                let d2 = cx.to_i64() * cx.to_i64() + cz.to_i64() * cz.to_i64()
+                let mr2 = min_r.to_i64() * min_r.to_i64()
+                if d2 < mr2 { return false }
+            }
+        }
         ctx.ensure_stronghold_rings(set_id)
         let n = ctx.sh_rings_x.len()
         let i: u64 = 0u64

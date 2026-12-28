@@ -1588,6 +1588,23 @@ fn handle_crimson_subcmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, p
     }
 }
 
+
+fn fill_pregen_ow(mut s: Server, scx0: i32, scx1: i32, scz0: i32, scz1: i32) needs { std.sys.Fs, std.tasks.Tasks } {
+    let fill_keys: Vec<i64> = []
+    for fcx in scx0..=scx1 {
+        for fcz in scz0..=scz1 {
+            let fk = crimson.chunk.chunk_key(fcx, fcz)
+            let ready = if s.chunks.get_view(fk) is .Some(fch) { fch.decorated } else { false }
+            if !ready && !s.decor_locked.contains(fk) {
+                fill_keys.push(fk)
+            }
+        }
+    }
+    if fill_keys.len() > 1u64 {
+        pregen_overworld_parallel(mut s, fill_keys)
+    }
+}
+
 fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd: str) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, PluginBridge } {
     let parts = crimson.cmd_engine.split_cmd_args(raw_cmd.trim())
     if parts.len() == 0 { return }
@@ -3243,34 +3260,63 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                     if vol > 0i64 && vol <= 32768i64 {
                         let placed = 0i32
                         s.bcast.clear()
-                        for fx in xa..=xb {
-                            for fy in ya..=yb {
-                                for fz in za..=zb {
-                                    let shell = fx == xa || fx == xb || fy == ya || fy == yb || fz == za || fz == zb
-                                    let cur = world_get_block_dim(s, c.dim, fx, fy, fz)
-                                    let do_set = false
-                                    let put_st = st_id
-                                    if fmode == "hollow" {
-                                        put_st = if shell { st_id } else { crimson.blocks.AIR }
-                                        do_set = true
-                                    } else if fmode == "outline" {
-                                        if shell { do_set = true }
-                                    } else if fmode == "keep" {
-                                        if s.tables.is_air(cur) { do_set = true }
-                                    } else if has_filter {
-                                        if filter_bid != 65535u16 && cur.to_u64() < s.block_meta.states.len() && s.block_meta.states[cur.to_u64()].block_id == filter_bid {
-                                            do_set = true
+                        let scx0 = crimson.chunk.floor_div(xa, 16)
+                        let scx1 = crimson.chunk.floor_div(xb, 16)
+                        let ssy0 = crimson.chunk.floor_div(ya, 16)
+                        let ssy1 = crimson.chunk.floor_div(yb, 16)
+                        let scz0 = crimson.chunk.floor_div(za, 16)
+                        let scz1 = crimson.chunk.floor_div(zb, 16)
+                        if c.dim == crimson.sim.DIM_OVERWORLD {
+                            fill_pregen_ow(mut s, scx0, scx1, scz0, scz1)
+                        }
+                        let sec_packed: Vec<i64> = Vec.with_capacity(256u64)
+                        for scx in scx0..=scx1 {
+                            let sx_a = if scx * 16 > xa { scx * 16 } else { xa }
+                            let sx_b = if scx * 16 + 15 < xb { scx * 16 + 15 } else { xb }
+                            for scz in scz0..=scz1 {
+                                let sz_a = if scz * 16 > za { scz * 16 } else { za }
+                                let sz_b = if scz * 16 + 15 < zb { scz * 16 + 15 } else { zb }
+                                for ssy in ssy0..=ssy1 {
+                                    let sy_a = if ssy * 16 > ya { ssy * 16 } else { ya }
+                                    let sy_b = if ssy * 16 + 15 < yb { ssy * 16 + 15 } else { yb }
+                                    sec_packed.clear()
+                                    for fx in sx_a..=sx_b {
+                                        let lx = (fx - scx * 16).to_i64()
+                                        for fy in sy_a..=sy_b {
+                                            let ly = (fy - ssy * 16).to_i64()
+                                            for fz in sz_a..=sz_b {
+                                                let shell = fx == xa || fx == xb || fy == ya || fy == yb || fz == za || fz == zb
+                                                let cur = world_get_block_dim(s, c.dim, fx, fy, fz)
+                                                let do_set = false
+                                                let put_st = st_id
+                                                if fmode == "hollow" {
+                                                    put_st = if shell { st_id } else { crimson.blocks.AIR }
+                                                    do_set = true
+                                                } else if fmode == "outline" {
+                                                    if shell { do_set = true }
+                                                } else if fmode == "keep" {
+                                                    if s.tables.is_air(cur) { do_set = true }
+                                                } else if has_filter {
+                                                    if filter_bid != 65535u16 && cur.to_u64() < s.block_meta.states.len() && s.block_meta.states[cur.to_u64()].block_id == filter_bid {
+                                                        do_set = true
+                                                    }
+                                                } else {
+                                                    do_set = true
+                                                }
+                                                if do_set && (cur != put_st || fmode == "destroy") {
+                                                    if fmode == "destroy" && !s.tables.is_air(cur) {
+                                                        spawn_vanilla_block_loot(mut s, mut poll, c.dim, fx, fy, fz, cur, 0u16, 0.0f32)
+                                                    }
+                                                    let _ = world_set_block_dim(mut s, c.dim, fx, fy, fz, put_st)
+                                                    let lz = (fz - scz * 16).to_i64()
+                                                    sec_packed.push((put_st.to_i64() << 12i64) | (lx << 8i64) | (lz << 4i64) | ly)
+                                                    placed += 1i32
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        do_set = true
                                     }
-                                    if do_set {
-                                        if fmode == "destroy" && !s.tables.is_air(cur) {
-                                            spawn_vanilla_block_loot(mut s, mut poll, c.dim, fx, fy, fz, cur, 0u16, 0.0f32)
-                                        }
-                                        let _ = world_set_block_dim(mut s, c.dim, fx, fy, fz, put_st)
-                                        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, fx, fy, fz, put_st)
-                                        placed += 1i32
+                                    if sec_packed.len() > 0u64 {
+                                        crimson.packets.write_section_blocks_update(mut s.bcast, mut s.tx, bthr, scx, ssy, scz, sec_packed.view_of())
                                     }
                                 }
                             }
@@ -3652,8 +3698,10 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
     } else if cmd == "dim" && parts.len() >= 2 {
         let target = crimson.sim.dim_from_name(parts[1])
         if target >= 0 {
+            let tx: f64 = if target == crimson.sim.DIM_OVERWORLD { s.spawn_x.to_f64() + 0.5 } else { 0.5 }
             let ty: f64 = if target == crimson.sim.DIM_THE_NETHER { 64.0 } else if target == crimson.sim.DIM_THE_END { 66.0 } else { s.spawn_y.to_f64() }
-            switch_dimension(mut s, mut poll, mut c, target, 0.5, ty, 0.5)
+            let tz: f64 = if target == crimson.sim.DIM_OVERWORLD { s.spawn_z.to_f64() + 0.5 } else { 0.5 }
+            switch_dimension(mut s, mut poll, mut c, target, tx, ty, tz)
             c.portal_cd = 0
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Switched dimension to ${crimson.sim.dim_name_of(target)}")
         } else {

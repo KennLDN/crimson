@@ -972,18 +972,21 @@ fn drain_bg_chunks(mut s: Server, done_ch: std.sync.Channel<BgDone>) -> u64 {
             .LightWire { key, sections, surface_hm, wire_cache, has_spawner, rt_mask } => {
                 let _ = s.pending_lw.remove(key)
                 if s.chunks.remove(key) is .Some(ch) {
-                    ch.sections = move sections
-                    ch.surface_hm = move surface_hm
+                    if !ch.wire_dirty {
+                        ch.sections = move sections
+                        ch.surface_hm = move surface_hm
+                        ch.wire_cache = move wire_cache
+                        ch.has_spawner = has_spawner
+                        ch.rt_mask = rt_mask
+                        ch.wire_last_tick = s.tick_count
+                    } else if ch.wire_cache.len() == 0u64 {
+                        ch.wire_cache = move wire_cache
+                    }
                     ch.light_sky_mask = 0u64
                     ch.light_block_mask = 0u64
                     ch.light_sky = []
                     ch.light_block = []
                     ch.has_light = false
-                    ch.wire_cache = move wire_cache
-                    ch.has_spawner = has_spawner
-                    ch.rt_mask = rt_mask
-                    ch.wire_dirty = false
-                    ch.wire_last_tick = s.tick_count
                     ch.wg_hm_ws = []
                     ch.wg_hm_of = []
                     ch.wg_hm_mb = []
@@ -1266,12 +1269,11 @@ fn pump_async_chunks(
         } else { false }
         if need_lw && chunk_neighbors_decorated(s, lcx, lcz) {
             if s.chunks.remove(lk) is .Some(ch) {
-                let secs_m = move ch.sections
-                let hm_m = move ch.surface_hm
-                ch.sections = []
-                ch.surface_hm = []
+                let secs_m = ch.sections.clone()
+                let hm_m = ch.surface_hm.clone()
                 let cx_v = ch.cx
                 let cz_v = ch.cz
+                ch.wire_dirty = false
                 s.chunks.insert(lk, move ch)
                 s.pending_lw.insert(lk)
                 let _ = std.sync.Channel.send(req_ch, .LightWire {

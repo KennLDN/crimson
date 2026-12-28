@@ -1670,9 +1670,14 @@ def decode_play_cb(pid: int, payload: bytes, num_sections: int, min_y: int) -> T
         elif pid == 35:  # ENTITY_EVENT
             d["eid"] = b.read_i32()
             d["event"] = b.read_u8()
-        elif pid == 36:  # ENTITY_POSITION_SYNC (MC 26.4.1: eid, x,y,z, vx,vy,vz, yaw,pitch, on_ground)
+        elif pid == 36:  # ENTITY_POSITION_SYNC (MC 26.4.1: eid, path_kind(0=LINEAR), x,y,z, yRot,xRot,yHeadRot, on_ground)
             d["eid"] = b.read_varint()
-            if b.remaining() == 57:
+            if b.remaining() == 38:
+                d["path_kind"] = b.read_varint()
+                d["x"] = b.read_f64(); d["y"] = b.read_f64(); d["z"] = b.read_f64()
+                d["yaw"] = b.read_f32(); d["pitch"] = b.read_f32(); d["head_yaw"] = b.read_f32()
+                d["on_ground"] = b.read_bool()
+            elif b.remaining() == 57:
                 d["x"] = b.read_f64(); d["y"] = b.read_f64(); d["z"] = b.read_f64()
                 d["vx"] = b.read_f64(); d["vy"] = b.read_f64(); d["vz"] = b.read_f64()
                 d["yaw"] = b.read_f32(); d["pitch"] = b.read_f32()
@@ -4042,6 +4047,16 @@ def run_all_tests(srv: ServerRunner) -> Tuple[List[TestResult], List[str]]:
             f"tnt={tnt_before}->ignited({tnt_ignited}), crater_destroyed={crater_air}/9 floor blocks, explode_pkts={len(bot.explosions)}",
             gaps,
         )
+        # Vanilla blast damage at 2 blocks from TNT kills a Survival player; pump SET_HEALTH and respawn cleanly before T12..T14
+        bot.pump(0.2)
+        if bot.health <= 0.0:
+            r_t11 = len(bot.respawns)
+            bot.send_client_command(0)
+            bot.pump(2.0, stop_fn=lambda: len(bot.respawns) > r_t11 and bot.health >= 20.0)
+            # Drain respawn chunk batches so T12's 0.25s command checks don't sit behind chunk packets
+            for _ in range(25):
+                if bot.pump(0.12) <= 2:
+                    break
     except Exception as e:
         record("T11_tnt_explosion", False, f"{e}")
 
@@ -4292,7 +4307,7 @@ def run_all_tests(srv: ServerRunner) -> Tuple[List[TestResult], List[str]]:
             # Reconnect same username/UUID
             bot2 = McBot("E2EBot")
             bot2.login_and_enter_play()
-            bot2.pump(2.0, stop_fn=lambda: len(bot2.player_positions) > 0 and len(bot2.chunks) >= 9)
+            bot2.pump(2.5, stop_fn=lambda: len(bot2.player_positions) > 0 and len(bot2.chunks) >= 9 and (marker_x >> 4, marker_z >> 4) in bot2.chunks)
 
             if abs(bot2.x - save_x) > 0.05 or abs(bot2.y - save_y) > 0.05 or abs(bot2.z - save_z) > 0.05:
                 gaps.append(f"position not restored: got ({bot2.x:.3f},{bot2.y:.3f},{bot2.z:.3f}), expected ({save_x},{save_y},{save_z})")

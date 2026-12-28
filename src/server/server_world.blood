@@ -2938,7 +2938,9 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
                 c.awaiting_tp_ticks = 25
                 let ncx = crimson.chunk.floor_div(c.x.to_i32(), 16)
                 let ncz = crimson.chunk.floor_div(c.z.to_i32(), 16)
-                ensure_chunk_loaded_dim(mut s, c.dim, ncx, ncz)
+                if c.dim != crimson.sim.DIM_OVERWORLD || s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
+                    ensure_chunk_loaded_dim(mut s, c.dim, ncx, ncz)
+                }
                 update_player_chunks(mut s, mut c, ncx, ncz)
                 c.awaiting_batch_ack = false
                 send_chunk_batch_ready(mut s, mut c, 9u64)
@@ -2968,7 +2970,9 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
                 other.awaiting_tp_ticks = 25
                 let ncx = crimson.chunk.floor_div(other.x.to_i32(), 16)
                 let ncz = crimson.chunk.floor_div(other.z.to_i32(), 16)
-                ensure_chunk_loaded_dim(mut s, other.dim, ncx, ncz)
+                if other.dim != crimson.sim.DIM_OVERWORLD || s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
+                    ensure_chunk_loaded_dim(mut s, other.dim, ncx, ncz)
+                }
                 update_player_chunks(mut s, mut other, ncx, ncz)
                 other.awaiting_batch_ack = false
                 send_chunk_batch_ready(mut s, mut other, 9u64)
@@ -3029,7 +3033,9 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
                     other.awaiting_tp_ticks = 25
                     let ncx = crimson.chunk.floor_div(other.x.to_i32(), 16)
                     let ncz = crimson.chunk.floor_div(other.z.to_i32(), 16)
-                    ensure_chunk_loaded_dim(mut s, other.dim, ncx, ncz)
+                    if other.dim != crimson.sim.DIM_OVERWORLD || s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
+                        ensure_chunk_loaded_dim(mut s, other.dim, ncx, ncz)
+                    }
                     update_player_chunks(mut s, mut other, ncx, ncz)
                     other.awaiting_batch_ack = false
                     send_chunk_batch_ready(mut s, mut other, 9u64)
@@ -3077,7 +3083,9 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
         c.awaiting_tp_ticks = 25
         let ncx = crimson.chunk.floor_div(c.x.to_i32(), 16)
         let ncz = crimson.chunk.floor_div(c.z.to_i32(), 16)
-        ensure_chunk_loaded_dim(mut s, c.dim, ncx, ncz)
+        if c.dim != crimson.sim.DIM_OVERWORLD || s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
+            ensure_chunk_loaded_dim(mut s, c.dim, ncx, ncz)
+        }
         update_player_chunks(mut s, mut c, ncx, ncz)
         c.awaiting_batch_ack = false
         send_chunk_batch_ready(mut s, mut c, 9u64)

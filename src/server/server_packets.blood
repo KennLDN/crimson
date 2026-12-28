@@ -586,7 +586,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let nyaw = crimson.proto.read_f32_be(payload, mut r)?
                     let npitch = crimson.proto.read_f32_be(payload, mut r)?
                     let flags = crimson.proto.read_u8(payload, mut r)?
-                    if is_valid_rot(nyaw) && is_valid_rot(npitch) {
+                    if !c.dead && is_valid_rot(nyaw) && is_valid_rot(npitch) {
                         c.yaw = nyaw
                         c.pitch = npitch
                     }
@@ -598,11 +598,11 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let nyaw = crimson.proto.read_f32_be(payload, mut r)?
                     let npitch = crimson.proto.read_f32_be(payload, mut r)?
                     let flags = crimson.proto.read_u8(payload, mut r)?
-                    if is_valid_rot(nyaw) && is_valid_rot(npitch) {
+                    if !c.dead && is_valid_rot(nyaw) && is_valid_rot(npitch) {
                         c.yaw = nyaw
                         c.pitch = npitch
                     }
-                    c.on_ground = (flags & 1u8) != 0u8
+                    if !c.dead { c.on_ground = (flags & 1u8) != 0u8 }
                     c.moved_this_tick = true
                 } catch { _ => () }
             } else if pid == 33 {
