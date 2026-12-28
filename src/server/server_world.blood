@@ -3393,12 +3393,39 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
     }
 }
 
-fn clear_inv_matching(mut inv: crimson.survival.Inventory, filter_iid: i32, max_cnt: i32) -> i32 {
+fn item_matches_clear_pred(st: crimson.survival.ItemStack, want: crimson.survival.ItemStack, chk_dmg: bool, chk_ench: bool, chk_pot: bool, chk_name: bool, chk_rep: bool) -> bool {
+    if chk_dmg && st.damage != want.damage { return false }
+    if chk_pot && st.potion_id != want.potion_id { return false }
+    if chk_rep && st.repair_cost != want.repair_cost { return false }
+    if chk_name {
+        if st.name_len != want.name_len { return false }
+        for ni in 0u64..want.name_len.to_u64() {
+            if ni < 32u64 && st.name_buf[ni] != want.name_buf[ni] { return false }
+        }
+    }
+    if chk_ench {
+        if want.ench_count == 0u8 {
+            if st.ench_count != 0u8 { return false }
+        } else {
+            for ei in 0u64..want.ench_count.to_u64() {
+                if ei < 6u64 {
+                    let eid = want.ench_ids[ei]
+                    let elvl = want.ench_lvls[ei]
+                    if crimson.survival.ItemStack.ench_level(st, eid.to_i32()) != elvl.to_i32() { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn clear_inv_matching(mut inv: crimson.survival.Inventory, filter_iid: i32, max_cnt: i32, want: crimson.survival.ItemStack, chk_dmg: bool, chk_ench: bool, chk_pot: bool, chk_name: bool, chk_rep: bool) -> i32 {
     let total: i32 = 0
     for si in 0u64..inv.slots.len() {
         let st = inv.slots[si]
         if st.is_empty() { continue }
         if filter_iid >= 0 && st.item_id != filter_iid { continue }
+        if !item_matches_clear_pred(st, want, chk_dmg, chk_ench, chk_pot, chk_name, chk_rep) { continue }
         if max_cnt == 0 {
             total += st.count.to_i32()
         } else if max_cnt < 0 {
@@ -3424,10 +3451,26 @@ fn clear_inv_matching(mut inv: crimson.survival.Inventory, filter_iid: i32, max_
 fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>) needs { std.sys.Poll, std.sys.Net } {
     let thr = c.compression_threshold
     let filter_iid: i32 = -1
+    let want_st = crimson.survival.ItemStack.empty()
+    let chk_dmg = false; let chk_ench = false; let chk_pot = false; let chk_name = false; let chk_rep = false
     if parts.len() >= 3 {
-        let short_i = strip_mc_prefix(parts[2])
+        let spec = crimson.cmd_engine.parse_snbt_item_spec(parts[2])
+        let short_i = strip_mc_prefix(spec.item_name)
         if s.survival.item_by_name.get_view(short_i) is .Some(iid) {
             filter_iid = iid + 0
+            if spec.comp_keys.len() > 0u64 {
+                want_st = crimson.survival.ItemStack.of(filter_iid, 1u8)
+                if filter_iid == 1295 || filter_iid == 1467 || filter_iid == 1470 { want_st.potion_id = 0i16 }
+                apply_snbt_item_spec(s.survival.item_by_name, mut s.tx, mut want_st, spec, c.dim)
+                for ki in 0u64..spec.comp_keys.len() {
+                    let ck = strip_mc_prefix(spec.comp_keys[ki])
+                    if ck == "damage" { chk_dmg = true }
+                    else if ck == "enchantments" || ck == "stored_enchantments" { chk_ench = true }
+                    else if ck == "potion_contents" { chk_pot = true }
+                    else if ck == "custom_name" { chk_name = true }
+                    else if ck == "repair_cost" { chk_rep = true }
+                }
+            }
         } else {
             s.last_cmd_result = 0
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Unknown item: ${parts[2]}")
@@ -3443,7 +3486,7 @@ fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts:
             let oidx = pfd.to_u64()
             let held = std.Vec.replace(mut s.conns, oidx, .None) ?? .None
             if held is .Some(other) {
-                let cleared = clear_inv_matching(mut other.inv, filter_iid, max_cnt)
+                let cleared = clear_inv_matching(mut other.inv, filter_iid, max_cnt, want_st, chk_dmg, chk_ench, chk_pot, chk_name, chk_rep)
                 if max_cnt != 0 && cleared > 0 {
                     let st_id = crimson.survival.Inventory.next_state(mut other.inv)
                     crimson.packets.write_container_set_content(mut other.outbox, mut s.tx, other.compression_threshold, 0, st_id, other.inv.slots, other.inv.carried)
@@ -3459,7 +3502,7 @@ fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts:
             }
         }
     }
-    let cleared = clear_inv_matching(mut c.inv, filter_iid, max_cnt)
+    let cleared = clear_inv_matching(mut c.inv, filter_iid, max_cnt, want_st, chk_dmg, chk_ench, chk_pot, chk_name, chk_rep)
     if max_cnt != 0 && cleared > 0 {
         let st_id = crimson.survival.Inventory.next_state(mut c.inv)
         crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
