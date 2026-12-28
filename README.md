@@ -105,7 +105,7 @@ In-game or console profiling: run `/crimson profile` for a live Spark-style per-
 - **Two-Level Mob Spatial Index & Parallel Cramming:** `16×16` fine + `128×128` coarse player lookup, `32×32` cell-aggregated mob broadcasts, and 4-thread parallel cramming repulsion (**`1.02 ms` for 1,500 live AI mobs**, `3%` CPU).
 
 ### Platform & Ecosystem (`v2.5.0`)
-- **Unified Plugin API (Native `.so` + Sandboxed `.wasm`):** Single C/WASM ABI (`plugins/crimson_plugin.h`) supporting bare-metal native `.so` plugins (`dlopen`) and sandboxed `.wasm` plugins (built-in pure-Blood WASM 1.0 interpreter) with live `/crimson plugins list|reload|unload` hot-reload. Denied WASM capabilities automatically populate `plugins/permissions.toml` as `false` for one-edit admin approval.
+- **Plugin API (native `.so` and sandboxed `.wasm`):** Write plugins in Blood, C, Rust or anything that builds a shared library or WASM. ABI v2 (`plugins/crimson_plugin.h`) adds bulk section edits, background chunk loading, player state, block registries and click events. `/crimson plugins list|load|reload|unload` works without a restart, and world access needs the owner's approval in `plugins/<id>.permissions.toml`. Guide: [docs/PLUGINS.md](docs/PLUGINS.md). Example: [crimson-worldedit](https://git.kenn.to/kenn/crimson-worldedit).
 - **Zero-Downtime Restart & Crash-Surviving Gate (`./crimson --gate`):** Holds MC 26.4.1 TCP connections across graceful `/crimson restart` and hard `kill -9` backend crashes via Protocol 779 Configuration Re-entry (`CB 121` → `CB 4` keep-alives → seamless re-attach).
 - **Parallel Headless Chunk Pregenerator (`--pregen` / `/crimson pregen`):** Multi-threaded terrain, 3×3 structure decoration, lighting, and atomic region-batched `.mca` writes at **272.3 full Vanilla chunks/s** (`4,225` chunks in `15.5s`, flat `306.9 MB` peak RSS).
 
@@ -121,7 +121,7 @@ In-game or console profiling: run `/crimson profile` for a live Spark-style per-
 | Suite | Result | What It Verifies |
 |---|---:|---|
 | **Release Unit Tests (`blood test --release`)** | **85 / 85 PASS** | Noise, density, biomes, presets, redstone, NBT, packets, WASM, permissions |
-| **Plugin API + Zero-Downtime Gate (`v2.5.0`)** | **13 / 13 PASS** | Native `.so` + WASM sandbox + hot-reload (`8/8`), Gate restart & `kill -9` (`5/5`) |
+| **Plugin API + Zero-Downtime Gate** | **22 / 22 PASS** | Events + WASM sandbox + hot-reload (`8/8`), ABI v2 (`8/8`), the examples in `docs/PLUGINS.md` (`1/1`), Gate restart & `kill -9` (`5/5`) |
 | **Bidirectional Vanilla 26.4.1 World Round-Trip** | **100% PASS** | Crimson ↔ Mojang `server-26.4.1.jar` `.mca` / `level.dat` / `playerdata` (`0` errors) |
 | **Real MC 26.4.1 Client Harness (Suites 1–15)** | **270 / 270 PASS** | Live official Minecraft 26.4.1 client gameplay, UI, combat, physics, audio |
 | **Dual-Client Multiplayer + Cold Restart** | **27 / 27 PASS** | Two live clients interacting + `.mca` / `playerdata` / `level.dat` restart |
@@ -137,7 +137,8 @@ In-game or console profiling: run `/crimson profile` for a live Spark-style per-
 crimson/
 ├── assets/             # Project artwork (crimson.svg)
 ├── csrc/               # Thin POSIX C bridge (dlopen, Gate spawn/reap)
-├── plugins/            # Unified C/WASM plugin ABI header (`crimson_plugin.h`) + samples
+├── docs/               # Plugin guide
+├── plugins/            # Plugin ABI header (`crimson_plugin.h`) + samples in Blood, C and WASM
 ├── src/
 │   ├── main.blood      # Entrypoint (--gate, --pregen, server)
 │   ├── config.blood    # server.properties parser & level-type presets

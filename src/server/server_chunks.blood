@@ -1171,6 +1171,8 @@ fn pump_async_chunks(
         }
     }
 
+    pump_plugin_chunks(mut s, struct_req_ch)
+
     // Step B: 100% Off-Thread Stage 2 Decoration (Structures on bg_struct_worker + Features across 6 bg_chunk_workers!)
     let deferred_decor: Vec<i64> = []
     let scanned_dec: u64 = 0u64

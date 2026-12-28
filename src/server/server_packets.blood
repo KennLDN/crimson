@@ -721,6 +721,11 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     } else {
                         // 0=START_DESTROY_BLOCK, 1=CHANGE_DESTROY_DIRECTION, 2=ABORT_DESTROY_BLOCK, 3=STOP_DESTROY_BLOCK
                         let cur_st = world_get_block_dim(s, c.dim, bx, by, bz)
+                        if status == 0 && plugin_claims_interact(mut s, mut poll, mut c, "left_block", bx, by, bz, _face.to_i32()) {
+                            crimson.packets.write_block_update(mut c.outbox, mut s.tx, thr, bx, by, bz, cur_st)
+                            crimson.packets.write_block_changed_ack(mut c.outbox, mut s.tx, thr, seq)
+                            return
+                        }
                         let rdx_b = (bx.to_f64() + 0.5) - c.x
                         let rdy_b = (by.to_f64() + 0.5) - (c.y + 1.62)
                         let rdz_b = (bz.to_f64() + 0.5) - c.z
@@ -849,6 +854,18 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let hidx_click = if hand == 0 { 36 + c.held_slot } else { 45u64 }
                     let held_click = c.inv.slots[hidx_click]
                     let allow_interact = !c.is_sneaking || held_click.is_empty()
+                    if hand == 0 && in_reach_u && plugin_claims_interact(mut s, mut poll, mut c, "right_block", bx, by, bz, face) {
+                        // Undo what the client predicted: the clicked block, the block it may have placed, and the item it may have used
+                        let ptx = bx + (if face == 4 { -1 } else if face == 5 { 1 } else { 0 })
+                        let pty = by + (if face == 0 { -1 } else if face == 1 { 1 } else { 0 })
+                        let ptz = bz + (if face == 2 { -1 } else if face == 3 { 1 } else { 0 })
+                        crimson.packets.write_block_update(mut c.outbox, mut s.tx, thr, bx, by, bz, world_get_block_dim(s, c.dim, bx, by, bz))
+                        crimson.packets.write_block_update(mut c.outbox, mut s.tx, thr, ptx, pty, ptz, world_get_block_dim(s, c.dim, ptx, pty, ptz))
+                        let st_id_pl = crimson.survival.Inventory.next_state(mut c.inv)
+                        crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id_pl, hidx_click.to_i16(), c.inv.slots[hidx_click])
+                        crimson.packets.write_block_changed_ack(mut c.outbox, mut s.tx, thr, seq)
+                        return
+                    }
                     if !c.dead && c.gamemode != 3 && in_reach_u {
                         fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_ITEM_USED_ON_BLOCK, s.anvil_lut.state_block_name(clicked))
                     }
@@ -2065,6 +2082,12 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     }
                     let hidx = if hand == 0 { 36 + c.held_slot } else { 45u64 }
                     let held = c.inv.slots[hidx]
+                    if hand == 0 && plugin_claims_interact(mut s, mut poll, mut c, "right_air", floor_coord(c.x), floor_coord(c.y), floor_coord(c.z), -1) {
+                        let st_id_pl = crimson.survival.Inventory.next_state(mut c.inv)
+                        crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id_pl, hidx.to_i16(), c.inv.slots[hidx])
+                        if use_seq >= 0 { crimson.packets.write_block_changed_ack(mut c.outbox, mut s.tx, thr, use_seq) }
+                        return
+                    }
                     if c.dead || c.gamemode == 3 {
                         // Dead / Spectator cannot use items
                     } else if !held.is_empty() && held.item_id == 1210 {

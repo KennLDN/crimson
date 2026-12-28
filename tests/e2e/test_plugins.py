@@ -13,7 +13,7 @@ Tests BOTH native (.so via dlopen C ABI) AND sandboxed WebAssembly (.wasm via pu
 """
 import asyncio, os, shutil, signal, struct, subprocess, sys, time, uuid, zlib
 
-REPO_DIR = os.path.expanduser("~/projects/crimson")
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CRIMSON_BIN = os.path.join(REPO_DIR, "build/release/crimson")
 if not os.path.exists(CRIMSON_BIN):
     CRIMSON_BIN = os.path.join(REPO_DIR, "crimson")
@@ -120,6 +120,7 @@ class Bot:
         self.chats = []
         self.block_updates = {}
         self.items_seen = set()
+        self.acked_seq = -1
 
     async def connect(self, port):
         self.r, self.w = await asyncio.open_connection("127.0.0.1", port)
@@ -182,6 +183,8 @@ class Bot:
         elif pid == 125:  # system_chat
             msg = decode_nbt_text(pl)
             self.chats.append(msg)
+        elif pid == 5:  # block_changed_ack
+            self.acked_seq, _ = read_varint_buf(pl, 0)
         elif pid == 9:  # block_update
             pos_val = struct.unpack(">Q", pl[:8])[0]
             st, _ = read_varint_buf(pl, 8)
@@ -225,8 +228,12 @@ class Bot:
 
     async def dig_block(self, x, y, z, seq=1):
         pl = varint(0) + struct.pack(">Q", pack_pos(x, y, z)) + bytes([1]) + varint(seq)
+        self.acked_seq = -1
         self.w.write(pack_pkt(41, pl, self.comp_thr))
-        await self.pump(0.4)
+        for _ in range(50):  # the server acknowledges every dig, so wait for that instead of a fixed time
+            await self.pump(0.2)
+            if self.acked_seq >= seq:
+                break
 
     async def close(self):
         self.w.close()
@@ -317,9 +324,21 @@ async def main():
         await bot.send_cmd("setblock 1 100 -1 stone")
         await bot.send_cmd("setblock 8 100 8 stone")
         await bot.send_cmd("tp PluginTester 4 100 4")
+        # The first setblock may have to generate its chunk: wait for the replies instead of a fixed time
+        for _ in range(60):
+            if any("Teleported" in m for m in bot.chats):
+                break
+            await bot.pump(0.25)
         bot.chats.clear()
         bot.block_updates.clear()
-        await bot.dig_block(1, 100, -1, seq=1)
+        # A chunk that is being relit reads as air for a moment, and digging air fires no event: dig again until it is
+        # back. A block that was really broken stays air, so it never gets the deny message and still fails here.
+        for attempt in range(20):
+            await bot.dig_block(1, 100, -1, seq=1 + attempt)
+            if bot.chats:
+                break
+            print("  (chunk busy, digging again)")
+            await bot.pump(0.25)
         assert any("[WASM Guard] Spawn area is protected!" in m for m in bot.chats), f"Missing WASM guard deny: {bot.chats}"
         assert bot.block_updates.get((1, 100, -1), -1) != 0, f"Protected block turned to air! {bot.block_updates}"
         bot.chats.clear()
