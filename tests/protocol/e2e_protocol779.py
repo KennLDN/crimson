@@ -1486,6 +1486,10 @@ def decode_entity_metadata(b: Buf) -> List[Tuple[int, int, Any]]:
             val = b.read_varint()
         elif ser == 15:  # OPTIONAL_BLOCK_STATE
             val = b.read_varint()
+        elif ser == 18:  # VILLAGER_DATA (type, profession, level)
+            val = (b.read_varint(), b.read_varint(), b.read_varint())
+        elif ser == 19:  # OPTIONAL_UNSIGNED_INT
+            val = b.read_varint()
         elif ser == 20:  # POSE
             val = b.read_varint()
         elif ser in (21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32):  # Variant/HumanoidArm/etc. VarInt serializers in MC 26.4.1

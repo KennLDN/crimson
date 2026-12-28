@@ -23,10 +23,10 @@ def wait_port(port, timeout=45.0):
             time.sleep(0.15)
     raise RuntimeError(f"Port {port} did not open in {timeout}s")
 
-def collect(port, name, want_chunks=9):
+def collect(port, name, want_chunks=25):
     bot = ep.McBot(name, "127.0.0.1", port)
     bot.login_and_enter_play()
-    bot.pump(4.0, stop_fn=lambda: len(bot.chunks) >= want_chunks and bot.y != 0.0)
+    bot.pump(8.0, stop_fn=lambda: len(bot.chunks) >= want_chunks and bot.y != 0.0)
     bot.close()
     assert len(bot.proto_errors) == 0, f"{name} proto_errors: {bot.proto_errors[:5]}"
     return bot.login_packet["spawn_info"], (bot.x, bot.y, bot.z), bot.chunks
