@@ -668,19 +668,30 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         c.brushing_active = false
                         let hidx = 36 + c.held_slot
                         if c.inv.slots[hidx].item_id == 1509 {
-                            launch_projectile(mut s, mut poll, mut c, 141, 0u8, 2.5, 8.0, false)
-                            apply_item_durability(mut s, mut c, hidx, 1)
+                            let dt_tr = if c.bow_draw_tick > 0i64 { s.tick_count - c.bow_draw_tick } else { 10i64 }
+                            c.bow_draw_tick = 0i64
+                            if dt_tr >= 10i64 {
+                                launch_projectile(mut s, mut poll, mut c, 141, 0u8, 2.5, 8.0, false)
+                                apply_item_durability(mut s, mut c, hidx, 1)
+                            }
                         } else if c.inv.slots[hidx].item_id == 1031 {
                             let bow_st = c.inv.slots[hidx]
+                            let dt_bow = if c.bow_draw_tick > 0i64 { (s.tick_count - c.bow_draw_tick).to_f64() / 20.0 } else { 1.0 }
+                            c.bow_draw_tick = 0i64
+                            let raw_bp = (dt_bow * dt_bow + dt_bow * 2.0) / 3.0
+                            let bow_pow = if raw_bp > 1.0 { 1.0 } else { raw_bp }
                             let has_inf = crimson.survival.ItemStack.ench_level(bow_st, crimson_entities.item_tables.ENCH_INFINITY) > 0
                             let pow_lvl = crimson.survival.ItemStack.ench_level(bow_st, crimson_entities.item_tables.ENCH_POWER)
                             let has_arrow = c.gamemode == 1
-                            if !has_arrow {
+                            let arr_etype: i32 = 6
+                            if !has_arrow && bow_pow >= 0.1 {
                                 for ai in 9..46u64 {
-                                    if c.inv.slots[ai].item_id == 1032 && c.inv.slots[ai].count > 0u8 {
+                                    let aid_i = c.inv.slots[ai].item_id
+                                    if (aid_i == 1032 || aid_i == 1468) && c.inv.slots[ai].count > 0u8 {
                                         has_arrow = true
-                                        if !has_inf {
-                                            c.inv.slots[ai] = if c.inv.slots[ai].count > 1u8 { crimson.survival.ItemStack.of(1032, c.inv.slots[ai].count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                                        if aid_i == 1468 { arr_etype = 128 }
+                                        if !has_inf || aid_i == 1468 {
+                                            c.inv.slots[ai] = if c.inv.slots[ai].count > 1u8 { crimson.survival.ItemStack.of(aid_i, c.inv.slots[ai].count - 1u8) } else { crimson.survival.ItemStack.empty() }
                                             let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                                             crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, ai.to_i16(), c.inv.slots[ai])
                                         }
@@ -688,11 +699,11 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                     }
                                 }
                             }
-                            if has_arrow {
+                            if has_arrow && bow_pow >= 0.1 {
                                 let base_a = if pow_lvl > 0 { 2.0 + 0.5 * (pow_lvl + 1).to_f64() } else { 2.0 }
                                 let flame_lvl = crimson.survival.ItemStack.ench_level(bow_st, 12)
                                 let punch_lvl = crimson.survival.ItemStack.ench_level(bow_st, 29)
-                                launch_projectile(mut s, mut poll, mut c, 6, 0u8, 3.0, base_a, true)
+                                launch_projectile(mut s, mut poll, mut c, arr_etype, 0u8, bow_pow * 3.0, base_a, bow_pow >= 1.0)
                                 if s.projectiles.len() > 0u64 {
                                     let lp = s.projectiles[s.projectiles.len() - 1u64]
                                     lp.flame = flame_lvl > 0
@@ -2153,6 +2164,8 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
                             c.bobber_eid = beid
                         }
+                    } else if !held.is_empty() && (held.item_id == 1031 || held.item_id == 1509) {
+                        c.bow_draw_tick = s.tick_count
                     } else if !held.is_empty() && held.item_id == 1471 {
                         // Shield raise (respect 5-second axe-disable cooldown)!
                         if s.tick_count >= c.shield_cd_until {

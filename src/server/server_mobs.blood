@@ -607,9 +607,22 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                 hit_ent = true
                 let dmg = if m.kind == crimson.sim.ENTITY_END_CRYSTAL {
                     2.0f32
-                } else if p.entity_type == 6 {
-                    crimson_mobs.projectiles_vehicles.arrow_compute_damage(p.st, 0i32).to_f32() + (if p.flame { 4.0f32 } else { 0.0f32 })
-                } else if p.entity_type == 141 { 8.0f32 } else { 0.0f32 }
+                } else if p.entity_type == 6 || p.entity_type == 128 {
+                    crimson_mobs.projectiles_vehicles.arrow_compute_damage(p.st, 0i32).to_f32()
+                } else if p.entity_type == 141 {
+                    8.0f32
+                } else if p.entity_type == 125 && m.kind == 14 {
+                    3.0f32
+                } else if p.entity_type == 149 {
+                    1.0f32
+                } else { 0.0f32 }
+                if p.flame && m.fire_ticks < 100 { m.fire_ticks = 100 }
+                if p.entity_type == 128 {
+                    s.mob_glowing.insert(m.eid, true)
+                    s.bcast.clear()
+                    crimson.packets.write_entity_shared_flags(mut s.bcast, mut s.tx, bthr, m.eid, 0x40u8)
+                    broadcast_dim(mut s, mut poll, p.dim, s.bcast.view_of(), -1)
+                }
                 if dmg > 0.0f32 && m.invuln_ticks == 0 {
                     m.invuln_ticks = 10
                     m.health = m.health - dmg
@@ -669,9 +682,13 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                         }
                         if phit_ray {
                             let ff_blocked = false
-                            if p.owner_fd >= 0 && p.owner_fd.to_u64() < s.conns.len() {
-                                if s.conns[p.owner_fd.to_u64()] is .Some(atk_c) {
-                                    ff_blocked = pvp_blocked_by_team(s, atk_c.name, pc.name)
+                            if p.owner_fd >= 0 {
+                                if !gr_bool(s, "pvp") {
+                                    ff_blocked = true
+                                } else if p.owner_fd.to_u64() < s.conns.len() {
+                                    if s.conns[p.owner_fd.to_u64()] is .Some(atk_c) {
+                                        ff_blocked = pvp_blocked_by_team(s, atk_c.name, pc.name)
+                                    }
                                 }
                             }
                             if !ff_blocked {
@@ -679,8 +696,16 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                                 let pdmg: f32 = if p.entity_type == crimson.sim.ENTITY_WITHER_SKULL { 8.0f32 }
                                     else if p.entity_type == crimson.sim.ENTITY_FIREBALL { 6.0f32 }
                                     else if p.entity_type == crimson.sim.ENTITY_SMALL_FIREBALL { 5.0f32 }
-                                    else { 4.0f32 }
-                                apply_damage(mut s, mut poll, mut pc, pdmg, crimson.packets.DAMAGE_ARROW, p.owner_eid, "was shot")
+                                    else if p.entity_type == 141 { 8.0f32 }
+                                    else if p.entity_type == 6 || p.entity_type == 128 {
+                                        crimson_mobs.projectiles_vehicles.arrow_compute_damage(p.st, 0i32).to_f32()
+                                    } else if p.entity_type == 149 { 1.0f32 }
+                                    else { 0.0f32 }
+                                if p.flame && pc.fire_ticks < 100 { pc.fire_ticks = 100 }
+                                if p.entity_type == 128 { conn_give_effect(mut s, mut pc, 23, 200, 0) }
+                                if pdmg > 0.0f32 {
+                                    apply_damage(mut s, mut poll, mut pc, pdmg, crimson.packets.DAMAGE_ARROW, p.owner_eid, "was shot")
+                                }
                                 flush_or_dirty(mut s, mut poll, mut pc)
                             }
                         }

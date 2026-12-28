@@ -2813,18 +2813,40 @@ fn apply_damage(
     }
     c.invuln_ticks = 10
     let thr_blk = crimson.proto.COMPRESSION_THRESHOLD
-    // Shield Blocking (1471): blocks melee & projectile attacks + damages shield durability!
+    // Shield Blocking (1471): directional front-hemisphere block for melee & projectile attacks!
     if c.is_blocking && (damage_type == crimson.packets.DAMAGE_MOB_ATTACK || damage_type == crimson.packets.DAMAGE_PLAYER_ATTACK || damage_type == crimson.packets.DAMAGE_ARROW) {
         let sh_slot: i64 = if c.inv.slots[45].item_id == 1471 { 45i64 }
             else if c.inv.slots[36 + c.held_slot].item_id == 1471 { (36 + c.held_slot).to_i64() }
             else { -1i64 }
         if sh_slot >= 0i64 {
-            apply_item_durability(mut s, mut c, sh_slot.to_u64(), 1 + amount.to_i32())
-            s.bcast.clear()
-            crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr_blk, c.entity_id, 29u8)
-            c.outbox.push_bytes(s.bcast.view_of())
-            broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
-            return
+            let can_block = true
+            if cause_eid >= 0 {
+                for bmi in 0u64..s.mobs.len() {
+                    if !s.mobs[bmi].dead && s.mobs[bmi].eid == cause_eid {
+                        can_block = shield_blocks_from_front(c.yaw, c.x, c.z, s.mobs[bmi].x, s.mobs[bmi].z)
+                        break
+                    }
+                }
+                for bfi in 0u64..s.active_fds.len() {
+                    let bfd = s.active_fds[bfi]
+                    if bfd != c.fd {
+                        if s.conns[bfd.to_u64()] is .Some(ac) {
+                            if ac.state == .Play && ac.entity_id == cause_eid {
+                                can_block = shield_blocks_from_front(c.yaw, c.x, c.z, ac.x, ac.z)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if can_block {
+                apply_item_durability(mut s, mut c, sh_slot.to_u64(), 1 + amount.to_i32())
+                s.bcast.clear()
+                crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr_blk, c.entity_id, 29u8)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
+                return
+            }
         }
     }
 
@@ -2878,29 +2900,65 @@ fn apply_damage(
             || damage_type == crimson.packets.DAMAGE_MAGIC
             || damage_type == crimson.packets.DAMAGE_FREEZE
             || damage_type == crimson.packets.DAMAGE_WITHER
+            || damage_type == crimson.packets.DAMAGE_OUTSIDE_BORDER
+        let bypass_ench = damage_type == crimson.packets.DAMAGE_STARVE || damage_type == crimson.packets.DAMAGE_OUTSIDE_BORDER
+        let eff_epf = if bypass_ench { 0 } else { total_epf }
         let dv_kind = if damage_type == crimson.packets.DAMAGE_FALL { crimson.deep_vanilla.DMG_FALL } else { crimson.deep_vanilla.DMG_GENERIC }
         if bypass_armor {
-            if total_epf > 0 || res_lvl > 0 {
-                final_dmg = crimson.deep_vanilla.compute_final_damage(final_dmg, dv_kind, 0.0f32, 0.0f32, total_epf, res_lvl)
+            if eff_epf > 0 || res_lvl > 0 {
+                final_dmg = crimson.deep_vanilla.compute_final_damage(final_dmg, dv_kind, 0.0f32, 0.0f32, eff_epf, res_lvl)
             }
         } else {
-            if total_armor > 0.0f32 || total_epf > 0 || res_lvl > 0 {
-                final_dmg = crimson.deep_vanilla.compute_final_damage(final_dmg, dv_kind, total_armor, total_tough, total_epf, res_lvl)
+            if total_armor > 0.0f32 || eff_epf > 0 || res_lvl > 0 {
+                final_dmg = crimson.deep_vanilla.compute_final_damage(final_dmg, dv_kind, total_armor, total_tough, eff_epf, res_lvl)
             }
-            // Apply armor durability loss (1 per hit, respecting Unbreaking) + Thorns (39) reflection!
+            // Exact Vanilla armor durability loss: max(1, floor(amount / 4)), respecting Unbreaking + Thorns (39)!
+            let arm_dur = if amount.to_i32() / 4 > 1 { amount.to_i32() / 4 } else { 1 }
             let max_thorns = 0
             for ai in 5..=8u64 {
                 let tl = crimson.survival.ItemStack.ench_level(c.inv.slots[ai], 39)
                 if tl > max_thorns { max_thorns = tl }
-                apply_item_durability(mut s, mut c, ai, 1)
+                apply_item_durability(mut s, mut c, ai, arm_dur)
             }
-            if max_thorns > 0 && cause_eid >= 0 {
+            if max_thorns > 0 && cause_eid >= 0 && (damage_type == crimson.packets.DAMAGE_MOB_ATTACK || damage_type == crimson.packets.DAMAGE_PLAYER_ATTACK || damage_type == crimson.packets.DAMAGE_ARROW) {
+                let th_dmg: f32 = (1 + (max_thorns % 4)).to_f32()
+                let th_hit_mob = false
                 for mi in 0..s.mobs.len() {
                     let tm = s.mobs[mi]
                     if !tm.dead && tm.eid == cause_eid {
-                        tm.health = tm.health - (1 + (max_thorns % 4)).to_f32()
+                        th_hit_mob = true
+                        tm.health = tm.health - th_dmg
+                        s.bcast.clear()
+                        crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr_blk, tm.eid, 0.0f32)
+                        if tm.health <= 0.0f32 {
+                            tm.health = 0.0f32
+                            tm.dead = true
+                            crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr_blk, tm.eid, 3u8)
+                            crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr_blk, tm.eid)
+                        } else {
+                            crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr_blk, tm.eid, 9u8, tm.health)
+                        }
+                        broadcast_dim(mut s, mut poll, tm.dim, s.bcast.view_of(), -1)
                         s.mobs[mi] = tm
+                        
                         break
+                    }
+                }
+                if !th_hit_mob && damage_type == crimson.packets.DAMAGE_PLAYER_ATTACK {
+                    for pfi in 0u64..s.active_fds.len() {
+                        let afd = s.active_fds[pfi]
+                        if afd == c.fd { continue }
+                        let aidx = afd.to_u64()
+                        let aheld = std.Vec.replace(mut s.conns, aidx, .None) ?? .None
+                        if aheld is .Some(atk_p) {
+                            let hit_p = atk_p.state == .Play && atk_p.entity_id == cause_eid && !atk_p.dead
+                            if hit_p {
+                                apply_damage(mut s, mut poll, mut atk_p, th_dmg, crimson.packets.DAMAGE_MAGIC, c.entity_id, "was killed trying to hurt ${c.name}")
+                                flush_or_dirty(mut s, mut poll, mut atk_p)
+                            }
+                            let _ = std.Vec.replace(mut s.conns, aidx, .Some(move atk_p)) ?? .None
+                            if hit_p { break }
+                        }
                     }
                 }
             }
