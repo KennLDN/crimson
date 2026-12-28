@@ -1664,9 +1664,36 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             continue
         }
 
-        // Mob on-fire tick (Fire Aspect / daylight burn / flame arrows)!
+        // Mob on-fire tick (Fire Aspect / daylight burn / flame arrows / fire & lava blocks)!
         let m_feet_st = world_get_block_dim(s, m.dim, floor_coord(m.x), floor_coord(m.y), floor_coord(m.z))
         let m_in_water = m_feet_st >= 89u16 && m_feet_st <= 104u16
+        let m_in_lava = m_feet_st >= 105u16 && m_feet_st <= 120u16
+        let m_in_fire = m_feet_st >= 4962u16 && m_feet_st <= 5474u16
+        if (m_in_lava || m_in_fire) && !mob_is_fire_immune(m.kind) {
+            if m.fire_ticks == 0 {
+                s.bcast.clear()
+                crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, thr, m.eid, 0u8, 0x01u8)
+                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+            }
+            let min_ft = if m_in_lava { 300 } else { 160 }
+            if m.fire_ticks < min_ft { m.fire_ticks = min_ft }
+            if (s.tick_count % 10i64) == 0i64 {
+                let env_dmg = if m_in_lava { 4.0f32 } else { 1.0f32 }
+                m.health = m.health - env_dmg
+                s.bcast.clear()
+                crimson.packets.write_hurt_animation(mut s.bcast, mut s.tx, thr, m.eid, 0.0f32)
+                if m.health <= 0.0f32 {
+                    m.dead = true
+                    any_dead = true
+                    crimson.packets.write_entity_event(mut s.bcast, mut s.tx, thr, m.eid, 3u8)
+                    crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, m.eid)
+                } else {
+                    crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, thr, m.eid, 9u8, m.health)
+                }
+                broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
+                if m.dead { s.mobs[i] = m; on_mob_killed(mut s, mut poll, m); continue }
+            }
+        }
         if m.fire_ticks > 0 {
             if m_in_water || mob_is_fire_immune(m.kind) {
                 m.fire_ticks = 0
@@ -1710,7 +1737,8 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 for sy_c in mby..=sy_max {
                     if s.tables.is_solid(world_get_block_dim(s, m.dim, mbx, sy_c, mbz)) { sky_ok = false; break }
                 }
-                let sun_flags: u8 = (if sky_ok { 5u8 } else { 1u8 })
+                let has_helm = s.mob_has_helmet.get(m.eid) ?? false
+                let sun_flags: u8 = 1u8 | (if sky_ok { 2u8 } else { 0u8 }) | (if m_in_water { 4u8 } else { 0u8 }) | (if has_helm { 8u8 } else { 0u8 })
                 if crimson_mobs.mob_ai.zombie_burns_in_daylight(sun_flags) {
                     if m.fire_ticks == 0 {
                         s.bcast.clear()

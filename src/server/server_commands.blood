@@ -1274,10 +1274,27 @@ fn apply_summon_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, mob_i
                 let st_a = parse_snbt_item_obj(mut s, alist[ai].trim())
                 if !st_a.is_empty() {
                     // MC equipment slots: 2=feet, 3=legs, 4=chest, 5=head
+                    if ai == 3u64 { s.mob_has_helmet.insert(nm.eid, true) }
                     s.bcast.clear()
                     crimson.packets.write_set_equipment(mut s.bcast, mut s.tx, bthr, nm.eid, (ai + 2u64).to_u8(), st_a)
                     c.outbox.push_bytes(s.bcast.view_of())
                     broadcast_dim(mut s, mut poll, nm.dim, s.bcast.view_of(), c.fd)
+                }
+            }
+        } else if k == "equipment" && v.len() >= 2u64 && v.byte(0u64) == 123u8 && v.byte(v.len() - 1u64) == 125u8 {
+            let (eks, evs) = crimson.cmd_engine.parse_snbt_kv(v, 58u8)
+            for ei in 0u64..eks.len() {
+                let ek = eks[ei]
+                let st_e = parse_snbt_item_obj(mut s, evs[ei].trim())
+                if !st_e.is_empty() {
+                    let eslot: i32 = if ek == "mainhand" { 0 } else if ek == "offhand" { 1 } else if ek == "feet" { 2 } else if ek == "legs" { 3 } else if ek == "chest" { 4 } else if ek == "head" { 5 } else { -1 }
+                    if eslot >= 0 {
+                        if eslot == 5 { s.mob_has_helmet.insert(nm.eid, true) }
+                        s.bcast.clear()
+                        crimson.packets.write_set_equipment(mut s.bcast, mut s.tx, bthr, nm.eid, eslot.to_u8(), st_e)
+                        c.outbox.push_bytes(s.bcast.view_of())
+                        broadcast_dim(mut s, mut poll, nm.dim, s.bcast.view_of(), c.fd)
+                    }
                 }
             }
         } else if k == "Passengers" && v.len() >= 2u64 && v.byte(0u64) == 91u8 && v.byte(v.len() - 1u64) == 93u8 {

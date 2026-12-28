@@ -753,6 +753,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             }
                             let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                             crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
+                            broadcast_player_equipment(mut s, mut poll, c)
                         }
                     } else if status == 8 {
                         // SWAP_ITEM_WITH_OFFHAND (MC 26.4.1 ordinal 8)
@@ -785,10 +786,12 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         let rdx_b = (bx.to_f64() + 0.5) - c.x
                         let rdy_b = (by.to_f64() + 0.5) - (c.y + 1.62)
                         let rdz_b = (bz.to_f64() + 0.5) - c.z
-                        let in_reach_b = c.gamemode == 1 || (rdx_b * rdx_b + rdy_b * rdy_b + rdz_b * rdz_b) <= 49.0
+                        let max_reach_b = if c.gamemode == 1 { 64.0 } else { 49.0 }
+                        let in_reach_b = (rdx_b * rdx_b + rdy_b * rdy_b + rdz_b * rdz_b) <= max_reach_b
                         let blk_hard = if cur_st.to_u64() < s.block_meta.states.len() { s.block_meta.states[cur_st.to_u64()].hardness } else { 1.0f32 }
+                        let cre_no_break = is_no_creative_break_item(s, c.inv.slots[36 + c.held_slot].item_id)
                         let is_instant = !s.tables.is_air(cur_st) && !s.tables.is_fluid(cur_st) && is_tool_instant_break(cur_st, blk_hard, c.inv.slots[36 + c.held_slot], c.eff_ids, c.eff_amps)
-                        let breakable = if c.gamemode == 1 { !s.tables.is_air(cur_st) } else if c.gamemode == 0 { !s.tables.is_air(cur_st) && blk_hard >= 0.0f32 && cur_st != crimson.blocks.BEDROCK } else { false }
+                        let breakable = if c.gamemode == 1 { !s.tables.is_air(cur_st) && !cre_no_break } else if c.gamemode == 0 { !s.tables.is_air(cur_st) && blk_hard >= 0.0f32 && cur_st != crimson.blocks.BEDROCK } else { false }
                         let should_break = (status == 0 && (c.gamemode == 1 || (c.gamemode == 0 && is_instant))) || (status == 3 && c.gamemode == 0)
                         if (status == 0 || status == 3) && (!in_reach_b || !breakable) {
                             crimson.packets.write_block_update(mut c.outbox, mut s.tx, thr, bx, by, bz, cur_st)
@@ -913,7 +916,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let rdx_u = (bx.to_f64() + 0.5) - c.x
                     let rdy_u = (by.to_f64() + 0.5) - (c.y + 1.62)
                     let rdz_u = (bz.to_f64() + 0.5) - c.z
-                    let in_reach_u = c.gamemode == 1 || (rdx_u * rdx_u + rdy_u * rdy_u + rdz_u * rdz_u) <= 36.0
+                    let in_reach_u = (rdx_u * rdx_u + rdy_u * rdy_u + rdz_u * rdz_u) <= (if c.gamemode == 1 { 64.0 } else { 36.0 })
                     let pk = crimson.proto.pack_block_pos(bx, by, bz)
                     let hidx_click = if hand == 0 { 36 + c.held_slot } else { 45u64 }
                     let held_click = c.inv.slots[hidx_click]
@@ -1179,7 +1182,14 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Respawn point set")
                             fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_SLEPT_IN_BED, "")
                             if (s.day_time % 24000i64) >= 12541i64 || s.srv_state.raining {
-                                handle_bed_sleep_mp(mut s, mut poll, mut c)
+                                let monster_near = c.gamemode != 1 && bed_has_nearby_monster(s, c.dim, bx, by, bz)
+                                if monster_near {
+                                    crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "You may not rest now; there are monsters nearby")
+                                } else {
+                                    handle_bed_sleep_mp(mut s, mut poll, mut c)
+                                }
+                            } else {
+                                crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "You can sleep only at night or during thunderstorms")
                             }
                         }
                     } else if hand == 0 && clicked >= 11620u16 && clicked <= 11623u16 && held_click.item_id == 1302 {
@@ -3760,3 +3770,29 @@ fn process_inbox(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { s
     }
 }
 
+
+fn is_no_creative_break_item(s: Server, item_id: i32) -> bool {
+    if item_id <= 0 { return false }
+    let n = s.anvil_lut.item_name(item_id)
+    n.ends_with("_sword") || n == "minecraft:trident" || n == "minecraft:mace" || n == "minecraft:debug_stick"
+}
+
+fn bed_has_nearby_monster(s: Server, dim: i32, bx: i32, by: i32, bz: i32) -> bool {
+    for mi_b in 0u64..s.mobs.len() {
+        let mb = s.mobs[mi_b]
+        if mb.dead || mb.dim != dim { continue }
+        let m_cat_b: u8 = if mb.kind >= 0 && mb.kind.to_u64() < s.entity_reg.types.len() {
+            s.entity_reg.types[mb.kind.to_u64()].category
+        } else { 1u8 }
+        if m_cat_b == 0u8 || mb.kind == crimson.sim.ENTITY_ZOMBIE || mb.kind == crimson.sim.ENTITY_SKELETON || mb.kind == crimson.sim.ENTITY_CREEPER || mb.kind == crimson.sim.ENTITY_SPIDER {
+            let bdx = mb.x - (bx.to_f64() + 0.5)
+            let bdy = mb.y - by.to_f64()
+            let bdz = mb.z - (bz.to_f64() + 0.5)
+            let abdx = if bdx < 0.0 { -bdx } else { bdx }
+            let abdy = if bdy < 0.0 { -bdy } else { bdy }
+            let abdz = if bdz < 0.0 { -bdz } else { bdz }
+            if abdx <= 8.0 && abdy <= 5.0 && abdz <= 8.0 { return true }
+        }
+    }
+    false
+}

@@ -1375,12 +1375,12 @@ fn handle_container_click(
     if cid == 0 {
         recompute_craft2(s, mut c)
         sync_player_armor_attributes(mut s, mut c)
-        broadcast_player_equipment(mut s, mut poll, c)
     } else if c.open_menu_type == crimson.packets.MENU_CRAFTING {
         recompute_craft3(s, mut c)
     } else {
         recompute_workstation(mut s, mut c)
     }
+    broadcast_player_equipment(mut s, mut poll, c)
     sync_active_container(mut s, mut c)
     if cid != 0 && c.open_block_pos != 0i64 {
         sync_other_container_viewers(mut s, mut poll, c.open_block_pos, c.open_block_pos2, c.fd)

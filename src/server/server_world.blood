@@ -213,6 +213,42 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
             broadcast_dim(mut s, mut poll, it.dim, s.bcast.view_of(), -1)
         }
 
+        // Merge nearby identical stackable ground items (exact Vanilla 0.5-block item stack merging!)
+        if !it.dead && it.age >= 10 && (s.tick_count % 5i64) == 0i64 && !it.stack.is_empty() {
+            let max_st_m = item_max_stack(s, it.stack.item_id)
+            if it.stack.count < max_st_m {
+                for j in (i + 1u64)..s.items.len() {
+                    let other_it = s.items[j]
+                    if other_it.dead || other_it.dim != it.dim || other_it.age < 10 || other_it.stack.is_empty() { continue }
+                    if !crimson.survival.ItemStack.same_meta(it.stack, other_it.stack) { continue }
+                    let mdx = it.x - other_it.x
+                    let mdy = it.y - other_it.y
+                    let mdz = it.z - other_it.z
+                    if mdx * mdx + mdz * mdz <= 0.64 && mdy * mdy <= 0.36 {
+                        let space_m = max_st_m - it.stack.count
+                        let take_m = if other_it.stack.count <= space_m { other_it.stack.count } else { space_m }
+                        if take_m > 0u8 {
+                            it.stack = crimson.survival.ItemStack.with_count(it.stack, it.stack.count + take_m)
+                            let rem_m = other_it.stack.count - take_m
+                            s.bcast.clear()
+                            crimson.packets.write_item_entity_metadata(mut s.bcast, mut s.tx, thr, it.eid, it.stack)
+                            if rem_m == 0u8 {
+                                other_it.dead = true
+                                any_dead = true
+                                crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, thr, other_it.eid)
+                            } else {
+                                other_it.stack = crimson.survival.ItemStack.with_count(other_it.stack, rem_m)
+                                crimson.packets.write_item_entity_metadata(mut s.bcast, mut s.tx, thr, other_it.eid, other_it.stack)
+                            }
+                            s.items[j] = move other_it
+                            broadcast_dim(mut s, mut poll, it.dim, s.bcast.view_of(), -1)
+                            if it.stack.count >= max_st_m { break }
+                        }
+                    }
+                }
+            }
+        }
+
         // Check player pickup
         if it.pickup_delay == 0 && !it.stack.is_empty() {
             let picked = false
@@ -237,6 +273,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
                                 let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                                 crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, c.compression_threshold, 0, st_id, c.inv.slots, c.inv.carried)
                                 flush_or_dirty(mut s, mut poll, mut c)
+                                broadcast_player_equipment(mut s, mut poll, c)
 
                                 s.bcast.clear()
                                 crimson.packets.write_take_item_entity(mut s.bcast, mut s.tx, thr, it.eid, c.entity_id, taken.to_i32())
