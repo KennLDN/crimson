@@ -1386,27 +1386,55 @@ fn send_chunk_batch_ready(mut s: Server, mut c: Conn, max_batch: u64) needs { st
 }
 
 fn evict_far_ow_chunks(mut s: Server) needs { std.sys.Fs } {
-    // Prune dead mob entries from auxiliary brain/path maps so long-running servers stay flat!
-    if s.tick_count % 100i64 == 0i64 && s.mob_paths.len() > 64u64 {
+    // Prune dead mob entries from ALL auxiliary brain/path/tag/meta maps so long-running servers stay flat!
+    if s.tick_count % 100i64 == 0i64 && (
+        s.mob_paths.len() > 32u64 || s.mob_ai_states.len() > 32u64 || s.villager_brains.len() > 32u64
+        || s.mob_tags.len() > 32u64 || s.mob_custom_names.len() > 32u64 || s.villager_profs.len() > 32u64
+        || s.bee_brains.len() > 32u64 || s.fox_brains.len() > 32u64 || s.mob_leashes.len() > 32u64
+    ) {
         let live_eids: Set<i32> = Set.new()
         for mi in 0u64..s.mobs.len() {
             if !s.mobs[mi].dead { live_eids.insert(s.mobs[mi].eid) }
         }
+        let dead_set: Set<i32> = Set.new()
         let dead_p: Vec<i32> = []
-        for k in s.mob_paths.keys_view() { if !live_eids.contains(k) { dead_p.push(k) } }
+        for k in s.mob_paths.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.mob_ai_states.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.villager_brains.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.villager_profs.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.mob_tags.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.mob_custom_names.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.warden_brains.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.bee_brains.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.sniffer_brains.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.panda_genes.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.fox_brains.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.mob_leashes.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
         for i in 0u64..dead_p.len() {
             let ek = dead_p[i]
             let _ = s.mob_paths.remove(ek)
             let _ = s.mob_path_idx.remove(ek)
             let _ = s.mob_path_cd.remove(ek)
+            let _ = s.villager_gossip.remove(ek)
+            let _ = s.villager_econ_gossips.remove(ek)
             let _ = s.warden_brains.remove(ek)
             let _ = s.villager_brains.remove(ek)
+            let _ = s.villager_profs.remove(ek)
+            let _ = s.camel_dash_cd.remove(ek)
+            let _ = s.axolotl_play_dead.remove(ek)
+            let _ = s.dolphin_treasure_ticks.remove(ek)
             let _ = s.bee_brains.remove(ek)
             let _ = s.sniffer_brains.remove(ek)
             let _ = s.panda_genes.remove(ek)
             let _ = s.fox_brains.remove(ek)
             let _ = s.mob_tags.remove(ek)
+            let _ = s.mob_leashes.remove(ek)
             let _ = s.mob_custom_names.remove(ek)
+            let _ = s.mob_name_visible.remove(ek)
+            let _ = s.mob_silent.remove(ek)
+            let _ = s.mob_glowing.remove(ek)
+            let _ = s.mob_no_gravity.remove(ek)
+            let _ = s.mob_invuln.remove(ek)
             let _ = s.mob_ai_states.remove(ek)
         }
     }

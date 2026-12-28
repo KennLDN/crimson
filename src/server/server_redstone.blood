@@ -585,6 +585,7 @@ fn explode_ex(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f6
         broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
         on_block_changed(mut s, dim, wx, wy, wz)
         let epk = crimson.proto.pack_block_pos(wx, wy, wz)
+        close_block_container_viewers(mut s, mut poll, dim, epk, -1)
         let shulker_dropped = false
         if s.chests.remove(epk) is .Some(ch) {
             if st >= 17674u16 && st <= 17775u16 {

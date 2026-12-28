@@ -1384,3 +1384,26 @@ fn handle_container_click(
 
 // ---- Enter Play ----
 
+
+
+fn close_block_container_viewers(mut s: Server, mut poll: std.sys.Poller, dim: i32, pk: i64, skip_fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    if pk == 0i64 { return }
+    for fi in 0u64..s.active_fds.len() {
+        let fd = s.active_fds[fi]
+        if fd == skip_fd { continue }
+        let idx = fd.to_u64()
+        let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
+        if held is .Some(other) {
+            if other.state == .Play && !other.closed && other.dim == dim
+                && other.open_container_id > 0 && (other.open_block_pos == pk || other.open_block_pos2 == pk) {
+                let old_cid = other.open_container_id
+                other.open_container_id = 0
+                other.open_block_pos = 0i64
+                other.open_block_pos2 = 0i64
+                crimson.packets.write_container_close(mut other.outbox, mut s.tx, other.compression_threshold, old_cid)
+                flush_or_dirty(mut s, mut poll, mut other)
+            }
+            let _ = std.Vec.replace(mut s.conns, idx, .Some(move other)) ?? .None
+        }
+    }
+}

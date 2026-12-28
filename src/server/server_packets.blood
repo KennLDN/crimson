@@ -856,6 +856,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             s.bcast.clear()
                             crimson.packets.write_level_event(mut s.bcast, mut s.tx, bthr, 2001, bx, by, bz, old.to_i32(), false)
                             broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                            close_block_container_viewers(mut s, mut poll, c.dim, pk, c.fd)
                             cascade_break_vertical(mut s, mut poll, mut c, bx, by, bz, old)
                             propagate_update_shape_neighbors(mut s, mut poll, mut c, bx, by, bz)
                             // Exact MC 26.4.1 Survival Block Loot Tables (ALL 1,226 official tables!)
