@@ -1994,7 +1994,7 @@ fn load_persistent_mobs(mut s: Server, path: str) needs { std.sys.Fs } {
                 boss_phase: 0u8, target_eid: -1,
                 villager_xp: vxp, villager_level: if vlvl < 1 { 1 } else { vlvl },
                 trade_uses: [0, 0, 0, 0, 0, 0, 0], is_charged: chg,
-                no_ai: false, on_ground: false, dead: false,
+                no_ai: false, fall_dist: 0.0f32, on_ground: false, dead: false,
             }
             s.mobs.push(m)
             i += 1

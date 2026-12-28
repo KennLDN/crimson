@@ -3757,7 +3757,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                     // Peaceful difficulty immediately despawns all hostile mobs!
                     for mi_p in 0..s.mobs.len() {
                         let mp = s.mobs[mi_p]
-                        if !mp.dead && crimson.sim.mob_is_hostile(mp.kind) {
+                        if !mp.dead && crimson.sim.mob_is_hostile(mp.kind) && mp.kind != crimson.sim.ENTITY_ENDER_DRAGON && mp.kind != crimson.sim.ENTITY_SHULKER && mp.kind != crimson.sim.ENTITY_PIGLIN {
                             mp.dead = true
                             s.mobs[mi_p] = mp
                             s.bcast.clear()

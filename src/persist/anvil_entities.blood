@@ -678,7 +678,7 @@ priv fn parse_entity_chunk_nbt(
                                 boss_phase: 0u8, target_eid: -1,
                                 villager_xp: vxp, villager_level: if vlvl < 1 { 1 } else { vlvl },
                                 trade_uses: [0, 0, 0, 0, 0, 0, 0], is_charged: is_chg,
-                                no_ai: false, on_ground: on_g, dead: false,
+                                no_ai: false, fall_dist: 0.0f32, on_ground: on_g, dead: false,
                             })
                         }
                     }
@@ -777,7 +777,7 @@ test "anvil_entities roundtrip mca entities and block_entities plus real Vanilla
         ai_timer: 80, attack_cd: 0, invuln_ticks: 0, fire_ticks: 0, creeper_fuse: 0, size: 1, owner_fd: -1,
         love_ticks: 0, is_baby: false, boss_phase: 0u8, target_eid: -1,
         villager_xp: 25, villager_level: 2, trade_uses: [0,0,0,0,0,0,0], is_charged: false,
-        no_ai: false, on_ground: true, dead: false,
+        no_ai: false, fall_dist: 0.0f32, on_ground: true, dead: false,
     }
     let mobs: Vec<crimson.sim.MobEntity> = [vm]
     let n_saved = save_entities_mca(dir, mobs, lut, mut cs, mut cbuf)

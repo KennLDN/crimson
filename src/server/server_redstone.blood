@@ -504,6 +504,10 @@ fn difficulty_id_of(d: Vec<u8>) -> i32 {
 }
 
 fn explode(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f64, cz: f64, radius: f64) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    explode_ex(mut s, mut poll, dim, cx, cy, cz, radius, true)
+}
+
+fn explode_ex(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f64, cz: f64, radius: f64, break_blocks: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
     // Exact MC 26.4.1 ServerExplosion 16x16x16 raycast using official BlockInfo.blast_resistance!
     let blown_keys: Set<i64> = Set.new()
@@ -511,7 +515,7 @@ fn explode(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f64, 
     let blown_y: Vec<i32> = []
     let blown_z: Vec<i32> = []
     let exp_rng = crimson_mobs.projectiles_vehicles.rng_new(next_rand(mut s).to_i64())
-    let xx: i32 = 0
+    let xx: i32 = if break_blocks { 0 } else { 16 }
     while xx < 16 {
         let yy: i32 = 0
         while yy < 16 {
