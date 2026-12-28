@@ -1323,6 +1323,12 @@ fn handle_container_click(
     sync_active_container(mut s, mut c)
     if cid != 0 && c.open_block_pos != 0i64 {
         sync_other_container_viewers(mut s, mut poll, c.open_block_pos, c.open_block_pos2, c.fd)
+        let (obx, oby, obz) = crimson.proto.unpack_block_pos(c.open_block_pos)
+        on_block_changed(mut s, c.dim, obx, oby, obz)
+        if c.open_block_pos2 != 0i64 {
+            let (obx2, oby2, obz2) = crimson.proto.unpack_block_pos(c.open_block_pos2)
+            on_block_changed(mut s, c.dim, obx2, oby2, obz2)
+        }
     }
 }
 

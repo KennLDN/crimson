@@ -2596,7 +2596,7 @@ fn apply_damage(
     c.invuln_ticks = 10
     let thr_blk = crimson.proto.COMPRESSION_THRESHOLD
     // Shield Blocking (1471): blocks melee & projectile attacks + damages shield durability!
-    if c.is_blocking && (damage_type == crimson.packets.DAMAGE_MOB_ATTACK || damage_type == crimson.packets.DAMAGE_PLAYER_ATTACK) {
+    if c.is_blocking && (damage_type == crimson.packets.DAMAGE_MOB_ATTACK || damage_type == crimson.packets.DAMAGE_PLAYER_ATTACK || damage_type == crimson.packets.DAMAGE_ARROW) {
         let sh_slot: i64 = if c.inv.slots[45].item_id == 1471 { 45i64 }
             else if c.inv.slots[36 + c.held_slot].item_id == 1471 { (36 + c.held_slot).to_i64() }
             else { -1i64 }
@@ -2638,6 +2638,10 @@ fn apply_damage(
                     total_epf += crimson.survival.ItemStack.ench_level(ast, crimson_entities.item_tables.ENCH_FEATHER_FALLING) * 3
                 } else if damage_type == crimson.packets.DAMAGE_IN_FIRE || damage_type == crimson.packets.DAMAGE_ON_FIRE || damage_type == crimson.packets.DAMAGE_LAVA || damage_type == crimson.packets.DAMAGE_HOT_FLOOR || damage_type == crimson.packets.DAMAGE_CAMPFIRE {
                     total_epf += crimson.survival.ItemStack.ench_level(ast, crimson_entities.item_tables.ENCH_FIRE_PROTECTION) * 2
+                } else if damage_type == crimson.packets.DAMAGE_EXPLOSION || damage_type == crimson.packets.DAMAGE_PLAYER_EXPLOSION {
+                    total_epf += crimson.survival.ItemStack.ench_level(ast, crimson_entities.item_tables.ENCH_BLAST_PROTECTION) * 2
+                } else if damage_type == crimson.packets.DAMAGE_ARROW {
+                    total_epf += crimson.survival.ItemStack.ench_level(ast, crimson_entities.item_tables.ENCH_PROJECTILE_PROTECTION) * 2
                 }
             }
         }

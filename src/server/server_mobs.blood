@@ -680,7 +680,7 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                                     else if p.entity_type == crimson.sim.ENTITY_FIREBALL { 6.0f32 }
                                     else if p.entity_type == crimson.sim.ENTITY_SMALL_FIREBALL { 5.0f32 }
                                     else { 4.0f32 }
-                                apply_damage(mut s, mut poll, mut pc, pdmg, crimson.packets.DAMAGE_MOB_ATTACK, p.owner_eid, "was shot")
+                                apply_damage(mut s, mut poll, mut pc, pdmg, crimson.packets.DAMAGE_ARROW, p.owner_eid, "was shot")
                                 flush_or_dirty(mut s, mut poll, mut pc)
                             }
                         }
@@ -1825,7 +1825,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         let idx_w = best_fd.to_u64()
                         let held_w = std.Vec.replace(mut s.conns, idx_w, .None) ?? .None
                         if held_w is .Some(vw) {
-                            if vw.state == .Play && vw.gamemode == 0 && !vw.dead {
+                            if vw.state == .Play && (vw.gamemode == 0 || vw.gamemode == 2) && !vw.dead {
                                 apply_damage(mut s, mut poll, mut vw, 10.0f32, crimson.packets.DAMAGE_SONIC_BOOM, m.eid, "was obliterated by a sonically-charged shriek")
                                 let kdx = vw.x - m.x; let kdz = vw.z - m.z
                                 let kd = std.f64.sqrt(kdx * kdx + kdz * kdz)
@@ -1887,8 +1887,8 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         let idx_g = best_fd.to_u64()
                         let held_g = std.Vec.replace(mut s.conns, idx_g, .None) ?? .None
                         if held_g is .Some(vg) {
-                            if vg.state == .Play && vg.gamemode == 0 && !vg.dead {
-                                apply_damage(mut s, mut poll, mut vg, 6.0f32, crimson.packets.DAMAGE_MOB_ATTACK, m.eid, "was killed by magic")
+                            if vg.state == .Play && (vg.gamemode == 0 || vg.gamemode == 2) && !vg.dead {
+                                apply_damage(mut s, mut poll, mut vg, 6.0f32, crimson.packets.DAMAGE_MAGIC, m.eid, "was killed by magic")
                                 flush_or_dirty(mut s, mut poll, mut vg)
                             }
                             let _ = std.Vec.replace(mut s.conns, idx_g, .Some(move vg)) ?? .None
@@ -1927,8 +1927,8 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                             let idx_ev = best_fd.to_u64()
                             let held_ev = std.Vec.replace(mut s.conns, idx_ev, .None) ?? .None
                             if held_ev is .Some(vev) {
-                                if vev.state == .Play && vev.gamemode == 0 && !vev.dead {
-                                    apply_damage(mut s, mut poll, mut vev, 6.0f32, crimson.packets.DAMAGE_MOB_ATTACK, m.eid, "was killed by magic")
+                                if vev.state == .Play && (vev.gamemode == 0 || vev.gamemode == 2) && !vev.dead {
+                                    apply_damage(mut s, mut poll, mut vev, 6.0f32, crimson.packets.DAMAGE_MAGIC, m.eid, "was killed by magic")
                                     flush_or_dirty(mut s, mut poll, mut vev)
                                 }
                                 let _ = std.Vec.replace(mut s.conns, idx_ev, .Some(move vev)) ?? .None
@@ -2723,7 +2723,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 let tidx_m = f1_pfd.to_u64()
                 let theld_m = std.Vec.replace(mut s.conns, tidx_m, .None) ?? .None
                 if theld_m is .Some(tc_m) {
-                    if tc_m.state == .Play && tc_m.gamemode == 0 && !tc_m.dead {
+                    if tc_m.state == .Play && (tc_m.gamemode == 0 || tc_m.gamemode == 2) && !tc_m.dead {
                         apply_damage(mut s, mut poll, mut tc_m, act.melee_damage, crimson.packets.DAMAGE_MOB_ATTACK, m.eid, "was slain")
                         flush_or_dirty(mut s, mut poll, mut tc_m)
                     }

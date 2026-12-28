@@ -1430,9 +1430,9 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
     let sy = c.y
     let sz = c.z + std.f64.cos(rad_yaw) * 2.5
     if parts.len() >= 5 {
-        sx = if parts[2] == "~" { c.x } else { try { let r2 = std.text.strip_prefix(parts[2], "~")?; c.x + (try { std.num.parse_f64(r2)? } catch { _ => 0.0 }) } catch { _ => try { std.num.parse_f64(parts[2])? } catch { _ => sx } } }
+        sx = if parts[2] == "~" { c.x } else { try { let r2 = std.text.strip_prefix(parts[2], "~")?; c.x + (try { std.num.parse_f64(r2)? } catch { _ => 0.0 }) } catch { _ => try { let v2 = std.num.parse_f64(parts[2])?; if !parts[2].contains(".") { v2 + 0.5 } else { v2 } } catch { _ => sx } } }
         sy = if parts[3] == "~" { c.y } else { try { let r3 = std.text.strip_prefix(parts[3], "~")?; c.y + (try { std.num.parse_f64(r3)? } catch { _ => 0.0 }) } catch { _ => try { std.num.parse_f64(parts[3])? } catch { _ => sy } } }
-        sz = if parts[4] == "~" { c.z } else { try { let r4 = std.text.strip_prefix(parts[4], "~")?; c.z + (try { std.num.parse_f64(r4)? } catch { _ => 0.0 }) } catch { _ => try { std.num.parse_f64(parts[4])? } catch { _ => sz } } }
+        sz = if parts[4] == "~" { c.z } else { try { let r4 = std.text.strip_prefix(parts[4], "~")?; c.z + (try { std.num.parse_f64(r4)? } catch { _ => 0.0 }) } catch { _ => try { let v4 = std.num.parse_f64(parts[4])?; if !parts[4].contains(".") { v4 + 0.5 } else { v4 } } catch { _ => sz } } }
     }
     if short == "experience_orb" {
         summon_experience_orb(mut s, mut poll, mut c, raw_cmd, sx, sy, sz)

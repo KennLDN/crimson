@@ -580,28 +580,92 @@ fn explode(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f64, 
         crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, wx, wy, wz, crimson.blocks.AIR)
         broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
         on_block_changed(mut s, dim, wx, wy, wz)
+        let epk = crimson.proto.pack_block_pos(wx, wy, wz)
+        let shulker_dropped = false
+        if s.chests.remove(epk) is .Some(ch) {
+            if st >= 17674u16 && st <= 17775u16 {
+                let sh_it = pack_shulker_break_item(mut s.tx, st, ch)
+                spawn_item_entity_world(mut s, mut poll, dim, sh_it, wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+                shulker_dropped = true
+            } else {
+                for ci in 0..ch.len() {
+                    if !ch[ci].is_empty() {
+                        spawn_item_entity_world(mut s, mut poll, dim, ch[ci], wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+                    }
+                }
+            }
+        }
+        if s.furnaces.remove(epk) is .Some(f) {
+            if !f.input.is_empty() { spawn_item_entity_world(mut s, mut poll, dim, f.input, wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+            if !f.fuel.is_empty() { spawn_item_entity_world(mut s, mut poll, dim, f.fuel, wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+            if !f.output.is_empty() { spawn_item_entity_world(mut s, mut poll, dim, f.output, wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+        }
+        if s.hoppers.remove(epk) is .Some(hp) {
+            for hi in 0..hp.len() {
+                if !hp[hi].is_empty() { spawn_item_entity_world(mut s, mut poll, dim, hp[hi], wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+            }
+        }
+        if s.dispensers.remove(epk) is .Some(dp) {
+            for di in 0..dp.len() {
+                if !dp[di].is_empty() { spawn_item_entity_world(mut s, mut poll, dim, dp[di], wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10) }
+            }
+        }
+        if s.brewing_stands.remove(epk) is .Some(be) {
+            for bsi in 0..be.slots.len() {
+                let bs = be.slots[bsi]
+                if bs.count > 0u8 && bs.item_id != 0u16 {
+                    spawn_item_entity_world(mut s, mut poll, dim, crimson.survival.ItemStack.of(bs.item_id.to_i32(), bs.count), wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+                }
+            }
+        }
+        if s.decorated_pots.remove(epk) is .Some(dp_st) {
+            if !dp_st.is_empty() {
+                spawn_item_entity_world(mut s, mut poll, dim, dp_st, wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+            }
+        }
+        if s.bookshelves.remove(epk) is .Some(bk_vec) {
+            for bki in 0..bk_vec.len() {
+                if !bk_vec[bki].is_empty() {
+                    spawn_item_entity_world(mut s, mut poll, dim, bk_vec[bki], wx.to_f64() + 0.5, wy.to_f64() + 0.5, wz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+                }
+            }
+        }
         if crimson.sim.is_tnt(st) {
             ignite_tnt_world(mut s, mut poll, dim, wx.to_f64() + 0.5, wy.to_f64(), wz.to_f64() + 0.5, 15)
-        } else {
+        } else if !shulker_dropped {
             spawn_vanilla_block_loot(mut s, mut poll, dim, wx, wy, wz, st, 0u16, radius.to_f32())
         }
     }
 
-    // Blast damage + knockback to players in dim
+    // Blast damage + knockback to players in dim (exact Vanilla ServerExplosion formula + Creative/Spectator immunity)
     let dmg_r = radius * 2.0
+    let diff_e = if s.srv_state.difficulty.len() == 0u64 { 2i32 }
+        else if s.srv_state.difficulty[0u64] == 112u8 { 0i32 }
+        else if s.srv_state.difficulty[0u64] == 101u8 { 1i32 }
+        else if s.srv_state.difficulty[0u64] == 104u8 { 3i32 }
+        else { 2i32 }
     for pi in 0..s.active_fds.len() {
         let idx = s.active_fds[pi].to_u64()
         let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
         if held is .Some(c) {
-            if c.state == .Play && c.dim == dim && !c.dead {
+            if c.state == .Play && c.dim == dim && !c.dead && (c.gamemode == 0 || c.gamemode == 2) {
                 let dx = c.x - cx
-                let dy = (c.y + 0.9) - cy
+                let dy = c.y - cy
                 let dz = c.z - cz
                 let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
                 if dist < dmg_r {
                     let impact = 1.0 - (dist / dmg_r)
-                    let dmg = (impact * 24.0).to_f32()
-                    apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_GENERIC, -1, "blew up")
+                    let base_dmg = ((impact * impact + impact) * 0.5 * 7.0 * dmg_r + 1.0).to_f32()
+                    let dmg = if diff_e == 0 { 0.0f32 }
+                        else if diff_e == 1 {
+                            let h = base_dmg * 0.5f32 + 1.0f32
+                            if h < base_dmg { h } else { base_dmg }
+                        }
+                        else if diff_e == 3 { base_dmg * 1.5f32 }
+                        else { base_dmg }
+                    if dmg > 0.0f32 {
+                        apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_EXPLOSION, -1, "blew up")
+                    }
                     let inv_d = if dist > 0.01 { 1.0 / dist } else { 1.0 }
                     crimson.packets.write_set_entity_motion(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, dx * inv_d * impact, 0.4 * impact + 0.15, dz * inv_d * impact)
                     flush_or_dirty(mut s, mut poll, mut c)
@@ -636,12 +700,13 @@ fn explode(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f64, 
         let m = s.mobs[mi]
         if m.dead || m.dim != dim { continue }
         let dx = m.x - cx
-        let dy = (m.y + 0.9) - cy
+        let dy = m.y - cy
         let dz = m.z - cz
         let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
         if dist < dmg_r {
             let impact = 1.0 - (dist / dmg_r)
-            m.health = m.health - (impact * 24.0).to_f32()
+            let mdmg = ((impact * impact + impact) * 0.5 * 7.0 * dmg_r + 1.0).to_f32()
+            m.health = m.health - mdmg
             if m.health <= 0.0f32 {
                 m.dead = true
                 s.bcast.clear()
@@ -904,7 +969,8 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                     for ci in 0..27u64 {
                         if !ch[ci].is_empty() {
                             non_empty += 1
-                            fill_sum += ch[ci].count.to_f32() / 64.0f32
+                            let cap = stack_max_size(s, ch[ci]).to_f32()
+                            fill_sum += ch[ci].count.to_f32() / (if cap > 0.0f32 { cap } else { 64.0f32 })
                         }
                     }
                     if non_empty > 0 { sig = 1 + ((fill_sum / 27.0f32) * 14.0f32).to_i32() }
@@ -914,7 +980,8 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                     for hi in 0..5u64 {
                         if !hp[hi].is_empty() {
                             non_empty += 1
-                            fill_sum += hp[hi].count.to_f32() / 64.0f32
+                            let cap = stack_max_size(s, hp[hi]).to_f32()
+                            fill_sum += hp[hi].count.to_f32() / (if cap > 0.0f32 { cap } else { 64.0f32 })
                         }
                     }
                     if non_empty > 0 { sig = 1 + ((fill_sum / 5.0f32) * 14.0f32).to_i32() }
@@ -924,10 +991,42 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                     for di in 0..9u64 {
                         if !dp[di].is_empty() {
                             non_empty += 1
-                            fill_sum += dp[di].count.to_f32() / 64.0f32
+                            let cap = stack_max_size(s, dp[di]).to_f32()
+                            fill_sum += dp[di].count.to_f32() / (if cap > 0.0f32 { cap } else { 64.0f32 })
                         }
                     }
                     if non_empty > 0 { sig = 1 + ((fill_sum / 9.0f32) * 14.0f32).to_i32() }
+                } else if s.furnaces.get_view(pk) is .Some(fn_st) {
+                    let non_empty = 0i32
+                    let fill_sum = 0.0f32
+                    if !fn_st.input.is_empty() {
+                        non_empty += 1
+                        let cap = stack_max_size(s, fn_st.input).to_f32()
+                        fill_sum += fn_st.input.count.to_f32() / (if cap > 0.0f32 { cap } else { 64.0f32 })
+                    }
+                    if !fn_st.fuel.is_empty() {
+                        non_empty += 1
+                        let cap = stack_max_size(s, fn_st.fuel).to_f32()
+                        fill_sum += fn_st.fuel.count.to_f32() / (if cap > 0.0f32 { cap } else { 64.0f32 })
+                    }
+                    if !fn_st.output.is_empty() {
+                        non_empty += 1
+                        let cap = stack_max_size(s, fn_st.output).to_f32()
+                        fill_sum += fn_st.output.count.to_f32() / (if cap > 0.0f32 { cap } else { 64.0f32 })
+                    }
+                    if non_empty > 0 { sig = 1 + ((fill_sum / 3.0f32) * 14.0f32).to_i32() }
+                } else if s.brewing_stands.get_view(pk) is .Some(bs) {
+                    let non_empty = 0i32
+                    let fill_sum = 0.0f32
+                    for bi in 0..bs.slots.len() {
+                        let sl = bs.slots[bi]
+                        if sl.count > 0u8 && sl.item_id != 0u16 {
+                            non_empty += 1
+                            let cap = item_max_stack(s, sl.item_id.to_i32()).to_f32()
+                            fill_sum += sl.count.to_f32() / (if cap > 0.0f32 { cap } else { 64.0f32 })
+                        }
+                    }
+                    if non_empty > 0 { sig = 1 + ((fill_sum / 5.0f32) * 14.0f32).to_i32() }
                 }
                 if sig == 0 {
                     if s.bookshelves.get_view(pk) is .Some(bks_c) {

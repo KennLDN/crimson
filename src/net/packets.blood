@@ -2,10 +2,12 @@
 // Copyright 2026 Kenn
 namespace crimson.packets
 
+pub const DAMAGE_ARROW: i32 = 0
 pub const DAMAGE_CACTUS: i32 = 2
 pub const DAMAGE_CAMPFIRE: i32 = 3
 pub const DAMAGE_DRAGON_BREATH: i32 = 5
 pub const DAMAGE_DROWN: i32 = 6
+pub const DAMAGE_EXPLOSION: i32 = 9
 pub const DAMAGE_FALL: i32 = 10
 pub const DAMAGE_GENERIC: i32 = 18
 pub const DAMAGE_HOT_FLOOR: i32 = 20
@@ -17,6 +19,7 @@ pub const DAMAGE_MOB_ATTACK: i32 = 28
 pub const DAMAGE_ON_FIRE: i32 = 31
 pub const DAMAGE_OUT_OF_WORLD: i32 = 32
 pub const DAMAGE_PLAYER_ATTACK: i32 = 34
+pub const DAMAGE_PLAYER_EXPLOSION: i32 = 35
 pub const DAMAGE_SONIC_BOOM: i32 = 36
 pub const DAMAGE_STARVE: i32 = 40
 pub const DAMAGE_SWEET_BERRY_BUSH: i32 = 43
