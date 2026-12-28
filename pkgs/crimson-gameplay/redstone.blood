@@ -908,6 +908,18 @@ fn get_analog_output_signal(
     if info.kind == crimson_gameplay.redstone_tables.RK_COMPOSTER {
         return meta.get_prop(state, crimson_gameplay.block_meta.PNAME_LEVEL)
     }
+    if state >= 9110u16 && state <= 9116u16 {
+        return (7i32 - (state - 9110u16).to_i32()) * 2i32
+    }
+    if state >= 11608u16 && state <= 11610u16 {
+        return (state - 11608u16).to_i32() + 1i32
+    }
+    if state == 11611u16 {
+        return 3i32
+    }
+    if state >= 11612u16 && state <= 11614u16 {
+        return (state - 11612u16).to_i32() + 1i32
+    }
     get_container_analog(w, pos)
 }
 
@@ -916,6 +928,9 @@ fn has_analog_output(
     rt: crimson_gameplay.redstone_tables.RedstoneTables,
     state: u16,
 ) -> bool {
+    if (state >= 9110u16 && state <= 9116u16) || (state >= 11608u16 && state <= 11614u16) || (state >= 25929u16 && state <= 25937u16) {
+        return true
+    }
     let bid = meta.states[state.to_u64()].block_id
     (rt.blocks[bid.to_u64()].flags & crimson_gameplay.redstone_tables.RFLAG_ANALOG_OUTPUT) != 0u8
 }

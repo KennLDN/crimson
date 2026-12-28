@@ -1330,6 +1330,39 @@ fn parse_sign_side_snbt(raw_side: str) -> (Vec<str>, str, bool) {
     (lines, col, glow)
 }
 
+fn init_setblock_container(mut s: Server, dim: i32, bx: i32, by: i32, bz: i32, st: u16) {
+    let sb_pk = crimson.proto.pack_block_pos(bx, by, bz)
+    let _ = s.chests.remove(sb_pk)
+    let _ = s.chest_loot_tables.remove(sb_pk)
+    let _ = s.hoppers.remove(sb_pk)
+    let _ = s.dispensers.remove(sb_pk)
+    let _ = s.furnaces.remove(sb_pk)
+    if crimson.survival.is_chest_block(st) {
+        s.player_placed_chests.insert(sb_pk, true)
+        let nc_sb: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+        for _ in 0..27u64 { nc_sb.push(crimson.survival.ItemStack.empty()) }
+        s.chests.insert(sb_pk, move nc_sb)
+        s.chest_keys.push(sb_pk)
+    }
+    if st >= 13493u16 && st <= 13502u16 {
+        let hp: Vec<crimson.survival.ItemStack> = Vec.with_capacity(5)
+        for _ in 0..5u64 { hp.push(crimson.survival.ItemStack.empty()) }
+        s.hoppers.insert(sb_pk, move hp)
+        s.hopper_keys.push(sb_pk)
+        s.hopper_dims.insert(sb_pk, dim)
+    }
+    if (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) {
+        let dp_sb: Vec<crimson.survival.ItemStack> = Vec.with_capacity(9)
+        for _ in 0..9u64 { dp_sb.push(crimson.survival.ItemStack.empty()) }
+        s.dispensers.insert(sb_pk, move dp_sb)
+    }
+    if crimson.survival.is_furnace_block(st) {
+        let fk_sb = furnace_kind_for_state(st)
+        s.furnaces.insert(sb_pk, FurnaceState.of_kind(fk_sb))
+        s.furnace_keys.push(sb_pk)
+    }
+}
+
 fn apply_setblock_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, bx: i32, by: i32, bz: i32, st: u16, nbt_str: str) needs { std.sys.Poll, std.sys.Net } {
     if nbt_str.len() < 2u64 { return }
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
@@ -3155,22 +3188,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             match st_opt {
                 .Some(st) => {
                     let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, st)
-                    if crimson.survival.is_chest_block(st) {
-                        let spk_c = crimson.proto.pack_block_pos(bx, by, bz)
-                        s.player_placed_chests.insert(spk_c, true)
-                        let _ = s.chests.remove(spk_c)
-                        let _ = s.chest_loot_tables.remove(spk_c)
-                    }
-                    if st >= 13493u16 && st <= 13502u16 {
-                        let hpk = crimson.proto.pack_block_pos(bx, by, bz)
-                        if s.hoppers.get_view(hpk) is .None {
-                            let hp: Vec<crimson.survival.ItemStack> = Vec.with_capacity(5)
-                            for _ in 0..5u64 { hp.push(crimson.survival.ItemStack.empty()) }
-                            s.hoppers.insert(hpk, move hp)
-                            s.hopper_keys.push(hpk)
-                            s.hopper_dims.insert(hpk, c.dim)
-                        }
-                    }
+                    init_setblock_container(mut s, c.dim, bx, by, bz, st)
                     register_tech_block(mut s, c.dim, bx, by, bz, st)
                     s.bcast.clear()
                     crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, st)

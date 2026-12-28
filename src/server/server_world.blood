@@ -2312,6 +2312,215 @@ fn hopper_try_insert_hopper(mut s: Server, dst_pk: i64, item_id: i32) -> bool {
     false
 }
 
+fn furnace_kind_for_state(st: u16) -> u8 {
+    if st >= 24948u16 && st <= 24955u16 { 1u8 }
+    else if st >= 24940u16 && st <= 24947u16 { 2u8 }
+    else { 0u8 }
+}
+
+fn hopper_try_insert_target(mut s: Server, dim: i32, tx: i32, ty: i32, tz: i32, dst_pk: i64, dst_st: u16, is_top_feed: bool, item_id: i32) -> bool {
+    if crimson.survival.is_chest_block(dst_st) {
+        if s.chests.get_view(dst_pk) is .None {
+            let nc: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+            for _ in 0..27u64 { nc.push(crimson.survival.ItemStack.empty()) }
+            s.chests.insert(dst_pk, move nc)
+            s.chest_keys.push(dst_pk)
+        }
+        return hopper_try_insert_chest(mut s, dst_pk, item_id)
+    }
+    if dst_st >= 13493u16 && dst_st <= 13502u16 {
+        if s.hoppers.get_view(dst_pk) is .None {
+            let nh: Vec<crimson.survival.ItemStack> = Vec.with_capacity(5)
+            for _ in 0..5u64 { nh.push(crimson.survival.ItemStack.empty()) }
+            s.hoppers.insert(dst_pk, move nh)
+            s.hopper_keys.push(dst_pk)
+            s.hopper_dims.insert(dst_pk, dim)
+        }
+        return hopper_try_insert_hopper(mut s, dst_pk, item_id)
+    }
+    if (dst_st >= 665u16 && dst_st <= 676u16) || (dst_st >= 13612u16 && dst_st <= 13623u16) {
+        if s.dispensers.get_view(dst_pk) is .None {
+            let nd: Vec<crimson.survival.ItemStack> = Vec.with_capacity(9)
+            for _ in 0..9u64 { nd.push(crimson.survival.ItemStack.empty()) }
+            s.dispensers.insert(dst_pk, move nd)
+        }
+        if s.dispensers.remove(dst_pk) is .Some(dp) {
+            let ok = false
+            let max_s = item_max_stack(s, item_id)
+            for i in 0..9u64 {
+                if dp[i].item_id == item_id && dp[i].count < max_s {
+                    dp[i] = crimson.survival.ItemStack.of(item_id, dp[i].count + 1u8)
+                    ok = true; break
+                }
+            }
+            if !ok {
+                for i in 0..9u64 {
+                    if dp[i].is_empty() {
+                        dp[i] = crimson.survival.ItemStack.of(item_id, 1u8)
+                        ok = true; break
+                    }
+                }
+            }
+            s.dispensers.insert(dst_pk, move dp)
+            return ok
+        }
+    }
+    if crimson.survival.is_furnace_block(dst_st) {
+        let fkind = furnace_kind_for_state(dst_st)
+        if s.furnaces.get_view(dst_pk) is .None {
+            s.furnaces.insert(dst_pk, FurnaceState.of_kind(fkind))
+            s.furnace_keys.push(dst_pk)
+        }
+        if s.furnaces.remove(dst_pk) is .Some(f) {
+            let ok = false
+            let max_s = item_max_stack(s, item_id)
+            if is_top_feed {
+                // Top hopper feeds input slot (0)
+                if f.input.is_empty() {
+                    f.input = crimson.survival.ItemStack.of(item_id, 1u8)
+                    ok = true
+                } else if f.input.item_id == item_id && f.input.count < max_s {
+                    f.input = crimson.survival.ItemStack.of(item_id, f.input.count + 1u8)
+                    ok = true
+                }
+            } else {
+                // Side hopper feeds fuel slot (1) only if valid fuel!
+                let ft = crimson_entities.recipes_be.furnace_burn_duration(s.recipe_db, f.kind, item_id.to_u16())
+                if ft > 0 {
+                    if f.fuel.is_empty() {
+                        f.fuel = crimson.survival.ItemStack.of(item_id, 1u8)
+                        ok = true
+                    } else if f.fuel.item_id == item_id && f.fuel.count < max_s {
+                        f.fuel = crimson.survival.ItemStack.of(item_id, f.fuel.count + 1u8)
+                        ok = true
+                    }
+                }
+            }
+            s.furnaces.insert(dst_pk, move f)
+            return ok
+        }
+    }
+    false
+}
+
+fn hopper_try_pull_above(mut s: Server, above_pk: i64, above_st: u16, mut hp: Vec<crimson.survival.ItemStack>) -> bool {
+    // 1. Pull from chest/barrel above
+    if s.chests.remove(above_pk) is .Some(src) {
+        let pulled = false
+        for si in 0..27u64 {
+            if !src[si].is_empty() {
+                let iid = src[si].item_id
+                let max_s = item_max_stack(s, iid)
+                let placed = false
+                for hi in 0..5u64 {
+                    if hp[hi].item_id == iid && hp[hi].count < max_s {
+                        hp[hi] = crimson.survival.ItemStack.of(iid, hp[hi].count + 1u8)
+                        placed = true; break
+                    }
+                }
+                if !placed {
+                    for hi in 0..5u64 {
+                        if hp[hi].is_empty() {
+                            hp[hi] = crimson.survival.ItemStack.of(iid, 1u8)
+                            placed = true; break
+                        }
+                    }
+                }
+                if placed {
+                    src[si] = if src[si].count > 1u8 { crimson.survival.ItemStack.of(iid, src[si].count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    pulled = true; break
+                }
+            }
+        }
+        s.chests.insert(above_pk, move src)
+        return pulled
+    }
+    // 2. Pull from furnace/blast_furnace/smoker output slot (or empty bucket in fuel slot!)
+    if crimson.survival.is_furnace_block(above_st) {
+        if s.furnaces.remove(above_pk) is .Some(f) {
+            let pulled = false
+            if !f.output.is_empty() {
+                let iid = f.output.item_id
+                let max_s = item_max_stack(s, iid)
+                let placed = false
+                for hi in 0..5u64 {
+                    if hp[hi].item_id == iid && hp[hi].count < max_s {
+                        hp[hi] = crimson.survival.ItemStack.of(iid, hp[hi].count + 1u8)
+                        placed = true; break
+                    }
+                }
+                if !placed {
+                    for hi in 0..5u64 {
+                        if hp[hi].is_empty() {
+                            hp[hi] = crimson.survival.ItemStack.of(iid, 1u8)
+                            placed = true; break
+                        }
+                    }
+                }
+                if placed {
+                    f.output = if f.output.count > 1u8 { crimson.survival.ItemStack.of(iid, f.output.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    pulled = true
+                }
+            } else if !f.fuel.is_empty() && f.fuel.item_id == 1151 {
+                // Empty bucket in fuel slot is extractable from below in Vanilla!
+                let placed = false
+                for hi in 0..5u64 {
+                    if hp[hi].item_id == 1151 && hp[hi].count < 16u8 {
+                        hp[hi] = crimson.survival.ItemStack.of(1151, hp[hi].count + 1u8)
+                        placed = true; break
+                    }
+                }
+                if !placed {
+                    for hi in 0..5u64 {
+                        if hp[hi].is_empty() {
+                            hp[hi] = crimson.survival.ItemStack.of(1151, 1u8)
+                            placed = true; break
+                        }
+                    }
+                }
+                if placed {
+                    f.fuel = if f.fuel.count > 1u8 { crimson.survival.ItemStack.of(1151, f.fuel.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    pulled = true
+                }
+            }
+            s.furnaces.insert(above_pk, move f)
+            return pulled
+        }
+    }
+    // 3. Pull from dispenser/dropper above
+    if s.dispensers.remove(above_pk) is .Some(dp) {
+        let pulled = false
+        for si in 0..9u64 {
+            if !dp[si].is_empty() {
+                let iid = dp[si].item_id
+                let max_s = item_max_stack(s, iid)
+                let placed = false
+                for hi in 0..5u64 {
+                    if hp[hi].item_id == iid && hp[hi].count < max_s {
+                        hp[hi] = crimson.survival.ItemStack.of(iid, hp[hi].count + 1u8)
+                        placed = true; break
+                    }
+                }
+                if !placed {
+                    for hi in 0..5u64 {
+                        if hp[hi].is_empty() {
+                            hp[hi] = crimson.survival.ItemStack.of(iid, 1u8)
+                            placed = true; break
+                        }
+                    }
+                }
+                if placed {
+                    dp[si] = if dp[si].count > 1u8 { crimson.survival.ItemStack.of(iid, dp[si].count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    pulled = true; break
+                }
+            }
+        }
+        s.dispensers.insert(above_pk, move dp)
+        return pulled
+    }
+    false
+}
+
 fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
     for ki in 0..s.hopper_keys.len() {
@@ -2361,10 +2570,10 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
             for si in 0..5u64 {
                 if !hp[si].is_empty() {
                     let iid = hp[si].item_id
-                    let pushed = hopper_try_insert_chest(mut s, dst_pk, iid)
-                    if !pushed && dst_pk != pk {
-                        pushed = hopper_try_insert_hopper(mut s, dst_pk, iid)
-                    }
+                    let dst_st = world_get_block_dim(s, dim, tx, ty, tz)
+                    let pushed = if dst_pk != pk {
+                        hopper_try_insert_target(mut s, dim, tx, ty, tz, dst_pk, dst_st, hoff == 0, iid)
+                    } else { false }
                     if pushed {
                         hp[si] = if hp[si].count > 1u8 { crimson.survival.ItemStack.of(iid, hp[si].count - 1u8) } else { crimson.survival.ItemStack.empty() }
                         moved = true
@@ -2372,37 +2581,15 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
                     }
                 }
             }
-            // 2. Pull 1 item from chest above or dropped ItemEntity above
+            // 2. Pull 1 item from container above (chest/barrel/furnace/dispenser) or dropped ItemEntity above
             let above_pk = crimson.proto.pack_block_pos(hx, hy + 1, hz)
-            if s.chests.remove(above_pk) is .Some(src) {
-                for si in 0..27u64 {
-                    if !src[si].is_empty() {
-                        let iid = src[si].item_id
-                        let placed = false
-                        for hi in 0..5u64 {
-                            if hp[hi].item_id == iid && hp[hi].count < 64u8 {
-                                hp[hi] = crimson.survival.ItemStack.of(iid, hp[hi].count + 1u8)
-                                placed = true
-                                break
-                            }
-                        }
-                        if !placed {
-                            for hi in 0..5u64 {
-                                if hp[hi].is_empty() {
-                                    hp[hi] = crimson.survival.ItemStack.of(iid, 1u8)
-                                    placed = true
-                                    break
-                                }
-                            }
-                        }
-                        if placed {
-                            src[si] = if src[si].count > 1u8 { crimson.survival.ItemStack.of(iid, src[si].count - 1u8) } else { crimson.survival.ItemStack.empty() }
-                            moved = true
-                            break
-                        }
-                    }
+            let above_st = world_get_block_dim(s, dim, hx, hy + 1, hz)
+            let is_above_cont = crimson.survival.is_chest_block(above_st) || crimson.survival.is_furnace_block(above_st) || (above_st >= 665u16 && above_st <= 676u16) || (above_st >= 13612u16 && above_st <= 13623u16)
+            if is_above_cont {
+                if hopper_try_pull_above(mut s, above_pk, above_st, mut hp) {
+                    moved = true
+                    on_block_changed(mut s, dim, hx, hy + 1, hz)
                 }
-                s.chests.insert(above_pk, move src)
             } else {
                 // Suck up dropped ItemEntity directly above hopper
                 for ii in 0..s.items.len() {
@@ -2450,14 +2637,14 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
         }
         if moved {
             let _ = s.hopper_cd.remove(pk)
-            s.hopper_cd.insert(pk, 8)
+            s.hopper_cd.insert(pk, 7)
             on_block_changed(mut s, dim, tx, ty, tz)
             on_block_changed(mut s, dim, hx, hy, hz)
         }
     }
 }
 
-fn tick_furnaces(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+fn tick_furnaces(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     for i in 0..s.furnace_keys.len() {
         let pk = s.furnace_keys[i]
         let .Some(f) = s.furnaces.remove(pk) else { continue }
@@ -2510,8 +2697,12 @@ fn tick_furnaces(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
                 }
                 changed_slots = true
             }
-        } else if f.cook_time > 0i16 {
+        } else if !can_smelt && f.cook_time > 0i16 {
             f.cook_time = 0i16
+            changed_data = true
+        } else if can_smelt && f.cook_time > 0i16 {
+            // Exact Vanilla fuel-out cook cool-down (-2 ticks/tick)
+            f.cook_time = if f.cook_time >= 2i16 { f.cook_time - 2i16 } else { 0i16 }
             changed_data = true
         }
 
@@ -2522,6 +2713,30 @@ fn tick_furnaces(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
         let f_btot = f.burn_total
         let f_ct = f.cook_time
         s.furnaces.insert(pk, move f)
+
+        // Sync furnace / blast_furnace / smoker block state lit=true/false & trigger comparator updates!
+        let fx_f = hopper_unpack_x(pk)
+        let fy_f = hopper_unpack_y(pk)
+        let fz_f = hopper_unpack_z(pk)
+        let fst_now = world_get_block_dim(s, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f)
+        let is_lit_now = f_bt > 0i16
+        let f_base: u16 = if fst_now >= 6883u16 && fst_now <= 6890u16 { 6883u16 }
+            else if fst_now >= 24948u16 && fst_now <= 24955u16 { 24948u16 }
+            else if fst_now >= 24940u16 && fst_now <= 24947u16 { 24940u16 }
+            else { 0u16 }
+        if f_base != 0u16 {
+            let currently_lit = ((fst_now - f_base) & 1u16) == 0u16
+            if is_lit_now && !currently_lit {
+                set_block_world_bcast(mut s, mut poll, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f, fst_now - 1u16)
+                on_block_changed(mut s, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f)
+            } else if !is_lit_now && currently_lit {
+                set_block_world_bcast(mut s, mut poll, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f, fst_now + 1u16)
+                on_block_changed(mut s, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f)
+            }
+        }
+        if changed_slots {
+            on_block_changed(mut s, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f)
+        }
 
         if changed_slots || (changed_data && (s.tick_count % 4i64) == 0i64) {
             for pi in 0..s.active_fds.len() {

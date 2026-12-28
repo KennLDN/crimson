@@ -169,7 +169,7 @@ fn on_block_changed(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32) {
                 crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + fdelay, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
             }
         }
-        if crimson.sim.is_redstone_wire(st) || crimson.sim.is_redstone_power_source(st) || crimson.sim.is_lamp(st) || crimson.sim.is_any_door(st) || crimson.sim.is_tnt(st) || crimson.sim.is_lever(st) || crimson.sim.is_button(st) || (st >= 2350u16 && st <= 2384u16) || (st >= 13443u16 && st <= 13458u16) || (st >= 9117u16 && st <= 9180u16) || (st >= 8555u16 && st <= 8564u16) || (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 34970u16 && st <= 35001u16) {
+        if crimson.sim.is_redstone_wire(st) || crimson.sim.is_redstone_power_source(st) || crimson.sim.is_lamp(st) || crimson.sim.is_any_door(st) || crimson.sim.is_tnt(st) || crimson.sim.is_lever(st) || crimson.sim.is_button(st) || (st >= 2350u16 && st <= 2384u16) || (st >= 13443u16 && st <= 13458u16) || (st >= 9117u16 && st <= 9180u16) || (st >= 8555u16 && st <= 8564u16) || (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 13493u16 && st <= 13502u16) || (st >= 34970u16 && st <= 35001u16) {
             crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, nx, ny, nz, crimson.sim.TICK_REDSTONE)
         }
         // R50: Concrete Powder (19232..19247) & Dry Sponge (659) immediate fluid-contact tick!
@@ -886,6 +886,53 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
                     ignite_tnt_world(mut s, mut poll, dim, tx_d.to_f64() + 0.5, ty_d.to_f64(), tz_d.to_f64() + 0.5, 80)
                     dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                     handled_d = true
+                } else if dst.item_id == 1028 {
+                    // Flint and Steel: ignite TNT or place fire on solid ground, +1 durability damage
+                    if crimson.sim.is_tnt(front_st) {
+                        set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 0u16)
+                        ignite_tnt_world(mut s, mut poll, dim, tx_d.to_f64() + 0.5, ty_d.to_f64(), tz_d.to_f64() + 0.5, 80)
+                        let nd = dst.damage + 1
+                        dp[ci_u] = if nd >= 64 { crimson.survival.ItemStack.empty() } else { let tmp_fs = dst; tmp_fs.damage = nd; tmp_fs }
+                        handled_d = true
+                    } else if s.tables.is_air(front_st) {
+                        let below_f = world_get_block_dim(s, dim, tx_d, ty_d - 1, tz_d)
+                        if s.tables.is_solid(below_f) {
+                            set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 4962u16)
+                            on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
+                            let nd = dst.damage + 1
+                            dp[ci_u] = if nd >= 64 { crimson.survival.ItemStack.empty() } else { let tmp_fs = dst; tmp_fs.damage = nd; tmp_fs }
+                            handled_d = true
+                        }
+                    }
+                } else if dst.item_id == 1394 {
+                    // Fire Charge: ignite TNT or place fire, consume 1
+                    if crimson.sim.is_tnt(front_st) {
+                        set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 0u16)
+                        ignite_tnt_world(mut s, mut poll, dim, tx_d.to_f64() + 0.5, ty_d.to_f64(), tz_d.to_f64() + 0.5, 80)
+                        dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                        handled_d = true
+                    } else if s.tables.is_air(front_st) {
+                        set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 4962u16)
+                        on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
+                        dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                        handled_d = true
+                    }
+                } else if dst.item_id == 1239 {
+                    // Bone Meal: advance growable crop stage in front of dispenser
+                    let grown_st: u16 = if front_st >= 6867u16 && front_st < 6874u16 {
+                        if front_st + 3u16 > 6874u16 { 6874u16 } else { front_st + 3u16 }
+                    } else if front_st >= 12815u16 && front_st < 12822u16 {
+                        if front_st + 3u16 > 12822u16 { 12822u16 } else { front_st + 3u16 }
+                    } else if front_st >= 12823u16 && front_st < 12830u16 {
+                        if front_st + 3u16 > 12830u16 { 12830u16 } else { front_st + 3u16 }
+                    } else if front_st >= 17617u16 && front_st < 17620u16 {
+                        front_st + 1u16
+                    } else { 0u16 }
+                    if grown_st != 0u16 {
+                        set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, grown_st)
+                        dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                        handled_d = true
+                    }
                 } else {
                     let id_arr: i32 = match s.survival.item_by_name.get_view("arrow") { .Some(v) => v + 0, .None => -1 }
                     let id_sarr: i32 = match s.survival.item_by_name.get_view("spectral_arrow") { .Some(v) => v + 0, .None => -1 }
@@ -900,6 +947,18 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
                         dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                         handled_d = true
                     }
+                }
+            }
+            if !is_disp && !handled_d {
+                // Dropper inserts directly into a facing container (chest/barrel/hopper/dispenser/furnace)!
+                let target_st_d = world_get_block_dim(s, dim, tx_d, ty_d, tz_d)
+                let target_pk_d = crimson.proto.pack_block_pos(tx_d, ty_d, tz_d)
+                let ins_ok = hopper_try_insert_target(mut s, dim, tx_d, ty_d, tz_d, target_pk_d, target_st_d, fdy == -1, dst.item_id)
+                if ins_ok {
+                    dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
+                    on_block_changed(mut s, dim, px_p, py_p, pz_p)
+                    handled_d = true
                 }
             }
             if !handled_d {
@@ -1354,6 +1413,28 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                         fire_dispenser_or_dropper(mut s, mut poll, dim, px_p, py_p, pz_p, pst - 1u16)
                     } else if !d_pow && was_trig {
                         set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, pst + 1u16)
+                    }
+                } else if pst >= 13493u16 && pst <= 13502u16 {
+                    // Exact Vanilla Hopper Redstone Locking: powered -> enabled=false (+5), unpowered -> enabled=true (-5)
+                    let is_en = pst <= 13497u16
+                    let h_pow = false
+                    let h_offs: [i32; 18] = [1,0,0, -1,0,0, 0,1,0, 0,-1,0, 0,0,1, 0,0,-1]
+                    for hi_n in 0..6u64 {
+                        let hnst = world_get_block_dim(s, dim, px_p + h_offs[hi_n*3u64], py_p + h_offs[hi_n*3u64+1u64], pz_p + h_offs[hi_n*3u64+2u64])
+                        if crimson.sim.is_redstone_power_source(hnst)
+                            || (crimson.sim.is_redstone_wire(hnst) && (((hnst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16)
+                            || (crimson.sim.is_button(hnst) && crimson.sim.is_button_powered(hnst))
+                            || (crimson.sim.is_lever(hnst) && crimson.sim.is_lever_powered(hnst))
+                            || (hnst >= 9117u16 && hnst <= 9180u16 && (((hnst - 9117u16) & 1u16) == 0u16))
+                            || (hnst >= 13443u16 && hnst <= 13458u16 && (((hnst - 13443u16) & 1u16) == 0u16))
+                        {
+                            h_pow = true; break
+                        }
+                    }
+                    if h_pow && is_en {
+                        set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, pst + 5u16)
+                    } else if !h_pow && !is_en {
+                        set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, pst - 5u16)
                     }
                 }
             }
