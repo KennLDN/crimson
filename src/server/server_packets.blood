@@ -2948,11 +2948,19 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let has_s = crimson.proto.read_bool(payload, mut r)?
                     let s_eff = if has_s { crimson.proto.read_varint(payload, mut r)? } else { -1 }
                     if c.open_menu_type == crimson.packets.MENU_BEACON {
-                        let _ = s.beacons.remove(c.open_block_pos)
-                        s.beacons.insert(c.open_block_pos, BeaconData { dim: c.dim, primary_eff: p_eff, secondary_eff: s_eff })
-                        crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, c.open_container_id, 1i16, p_eff.to_i16())
-                        crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, c.open_container_id, 2i16, s_eff.to_i16())
-                        fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_CONSTRUCT_BEACON, "")
+                        let pay = c.work_slots[0]
+                        let is_pay = !pay.is_empty() && (pay.item_id == 1041 || pay.item_id == 1045 || pay.item_id == 1035 || pay.item_id == 1036 || pay.item_id == 1046)
+                        if is_pay {
+                            c.work_slots[0] = if pay.count > 1u8 { crimson.survival.ItemStack.with_count(pay, pay.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                            let st_id_b = crimson.survival.Inventory.next_state(mut c.inv)
+                            crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, c.open_container_id, st_id_b, 0i16, c.work_slots[0])
+                            let had_bk = s.beacons.remove(c.open_block_pos) is .Some(_)
+                            if !had_bk { s.beacon_keys.push(c.open_block_pos) }
+                            s.beacons.insert(c.open_block_pos, BeaconData { dim: c.dim, primary_eff: p_eff, secondary_eff: s_eff })
+                            crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, c.open_container_id, 1i16, p_eff.to_i16())
+                            crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, c.open_container_id, 2i16, s_eff.to_i16())
+                            fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_CONSTRUCT_BEACON, "")
+                        }
                     }
                 } catch { _ => () }
             } else if pid == 62 {

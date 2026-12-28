@@ -169,7 +169,7 @@ fn on_block_changed(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32) {
                 crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + fdelay, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
             }
         }
-        if crimson.sim.is_redstone_wire(st) || crimson.sim.is_redstone_power_source(st) || crimson.sim.is_lamp(st) || crimson.sim.is_any_door(st) || crimson.sim.is_tnt(st) || crimson.sim.is_lever(st) || crimson.sim.is_button(st) || (st >= 2350u16 && st <= 2384u16) || (st >= 13443u16 && st <= 13458u16) || (st >= 9117u16 && st <= 9180u16) || (st >= 8555u16 && st <= 8564u16) || (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 13493u16 && st <= 13502u16) || (st >= 34970u16 && st <= 35001u16) {
+        if crimson.sim.is_redstone_wire(st) || crimson.sim.is_redstone_power_source(st) || crimson.sim.is_lamp(st) || crimson.sim.is_any_door(st) || crimson.sim.is_tnt(st) || crimson.sim.is_lever(st) || crimson.sim.is_button(st) || (st >= 2350u16 && st <= 2384u16) || (st >= 13443u16 && st <= 13458u16) || (st >= 9117u16 && st <= 9180u16) || (st >= 8555u16 && st <= 8564u16) || (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 13493u16 && st <= 13502u16) || (st >= 24970u16 && st <= 24985u16) || s.anvil_lut.state_block_name(st) == "minecraft:note_block" {
             crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, nx, ny, nz, crimson.sim.TICK_REDSTONE)
         }
         // R50: Concrete Powder (19232..19247), Dry Sponge (659), & Nether Portal (9100..=9101) validation tick!
@@ -1521,6 +1521,31 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                         set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, pst + 5u16)
                     } else if !h_pow && !is_en {
                         set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, pst - 5u16)
+                    }
+                } else if s.anvil_lut.state_block_name(pst) == "minecraft:note_block" {
+                    let was_nb_pow = s.block_meta.get_prop(pst, crimson_gameplay.block_meta.PNAME_POWERED) == 0
+                    let nb_pow = false
+                    let nb_offs: [i32; 18] = [1,0,0, -1,0,0, 0,1,0, 0,-1,0, 0,0,1, 0,0,-1]
+                    for nbi in 0..6u64 {
+                        let nbnst = world_get_block_dim(s, dim, px_p + nb_offs[nbi*3u64], py_p + nb_offs[nbi*3u64+1u64], pz_p + nb_offs[nbi*3u64+2u64])
+                        if crimson.sim.is_redstone_power_source(nbnst)
+                            || (crimson.sim.is_redstone_wire(nbnst) && (((nbnst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16)
+                            || (crimson.sim.is_button(nbnst) && crimson.sim.is_button_powered(nbnst))
+                            || (crimson.sim.is_lever(nbnst) && crimson.sim.is_lever_powered(nbnst))
+                            || (nbnst >= 9117u16 && nbnst <= 9180u16 && (((nbnst - 9117u16) & 1u16) == 0u16))
+                            || (nbnst >= 13443u16 && nbnst <= 13458u16 && (((nbnst - 13443u16) & 1u16) == 0u16))
+                        {
+                            nb_pow = true; break
+                        }
+                    }
+                    if nb_pow && !was_nb_pow && pst > 0u16 {
+                        let nst_nb = pst - 1u16
+                        set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, nst_nb)
+                        s.bcast.clear()
+                        crimson.packets.write_block_event(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, px_p, py_p, pz_p, 0u8, 0u8, 76)
+                        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                    } else if !nb_pow && was_nb_pow {
+                        set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, pst + 1u16)
                     }
                 }
             }

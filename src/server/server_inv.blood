@@ -115,6 +115,8 @@ fn build_open_container_slots(s: Server, c: Conn) -> Vec<crimson.survival.ItemSt
         } else {
             for _ in 0..3u64 { out.push(crimson.survival.ItemStack.empty()) }
         }
+    } else if c.open_menu_type == crimson.packets.MENU_BEACON {
+        out.push(c.work_slots[0])
     } else if c.open_menu_type == crimson.packets.MENU_STONECUTTER || c.open_menu_type == crimson.packets.MENU_ENCHANTMENT {
         for i in 0..2u64 { out.push(c.work_slots[i]) }
     } else if c.open_menu_type == crimson.packets.MENU_ANVIL || c.open_menu_type == crimson.packets.MENU_GRINDSTONE || c.open_menu_type == crimson.packets.MENU_CARTOGRAPHY_TABLE || c.open_menu_type == crimson.packets.MENU_MERCHANT {
@@ -201,6 +203,9 @@ fn get_menu_slot(s: Server, c: Conn, cid: i32, slot: i32) -> crimson.survival.It
             return crimson.survival.ItemStack.empty()
         }
         if su < 39 { return c.inv.slots[su - 3 + 9] }
+    } else if c.open_menu_type == crimson.packets.MENU_BEACON {
+        if su == 0 { return c.work_slots[0] }
+        if su < 37 { return c.inv.slots[su - 1 + 9] }
     } else if c.open_menu_type == crimson.packets.MENU_STONECUTTER || c.open_menu_type == crimson.packets.MENU_ENCHANTMENT {
         if su < 2 { return c.work_slots[su] }
         if su < 38 { return c.inv.slots[su - 2 + 9] }
@@ -296,6 +301,9 @@ fn set_menu_slot(mut s: Server, mut c: Conn, cid: i32, slot: i32, val: crimson.s
         } else if su < 39 {
             c.inv.slots[su - 3 + 9] = val
         }
+    } else if c.open_menu_type == crimson.packets.MENU_BEACON {
+        if su == 0 { c.work_slots[0] = val }
+        else if su < 37 { c.inv.slots[su - 1 + 9] = val }
     } else if c.open_menu_type == crimson.packets.MENU_STONECUTTER || c.open_menu_type == crimson.packets.MENU_ENCHANTMENT {
         if su < 2 { c.work_slots[su] = val }
         else if su < 38 { c.inv.slots[su - 2 + 9] = val }
@@ -510,8 +518,8 @@ fn recompute_workstation(mut s: Server, mut c: Conn) {
 
 fn close_open_container(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.sys.Poll, std.sys.Net } {
     // Return transient workstation input slots to player inventory
-    if c.open_menu_type == crimson.packets.MENU_STONECUTTER || c.open_menu_type == crimson.packets.MENU_ENCHANTMENT || c.open_menu_type == crimson.packets.MENU_ANVIL || c.open_menu_type == crimson.packets.MENU_GRINDSTONE || c.open_menu_type == crimson.packets.MENU_SMITHING || c.open_menu_type == crimson.packets.MENU_LOOM || c.open_menu_type == crimson.packets.MENU_CARTOGRAPHY_TABLE || c.open_menu_type == crimson.packets.MENU_MERCHANT {
-        let max_in: u64 = if c.open_menu_type == crimson.packets.MENU_STONECUTTER { 1u64 }
+    if c.open_menu_type == crimson.packets.MENU_BEACON || c.open_menu_type == crimson.packets.MENU_STONECUTTER || c.open_menu_type == crimson.packets.MENU_ENCHANTMENT || c.open_menu_type == crimson.packets.MENU_ANVIL || c.open_menu_type == crimson.packets.MENU_GRINDSTONE || c.open_menu_type == crimson.packets.MENU_SMITHING || c.open_menu_type == crimson.packets.MENU_LOOM || c.open_menu_type == crimson.packets.MENU_CARTOGRAPHY_TABLE || c.open_menu_type == crimson.packets.MENU_MERCHANT {
+        let max_in: u64 = if c.open_menu_type == crimson.packets.MENU_BEACON || c.open_menu_type == crimson.packets.MENU_STONECUTTER { 1u64 }
             else if c.open_menu_type == crimson.packets.MENU_SMITHING || c.open_menu_type == crimson.packets.MENU_LOOM { 3u64 }
             else { 2u64 }
         for wi in 0..max_in {
@@ -793,6 +801,7 @@ fn handle_container_click(
         else if c.open_menu_type == crimson.packets.MENU_GENERIC_3X3 || c.open_menu_type == crimson.packets.MENU_CRAFTER_3X3 { 45 }
         else if c.open_menu_type == crimson.packets.MENU_HOPPER || c.open_menu_type == crimson.packets.MENU_BREWING_STAND { 41 }
         else if c.open_menu_type == crimson.packets.MENU_SMITHING || c.open_menu_type == crimson.packets.MENU_LOOM { 40 }
+        else if c.open_menu_type == crimson.packets.MENU_BEACON { 37 }
         else if c.open_menu_type == crimson.packets.MENU_STONECUTTER || c.open_menu_type == crimson.packets.MENU_ENCHANTMENT { 38 }
         else { 39 }
     if si != -999 && (si < 0 || si >= max_slots) {
@@ -1193,10 +1202,11 @@ fn handle_container_click(
                     }
                 } else {
                     // Other workstations (Anvil/Grindstone/Enchanting/Stonecutter/Smithing/Loom/Cartography/Merchant)
-                    let ws_in: i32 = if c.open_menu_type == crimson.packets.MENU_STONECUTTER { 1 }
+                    let ws_in: i32 = if c.open_menu_type == crimson.packets.MENU_BEACON || c.open_menu_type == crimson.packets.MENU_STONECUTTER { 1 }
                         else if c.open_menu_type == crimson.packets.MENU_SMITHING || c.open_menu_type == crimson.packets.MENU_LOOM { 3 }
                         else { 2 }
-                    let ws_tot: i32 = if c.open_menu_type == crimson.packets.MENU_STONECUTTER || c.open_menu_type == crimson.packets.MENU_ENCHANTMENT { 2 }
+                    let ws_tot: i32 = if c.open_menu_type == crimson.packets.MENU_BEACON { 1 }
+                        else if c.open_menu_type == crimson.packets.MENU_STONECUTTER || c.open_menu_type == crimson.packets.MENU_ENCHANTMENT { 2 }
                         else if c.open_menu_type == crimson.packets.MENU_SMITHING || c.open_menu_type == crimson.packets.MENU_LOOM { 4 }
                         else { 3 }
                     if si < ws_tot {

@@ -3111,6 +3111,25 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                         apply_setblock_snbt(mut s, mut poll, mut c, bx, by, bz, st, nbt_part)
                     }
                     on_block_changed(mut s, c.dim, bx, by, bz)
+                    if st != 0u16 && s.tables.is_solid(st) {
+                        let c_dxs: [i32; 4] = [1, -1, 0, 0]
+                        let c_dzs: [i32; 4] = [0, 0, 1, -1]
+                        for ci_c in 0u64..4u64 {
+                            let cnx = bx + c_dxs[ci_c]
+                            let cnz = bz + c_dzs[ci_c]
+                            let cnst = world_get_block_dim(s, c.dim, cnx, by, cnz)
+                            if cnst >= 9010u16 && cnst <= 9025u16 {
+                                let cy_c = by
+                                while cy_c < 320 {
+                                    let cst_v = world_get_block_dim(s, c.dim, cnx, cy_c, cnz)
+                                    if cst_v < 9010u16 || cst_v > 9025u16 { break }
+                                    set_block_world_bcast(mut s, mut poll, c.dim, cnx, cy_c, cnz, 0u16)
+                                    spawn_vanilla_block_loot(mut s, mut poll, c.dim, cnx, cy_c, cnz, cst_v, 0u16, 0.0f32)
+                                    cy_c += 1
+                                }
+                            }
+                        }
+                    }
                     process_redstone_tick(mut s, mut poll, c.dim, bx, by, bz)
                     s.last_cmd_result = 1
                     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set ($bx, $by, $bz) to $raw_spec")

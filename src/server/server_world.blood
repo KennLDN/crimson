@@ -392,7 +392,7 @@ fn conn_effect_amp(c: Conn, eff_id: i32) -> i32 {
 }
 
 fn conn_give_effect(mut s: Server, mut c: Conn, eff_id: i32, dur_ticks: i32, amp: i32) {
-    if eff_id < 0 { return }
+    if eff_id < 0 || c.dead { return }
     if eff_id == 5 {
         // Instant Health: heal 4 * 2^amp HP immediately (capped at 20.0)
         let sh = if amp < 0 { 0u32 } else if amp > 4 { 4u32 } else { amp.to_u32() }
@@ -3830,6 +3830,44 @@ fn try_wave9_block_interact(
             apply_item_durability(mut s, mut c, hidx_click, 1)
         }
         return true
+    }
+    // Candles (all 17 colors): Flint & Steel (1028) or Fire Charge (1394) sets lit=true!
+    let cdl_bn = s.anvil_lut.state_block_name(clicked)
+    if (cdl_bn == "minecraft:candle" || cdl_bn.ends_with("_candle"))
+        && (held_click.item_id == 1028 || held_click.item_id == 1394)
+        && s.block_meta.get_prop(clicked, crimson_gameplay.block_meta.PNAME_LIT) == 1
+    {
+        let idx_cdl = clicked.to_u64()
+        if idx_cdl < s.anvil_lut.state_prop_len.len() {
+            let plen_c = s.anvil_lut.state_prop_len[idx_cdl].to_u64()
+            let poff_c = s.anvil_lut.state_prop_off[idx_cdl].to_u64()
+            let pks_c: Vec<str> = []
+            let pvs_c: Vec<str> = []
+            for pi_c in 0u64..plen_c {
+                let pk_c = s.anvil_lut.strings[s.anvil_lut.prop_key_sid[poff_c + pi_c].to_u64()].clone()
+                let pv_c = s.anvil_lut.strings[s.anvil_lut.prop_val_sid[poff_c + pi_c].to_u64()].clone()
+                pks_c.push(pk_c.clone())
+                if pk_c == "lit" { pvs_c.push("true") } else { pvs_c.push(pv_c) }
+            }
+            let lit_cdl = s.anvil_lut.resolve_state(cdl_bn, pks_c, pvs_c)
+            if lit_cdl != clicked && lit_cdl != 0u16 {
+                let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, lit_cdl)
+                s.bcast.clear()
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, lit_cdl)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                if held_click.item_id == 1394 {
+                    if c.gamemode == 0 && held_click.count > 0u8 {
+                        c.inv.slots[hidx_click] = if held_click.count > 1u8 { crimson.survival.ItemStack.with_count(held_click, held_click.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                        let st_c2 = crimson.survival.Inventory.next_state(mut c.inv)
+                        crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_c2, hidx_click.to_i16(), c.inv.slots[hidx_click])
+                    }
+                } else {
+                    apply_item_durability(mut s, mut c, hidx_click, 1)
+                }
+                return true
+            }
+        }
     }
     false
 }
