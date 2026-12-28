@@ -736,6 +736,9 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     } else if status == 7 {
                         // CANCEL_USE_ITEM (MC 26.4.1 ordinal 7: cancel active item use without firing)
                         c.is_blocking = false
+                        c.eat_ticks = 0
+                        c.bow_draw_tick = 0i64
+                        c.brushing_active = false
                     } else if status == 4 || status == 5 {
                         // DROP_ALL_ITEMS (4) / DROP_ITEM (5) — official MC 26.4.1 ordinals!
                         let hidx = 36 + c.held_slot
