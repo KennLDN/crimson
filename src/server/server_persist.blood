@@ -8,6 +8,19 @@ fn save_conn_playerdata(mut s: Server, c: Conn) needs { std.sys.Fs } {
     for i in 0..c.inv.slots.len() {
         slots.push(c.inv.slots[i])
     }
+    let ekey_s = -(((c.uuid_hi ^ c.uuid_lo) & 0x0000_3FFF_FFFF_FFFFu64).to_i64()) - 2_000_000_000i64
+    let eslots_s: Vec<crimson.survival.ItemStack> = []
+    if s.chests.get_view(ekey_s) is .Some(ec_v) {
+        for ei in 0u64..ec_v.len() { eslots_s.push(ec_v[ei]) }
+    }
+    let eids_s: Vec<i32> = []
+    let eamps_s: Vec<i32> = []
+    let edurs_s: Vec<i32> = []
+    for fi in 0u64..c.eff_ids.len() {
+        eids_s.push(c.eff_ids[fi])
+        eamps_s.push(c.eff_amps[fi])
+        edurs_s.push(c.eff_durs[fi])
+    }
     let pd = crimson.persist.PlayerData {
         dim: c.dim,
         x: c.x, y: c.y, z: c.z,
@@ -18,6 +31,10 @@ fn save_conn_playerdata(mut s: Server, c: Conn) needs { std.sys.Fs } {
         xp_level: c.xp_level, xp_total: c.xp_total, xp_progress: c.xp_progress,
         has_respawn: c.has_respawn, respawn_dim: c.respawn_dim, respawn_x: c.respawn_x, respawn_y: c.respawn_y, respawn_z: c.respawn_z,
         slots: slots,
+        ender_slots: eslots_s,
+        eff_ids: eids_s,
+        eff_amps: eamps_s,
+        eff_durs: edurs_s,
     }
     let _ = crimson.persist.save_player(s.cfg.world_dir, c.uuid_hi, c.uuid_lo, pd, s.anvil_lut, mut s.tx.cs, mut s.tx.cbuf)
 }
@@ -236,7 +253,71 @@ fn save_crimson_meta(s: Server, wdir: str) needs { std.sys.Fs } {
             for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
         }
     }
-    try { std.sys.Fs.write("$wdir/crimson_meta.tsv", buf.into_vec())? } catch { _ => () }
+    // Save GameRules + random_tick_speed
+    let rts_ln = "RTS|${s.random_tick_speed}
+"
+    for bi in 0u64..rts_ln.len() { buf.push_byte(rts_ln.byte(bi)) }
+    for ri in 0u64..s.srv_state.rules.len() {
+        let gr = s.srv_state.rules[ri]
+        let gname = std.text.from_utf8_slice(gr.name.view_of()) ?? ""
+        if gname.len() > 0u64 {
+            let ln = "G|$gname|${gr.val}
+"
+            for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
+        }
+    }
+    // Save Scoreboard Objectives, Scores, Display Slots & Teams
+    for oi in 0u64..s.srv_state.scoreboard.objectives.len() {
+        let obj = s.srv_state.scoreboard.objectives[oi]
+        let onm = std.text.from_utf8_slice(obj.name.view_of()) ?? ""
+        let ocr = std.text.from_utf8_slice(obj.criteria.view_of()) ?? "dummy"
+        if onm.len() > 0u64 {
+            let ln = "O|$onm|$ocr
+"
+            for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
+        }
+    }
+    for sci in 0u64..s.srv_state.scoreboard.scores.len() {
+        let sc = s.srv_state.scoreboard.scores[sci]
+        let hnm = std.text.from_utf8_slice(sc.holder.view_of()) ?? ""
+        let onm = std.text.from_utf8_slice(sc.objective.view_of()) ?? ""
+        if hnm.len() > 0u64 && onm.len() > 0u64 {
+            let ln = "SC|$hnm|$onm|${sc.value}
+"
+            for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
+        }
+    }
+    for dsi in 0u64..s.srv_state.scoreboard.display_slots.len() {
+        let dnm = std.text.from_utf8_slice(s.srv_state.scoreboard.display_slots[dsi].view_of()) ?? ""
+        if dnm.len() > 0u64 {
+            let ln = "D|$dsi|$dnm
+"
+            for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
+        }
+    }
+    for ti in 0u64..s.srv_state.scoreboard.teams.len() {
+        let tm = s.srv_state.scoreboard.teams[ti]
+        let tnm = std.text.from_utf8_slice(tm.name.view_of()) ?? ""
+        let tcl = std.text.from_utf8_slice(tm.color.view_of()) ?? "reset"
+        let tnv = std.text.from_utf8_slice(tm.nametag_vis.view_of()) ?? "always"
+        let tcr = std.text.from_utf8_slice(tm.collision_rule.view_of()) ?? "always"
+        let ff: i32 = if tm.friendly_fire { 1 } else { 0 }
+        let si_v: i32 = if tm.see_invis { 1 } else { 0 }
+        let mems_s = ""
+        for mi in 0u64..tm.members.len() {
+            let mn = std.text.from_utf8_slice(tm.members[mi].view_of()) ?? ""
+            if mn.len() > 0u64 {
+                let sep = if mems_s.len() > 0u64 { "," } else { "" }
+                mems_s = "$mems_s$sep$mn"
+            }
+        }
+        if tnm.len() > 0u64 {
+            let ln = "T|$tnm|$tcl|$ff|$si_v|$tnv|$tcr|$mems_s
+"
+            for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
+        }
+    }
+    try { std.sys.Fs.write_atomic("$wdir/crimson_meta.tsv", buf.view_of())? } catch { _ => () }
 }
 
 fn load_crimson_meta(mut s: Server, wdir: str) needs { std.sys.Fs } {
@@ -292,6 +373,58 @@ fn load_crimson_meta(mut s: Server, wdir: str) needs { std.sys.Fs } {
                 back_color: ps[6].clone(), back_glow: bg,
             })
             s.sign_keys.push(pk)
+        } else if ps[0] == "RTS" && ps.len() >= 2u64 {
+            let rtsv = try { std.num.parse_i64(ps[1])?.to_i32() } catch { _ => 3 }
+            if rtsv >= 0 { s.random_tick_speed = rtsv }
+        } else if ps[0] == "G" && ps.len() >= 3u64 {
+            let gv = try { std.num.parse_i64(ps[2])?.to_i32() } catch { _ => 0 }
+            for ri in 0u64..s.srv_state.rules.len() {
+                let rnm = std.text.from_utf8_slice(s.srv_state.rules[ri].name.view_of()) ?? ""
+                if rnm == ps[1] {
+                    s.srv_state.rules[ri].val = gv
+                    break
+                }
+            }
+        } else if ps[0] == "O" && ps.len() >= 3u64 {
+            let onb: Vec<u8> = []
+            for bi in 0u64..ps[1].len() { onb.push(ps[1].byte(bi)) }
+            let crb: Vec<u8> = []
+            for bi in 0u64..ps[2].len() { crb.push(ps[2].byte(bi)) }
+            s.srv_state.scoreboard.objectives.push(crimson_server_core.ScoreObjective { name: onb, criteria: crb })
+        } else if ps[0] == "SC" && ps.len() >= 4u64 {
+            let hnb: Vec<u8> = []
+            for bi in 0u64..ps[1].len() { hnb.push(ps[1].byte(bi)) }
+            let onb: Vec<u8> = []
+            for bi in 0u64..ps[2].len() { onb.push(ps[2].byte(bi)) }
+            let sv = try { std.num.parse_i64(ps[3])?.to_i32() } catch { _ => 0 }
+            crimson_server_core.sb_set_score(mut s.srv_state.scoreboard, hnb, onb, sv)
+        } else if ps[0] == "D" && ps.len() >= 3u64 {
+            let dsi = try { std.num.parse_u64(ps[1])? } catch { _ => 99u64 }
+            if dsi < s.srv_state.scoreboard.display_slots.len() {
+                let dnb: Vec<u8> = []
+                for bi in 0u64..ps[2].len() { dnb.push(ps[2].byte(bi)) }
+                s.srv_state.scoreboard.display_slots[dsi] = dnb
+            }
+        } else if ps[0] == "T" && ps.len() >= 8u64 {
+            let tnb: Vec<u8> = []; for bi in 0u64..ps[1].len() { tnb.push(ps[1].byte(bi)) }
+            let tcb: Vec<u8> = []; for bi in 0u64..ps[2].len() { tcb.push(ps[2].byte(bi)) }
+            let nvb: Vec<u8> = []; for bi in 0u64..ps[5].len() { nvb.push(ps[5].byte(bi)) }
+            let crb: Vec<u8> = []; for bi in 0u64..ps[6].len() { crb.push(ps[6].byte(bi)) }
+            let mems: Vec<Vec<u8>> = []
+            if ps[7].len() > 0u64 {
+                let mp = ps[7].split(",")
+                for mi in 0u64..mp.len() {
+                    if mp[mi].len() > 0u64 {
+                        let mb: Vec<u8> = []
+                        for bi in 0u64..mp[mi].len() { mb.push(mp[mi].byte(bi)) }
+                        mems.push(mb)
+                    }
+                }
+            }
+            s.srv_state.scoreboard.teams.push(crimson_server_core.PlayerTeam {
+                name: tnb, color: tcb, friendly_fire: ps[3] == "1", see_invis: ps[4] == "1",
+                nametag_vis: nvb, collision_rule: crb, members: mems,
+            })
         }
     }
 }
@@ -443,9 +576,32 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
         }
     }
 
-    if sv_chests.len() > 0 || sv_furnaces.len() > 0 {
-        let _ = crimson.persist.save_containers(wdir, sv_chests, sv_furnaces, mut s.tx.cs, mut s.tx.cbuf)
+    let sv_hoppers: Vec<crimson.persist.SavedHopper> = []
+    let seen_hp: Set<i64> = Set.new()
+    for i in 0u64..s.hopper_keys.len() {
+        let pk = s.hopper_keys[i]
+        if seen_hp.contains(pk) { continue }
+        let _ = seen_hp.insert(pk)
+        if s.hoppers.get_view(pk) is .Some(slots) {
+            let copy: Vec<crimson.survival.ItemStack> = Vec.with_capacity(5)
+            for k in 0u64..slots.len() { copy.push(slots[k]) }
+            let hdim = s.hopper_dims.get(pk) ?? 0
+            sv_hoppers.push(crimson.persist.SavedHopper { pos_key: pk, dim: hdim, slots: copy })
+        }
     }
+    let sv_dispensers: Vec<crimson.persist.SavedDispenser> = []
+    let seen_dp: Set<i64> = Set.new()
+    for i in 0u64..s.dispenser_keys.len() {
+        let pk = s.dispenser_keys[i]
+        if seen_dp.contains(pk) { continue }
+        let _ = seen_dp.insert(pk)
+        if s.dispensers.get_view(pk) is .Some(slots) {
+            let copy: Vec<crimson.survival.ItemStack> = Vec.with_capacity(9)
+            for k in 0u64..slots.len() { copy.push(slots[k]) }
+            sv_dispensers.push(crimson.persist.SavedDispenser { pos_key: pk, slots: copy })
+        }
+    }
+    let _ = crimson.persist.save_containers(wdir, sv_chests, sv_furnaces, sv_hoppers, sv_dispensers, mut s.tx.cs, mut s.tx.cbuf)
 
     if saved_chunks > 0 {
         log_line("[crimson] autosaved $saved_chunks dirty chunks, ${s.online_play} players")

@@ -681,6 +681,7 @@ pub struct Server {
     pub hopper_dims: Map<i64, i32>,
     pub hopper_cd: Map<i64, i32>,
     pub dispensers: Map<i64, Vec<crimson.survival.ItemStack>>,
+    pub dispenser_keys: Vec<i64>,
     pub dirty_chunk_keys: Vec<i64>,
     pub dirty_nether_keys: Vec<i64>,
     pub dirty_end_keys: Vec<i64>,
@@ -1046,6 +1047,7 @@ pub fn Server.new(
         hopper_dims: Map.new(),
         hopper_cd: Map.new(),
         dispensers: Map.new(),
+        dispenser_keys: [],
         dirty_chunk_keys: [],
         dirty_nether_keys: [],
         dirty_end_keys: [],
@@ -2568,8 +2570,8 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
         s.spawn_z = sp_z_init
     }
 
-    // Load saved chests & furnaces
-    let (saved_chests, saved_furnaces) = crimson.persist.load_containers(s.cfg.world_dir, mut s.rx_isc, mut s.rx_ibuf)
+    // Load saved chests, furnaces, hoppers & dispensers
+    let (saved_chests, saved_furnaces, saved_hoppers, saved_dispensers) = crimson.persist.load_containers(s.cfg.world_dir, mut s.rx_isc, mut s.rx_ibuf)
     for i in 0..saved_chests.len() {
         let sc = saved_chests[i]
         s.chest_keys.push(sc.pos_key)
@@ -2582,6 +2584,17 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
             input: sf.input, fuel: sf.fuel, output: sf.output,
             burn_time: sf.burn_time, burn_total: sf.burn_total, cook_time: sf.cook_time, kind: sf.kind,
         })
+    }
+    for i in 0..saved_hoppers.len() {
+        let sh = saved_hoppers[i]
+        s.hopper_keys.push(sh.pos_key)
+        s.hopper_dims.insert(sh.pos_key, sh.dim)
+        s.hoppers.insert(sh.pos_key, move sh.slots)
+    }
+    for i in 0..saved_dispensers.len() {
+        let sd = saved_dispensers[i]
+        s.dispenser_keys.push(sd.pos_key)
+        s.dispensers.insert(sd.pos_key, move sd.slots)
     }
 
     let scx = crimson.chunk.floor_div(s.spawn_x, 16)

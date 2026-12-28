@@ -34,6 +34,15 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
             for i in 0..pd.slots.len() {
                 if i < c.inv.slots.len() { c.inv.slots[i] = pd.slots[i] }
             }
+            if pd.ender_slots.len() == 27u64 {
+                let ekey_j = -(((c.uuid_hi ^ c.uuid_lo) & 0x0000_3FFF_FFFF_FFFFu64).to_i64()) - 2_000_000_000i64
+                s.chests.insert(ekey_j, move pd.ender_slots)
+            }
+            for fi in 0u64..pd.eff_ids.len() {
+                c.eff_ids.push(pd.eff_ids[fi])
+                c.eff_amps.push(if fi < pd.eff_amps.len() { pd.eff_amps[fi] } else { 0 })
+                c.eff_durs.push(if fi < pd.eff_durs.len() { pd.eff_durs[fi] } else { 0 })
+            }
         },
         .None => {
             let sp_cx = crimson.chunk.floor_div(s.spawn_x, 16)
@@ -92,6 +101,9 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
     let st_id = crimson.survival.Inventory.next_state(mut c.inv)
     crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
     sync_player_armor_attributes(mut s, mut c)
+    for fi in 0u64..c.eff_ids.len() {
+        crimson.packets.write_update_mob_effect(mut c.outbox, mut s.tx, thr, c.entity_id, c.eff_ids[fi], c.eff_amps[fi], c.eff_durs[fi], 6u8)
+    }
     crimson.packets.write_game_event_wait_chunks(mut c.outbox, mut s.tx, thr)
     crimson.packets.write_chunk_cache_center(mut c.outbox, mut s.tx, thr, c.center_cx, c.center_cz)
 
@@ -1383,6 +1395,7 @@ fn init_setblock_container(mut s: Server, dim: i32, bx: i32, by: i32, bz: i32, s
         let dp_sb: Vec<crimson.survival.ItemStack> = Vec.with_capacity(9)
         for _ in 0..9u64 { dp_sb.push(crimson.survival.ItemStack.empty()) }
         s.dispensers.insert(sb_pk, move dp_sb)
+        s.dispenser_keys.push(sb_pk)
     }
     if crimson.survival.is_furnace_block(st) {
         let fk_sb = furnace_kind_for_state(st)
@@ -1475,6 +1488,7 @@ fn apply_setblock_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, bx:
                 s.hoppers.insert(bpk, move slots_v)
             } else if is_disp {
                 s.dispensers.insert(bpk, move slots_v)
+                s.dispenser_keys.push(bpk)
             } else {
                 s.chests.insert(bpk, move slots_v)
                 s.chest_keys.push(bpk)
@@ -2227,7 +2241,25 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                                 v
                             }
                             dslots[sn.to_u64()] = nst
+                            let had_dk = false
+                            for dki in 0u64..s.dispenser_keys.len() { if s.dispenser_keys[dki] == pk { had_dk = true; break } }
+                            if !had_dk { s.dispenser_keys.push(pk) }
                             s.dispensers.insert(pk, move dslots)
+                        }
+                    } else if bst_ir >= 13493u16 && bst_ir <= 13502u16 {
+                        if sn < 5 {
+                            let existed_hp = s.hoppers.get_view(pk) is .Some(_)
+                            let hslots = s.hoppers.remove(pk) ?? {
+                                let v: Vec<crimson.survival.ItemStack> = Vec.with_capacity(5)
+                                for _ in 0..5u64 { v.push(crimson.survival.ItemStack.empty()) }
+                                v
+                            }
+                            hslots[sn.to_u64()] = nst
+                            s.hoppers.insert(pk, move hslots)
+                            if !existed_hp {
+                                s.hopper_keys.push(pk)
+                                s.hopper_dims.insert(pk, c.dim)
+                            }
                         }
                     } else {
                         let existed_ch = s.chests.get_view(pk) is .Some(_)

@@ -1958,7 +1958,7 @@ fn save_persistent_mobs(s: Server, path: str) needs { std.sys.Fs } {
         crimson.proto.push_i32_be(mut b, if m.is_baby { 1 } else { 0 })
         crimson.proto.push_i32_be(mut b, if m.is_charged { 1 } else { 0 })
     }
-    let _ = try { std.sys.Fs.write(path, b.into_vec())? } catch { _ => () }
+    let _ = try { std.sys.Fs.write_atomic(path, b.view_of())? } catch { _ => () }
 }
 
 fn load_persistent_mobs(mut s: Server, path: str) needs { std.sys.Fs } {

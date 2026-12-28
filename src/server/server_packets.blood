@@ -1134,13 +1134,14 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         sync_active_container(mut s, mut c)
                     } else if allow_interact && hand == 0 && clicked.to_u64() < s.block_meta.states.len() && (s.block_meta.states[clicked.to_u64()].block_id == 939u16 || s.block_meta.states[clicked.to_u64()].block_id == 455u16) {
                         // Barrel (939) or Ender Chest (455)
-                        let ckey = if s.block_meta.states[clicked.to_u64()].block_id == 455u16 { (c.uuid_hi ^ c.uuid_lo).to_i64() } else { pk }
-                        let title = if s.block_meta.states[clicked.to_u64()].block_id == 455u16 { "Ender Chest" } else { "Barrel" }
+                        let is_ender = s.block_meta.states[clicked.to_u64()].block_id == 455u16
+                        let ckey = if is_ender { -(((c.uuid_hi ^ c.uuid_lo) & 0x0000_3FFF_FFFF_FFFFu64).to_i64()) - 2_000_000_000i64 } else { pk }
+                        let title = if is_ender { "Ender Chest" } else { "Barrel" }
                         if s.chests.get_view(ckey) is .None {
                             let ch_slots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
                             for _ in 0..27u64 { ch_slots.push(crimson.survival.ItemStack.empty()) }
                             s.chests.insert(ckey, move ch_slots)
-                            s.chest_keys.push(ckey)
+                            if !is_ender { s.chest_keys.push(ckey) }
                         }
                         let cid = c.next_cid
                         c.next_cid = if cid >= 100 { 1 } else { cid + 1 }
@@ -1312,6 +1313,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             let dp: Vec<crimson.survival.ItemStack> = Vec.with_capacity(9)
                             for _ in 0..9u64 { dp.push(crimson.survival.ItemStack.empty()) }
                             s.dispensers.insert(pk, move dp)
+                            s.dispenser_keys.push(pk)
                         }
                         crimson.packets.write_open_screen(mut c.outbox, mut s.tx, thr, cid, crimson.packets.MENU_CRAFTER_3X3, "Crafter")
                         sync_active_container(mut s, mut c)
@@ -1515,6 +1517,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                 let dp: Vec<crimson.survival.ItemStack> = Vec.with_capacity(9)
                                 for _ in 0..9u64 { dp.push(crimson.survival.ItemStack.empty()) }
                                 s.dispensers.insert(pk, move dp)
+                                s.dispenser_keys.push(pk)
                             }
                         } else if wbid == 938u16 { wmenu = crimson.packets.MENU_LOOM; wtitle = "Loom" }
                         else if wbid == 942u16 { wmenu = crimson.packets.MENU_CARTOGRAPHY_TABLE; wtitle = "Cartography Table" }

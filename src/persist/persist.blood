@@ -40,6 +40,21 @@ pub struct PlayerData {
     pub respawn_y: i32,
     pub respawn_z: i32,
     pub slots: Vec<crimson.survival.ItemStack>,
+    pub ender_slots: Vec<crimson.survival.ItemStack>,
+    pub eff_ids: Vec<i32>,
+    pub eff_amps: Vec<i32>,
+    pub eff_durs: Vec<i32>,
+}
+
+pub struct SavedHopper {
+    pub pos_key: i64,
+    pub dim: i32,
+    pub slots: Vec<crimson.survival.ItemStack>,
+}
+
+pub struct SavedDispenser {
+    pub pos_key: i64,
+    pub slots: Vec<crimson.survival.ItemStack>,
 }
 
 pub fn ensure_world_dirs(world_dir: str) needs { std.sys.Fs } {
@@ -718,7 +733,57 @@ pub fn save_player(
             crimson.nbt.end_compound(mut b)
         }
     }
-    crimson.nbt.begin_list(mut b, "EnderItems", crimson.nbt.TAG_END, 0)
+    // Official MC 26.4.1 equipment compound (head, chest, legs, feet, offhand)
+    let has_eq = (p.slots.len() > 45u64) && (!p.slots[5].is_empty() || !p.slots[6].is_empty() || !p.slots[7].is_empty() || !p.slots[8].is_empty() || !p.slots[45].is_empty())
+    if has_eq {
+        crimson.nbt.begin_compound(mut b, "equipment")
+        let eq_idx: [u64; 5] = [5u64, 6u64, 7u64, 8u64, 45u64]
+        let eq_nm: [str; 5] = ["head", "chest", "legs", "feet", "offhand"]
+        for ei in 0..5u64 {
+            let est = p.slots[eq_idx[ei]]
+            if !est.is_empty() {
+                crimson.nbt.begin_compound(mut b, eq_nm[ei])
+                crimson.nbt.put_string(mut b, "id", lut.item_name(est.item_id))
+                crimson.nbt.put_int(mut b, "count", est.count.to_i32())
+                write_item_components_nbt(mut b, est)
+                crimson.nbt.end_compound(mut b)
+            }
+        }
+        crimson.nbt.end_compound(mut b)
+    }
+    // Official MC 26.4.1 EnderItems (27-slot player Ender Chest)
+    let ne_ec: i32 = 0
+    for ei in 0u64..p.ender_slots.len() {
+        if !p.ender_slots[ei].is_empty() { ne_ec += 1 }
+    }
+    if ne_ec > 0 {
+        crimson.nbt.begin_list(mut b, "EnderItems", crimson.nbt.TAG_COMPOUND, ne_ec)
+        for ei in 0u64..p.ender_slots.len() {
+            let est = p.ender_slots[ei]
+            if !est.is_empty() {
+                crimson.nbt.put_byte(mut b, "Slot", ei.to_i8())
+                crimson.nbt.put_string(mut b, "id", lut.item_name(est.item_id))
+                crimson.nbt.put_int(mut b, "count", est.count.to_i32())
+                write_item_components_nbt(mut b, est)
+                crimson.nbt.end_compound(mut b)
+            }
+        }
+    } else {
+        crimson.nbt.begin_list(mut b, "EnderItems", crimson.nbt.TAG_END, 0)
+    }
+    // Active status effects
+    let ne_ef = p.eff_ids.len().to_i32()
+    if ne_ef > 0 {
+        crimson.nbt.begin_list(mut b, "active_effects", crimson.nbt.TAG_COMPOUND, ne_ef)
+        for fi in 0u64..p.eff_ids.len() {
+            crimson.nbt.put_int(mut b, "id_num", p.eff_ids[fi])
+            let amp_v = if fi < p.eff_amps.len() { p.eff_amps[fi] } else { 0 }
+            let dur_v = if fi < p.eff_durs.len() { p.eff_durs[fi] } else { 0 }
+            crimson.nbt.put_int(mut b, "amplifier", amp_v)
+            crimson.nbt.put_int(mut b, "duration", dur_v)
+            crimson.nbt.end_compound(mut b)
+        }
+    }
     crimson.nbt.end_compound(mut b)
     let uh = uuid_hyphenated(uuid_hi, uuid_lo)
     write_zlib_file("$world_dir/players/data/$uh.dat", b, mut cs, mut cbuf)
@@ -2181,6 +2246,10 @@ pub fn load_player(
             respawn_y: 80,
             respawn_z: 0,
             slots: slots,
+            ender_slots: [],
+            eff_ids: [],
+            eff_amps: [],
+            eff_durs: [],
         }
         loop {
             let (tag, name) = crimson.nbt.read_entry_header(ibuf, mut r)?
@@ -2304,6 +2373,99 @@ pub fn load_player(
                                 crimson.survival.ItemStack.unpack_enchs(mut meta_st, secnt, sepk)
                             }
                             pd.slots[dst_sl.to_u64()] = meta_st
+                        }
+                    }
+                } else if len > 0 {
+                    for _ in 0..len.to_u64() { crimson.nbt.skip_payload(ibuf, mut r, et)? }
+                }
+            } else if name == "equipment" && tag == crimson.nbt.TAG_COMPOUND {
+                loop {
+                    let (teq, neq) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                    if teq == crimson.nbt.TAG_END { break }
+                    if teq == crimson.nbt.TAG_COMPOUND {
+                        let dst_eq: i32 = if neq == "head" { 5 } else if neq == "chest" { 6 } else if neq == "legs" { 7 } else if neq == "feet" { 8 } else if neq == "offhand" { 45 } else { -1 }
+                        let iid_e: i32 = 0
+                        let cnt_e: u8 = 0u8
+                        let est_e = crimson.survival.ItemStack.empty()
+                        loop {
+                            let (t3, n3) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t3 == crimson.nbt.TAG_END { break }
+                            if n3 == "id" && t3 == crimson.nbt.TAG_STRING {
+                                iid_e = lut.item_id(crimson.nbt.read_nbt_str(ibuf, mut r)?)
+                            } else if n3 == "count" && t3 == crimson.nbt.TAG_INT {
+                                let ci = crimson.proto.read_i32_be(ibuf, mut r)?
+                                cnt_e = if ci > 0 && ci <= 99 { ci.to_u8() } else if ci > 99 { 99u8 } else { 0u8 }
+                            } else if n3 == "components" && t3 == crimson.nbt.TAG_COMPOUND {
+                                read_item_components_nbt(ibuf, mut r, mut est_e)?
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t3)?
+                            }
+                        }
+                        if dst_eq >= 0 && dst_eq.to_u64() < pd.slots.len() && iid_e > 0 && cnt_e > 0u8 {
+                            est_e.item_id = iid_e
+                            est_e.count = cnt_e
+                            if iid_e == 1420 { est_e.is_stored_ench = true }
+                            pd.slots[dst_eq.to_u64()] = est_e
+                        }
+                    } else {
+                        crimson.nbt.skip_payload(ibuf, mut r, teq)?
+                    }
+                }
+            } else if name == "EnderItems" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && len > 0 {
+                    if pd.ender_slots.len() == 0u64 {
+                        for _ in 0..27u64 { pd.ender_slots.push(crimson.survival.ItemStack.empty()) }
+                    }
+                    for _ in 0..len.to_u64() {
+                        let sl: i32 = -1
+                        let iid: i32 = 0
+                        let cnt: u8 = 0u8
+                        let est_ec = crimson.survival.ItemStack.empty()
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "Slot" && t2 == crimson.nbt.TAG_BYTE { sl = crimson.proto.read_u8(ibuf, mut r)?.to_i32() }
+                            else if n2 == "id" && t2 == crimson.nbt.TAG_STRING { iid = lut.item_id(crimson.nbt.read_nbt_str(ibuf, mut r)?) }
+                            else if n2 == "count" && t2 == crimson.nbt.TAG_INT {
+                                let ci = crimson.proto.read_i32_be(ibuf, mut r)?
+                                cnt = if ci > 0 && ci <= 99 { ci.to_u8() } else if ci > 99 { 99u8 } else { 0u8 }
+                            } else if n2 == "components" && t2 == crimson.nbt.TAG_COMPOUND {
+                                read_item_components_nbt(ibuf, mut r, mut est_ec)?
+                            } else {
+                                crimson.nbt.skip_payload(ibuf, mut r, t2)?
+                            }
+                        }
+                        if sl >= 0 && sl < 27 && iid > 0 && cnt > 0u8 {
+                            est_ec.item_id = iid
+                            est_ec.count = cnt
+                            if iid == 1420 { est_ec.is_stored_ench = true }
+                            pd.ender_slots[sl.to_u64()] = est_ec
+                        }
+                    }
+                } else if len > 0 {
+                    for _ in 0..len.to_u64() { crimson.nbt.skip_payload(ibuf, mut r, et)? }
+                }
+            } else if name == "active_effects" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && len > 0 {
+                    for _ in 0..len.to_u64() {
+                        let eid_e: i32 = -1
+                        let amp_e: i32 = 0
+                        let dur_e: i32 = 0
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "id_num" && t2 == crimson.nbt.TAG_INT { eid_e = crimson.proto.read_i32_be(ibuf, mut r)? }
+                            else if n2 == "amplifier" && t2 == crimson.nbt.TAG_INT { amp_e = crimson.proto.read_i32_be(ibuf, mut r)? }
+                            else if n2 == "amplifier" && t2 == crimson.nbt.TAG_BYTE { amp_e = crimson.proto.read_u8(ibuf, mut r)?.to_i32() }
+                            else if n2 == "duration" && t2 == crimson.nbt.TAG_INT { dur_e = crimson.proto.read_i32_be(ibuf, mut r)? }
+                            else { crimson.nbt.skip_payload(ibuf, mut r, t2)? }
+                        }
+                        if eid_e >= 0 && dur_e != 0 {
+                            pd.eff_ids.push(eid_e)
+                            pd.eff_amps.push(amp_e)
+                            pd.eff_durs.push(dur_e)
                         }
                     }
                 } else if len > 0 {
@@ -3092,6 +3254,8 @@ pub fn save_containers(
     world_dir: str,
     chests: Vec<SavedChest>,
     furnaces: Vec<SavedFurnace>,
+    hoppers: Vec<SavedHopper>,
+    dispensers: Vec<SavedDispenser>,
     mut cs: std.compress.deflate.CompressScratch,
     mut cbuf: Vec<u8>,
 ) -> bool needs { std.sys.Fs } {
@@ -3112,6 +3276,7 @@ pub fn save_containers(
                 crimson.nbt.put_byte(mut b, "Slot", s.to_i8())
                 crimson.nbt.put_int(mut b, "ItemId", it.item_id)
                 crimson.nbt.put_byte(mut b, "Count", it.count.to_i8())
+                write_item_components_nbt(mut b, it)
                 crimson.nbt.end_compound(mut b)
             }
         }
@@ -3133,6 +3298,49 @@ pub fn save_containers(
         crimson.nbt.put_byte(mut b, "Kind", f.kind.to_i8())
         crimson.nbt.end_compound(mut b)
     }
+    crimson.nbt.begin_list(mut b, "Hoppers", crimson.nbt.TAG_COMPOUND, hoppers.len().to_i32())
+    for hi in 0..hoppers.len() {
+        let hp = hoppers[hi]
+        crimson.nbt.put_long(mut b, "Pos", hp.pos_key)
+        crimson.nbt.put_int(mut b, "Dim", hp.dim)
+        let ne: i32 = 0
+        for s in 0..hp.slots.len() {
+            if !hp.slots[s].is_empty() { ne += 1 }
+        }
+        crimson.nbt.begin_list(mut b, "Items", crimson.nbt.TAG_COMPOUND, ne)
+        for s in 0..hp.slots.len() {
+            let it = hp.slots[s]
+            if !it.is_empty() {
+                crimson.nbt.put_byte(mut b, "Slot", s.to_i8())
+                crimson.nbt.put_int(mut b, "ItemId", it.item_id)
+                crimson.nbt.put_byte(mut b, "Count", it.count.to_i8())
+                write_item_components_nbt(mut b, it)
+                crimson.nbt.end_compound(mut b)
+            }
+        }
+        crimson.nbt.end_compound(mut b)
+    }
+    crimson.nbt.begin_list(mut b, "Dispensers", crimson.nbt.TAG_COMPOUND, dispensers.len().to_i32())
+    for di in 0..dispensers.len() {
+        let dp = dispensers[di]
+        crimson.nbt.put_long(mut b, "Pos", dp.pos_key)
+        let ne: i32 = 0
+        for s in 0..dp.slots.len() {
+            if !dp.slots[s].is_empty() { ne += 1 }
+        }
+        crimson.nbt.begin_list(mut b, "Items", crimson.nbt.TAG_COMPOUND, ne)
+        for s in 0..dp.slots.len() {
+            let it = dp.slots[s]
+            if !it.is_empty() {
+                crimson.nbt.put_byte(mut b, "Slot", s.to_i8())
+                crimson.nbt.put_int(mut b, "ItemId", it.item_id)
+                crimson.nbt.put_byte(mut b, "Count", it.count.to_i8())
+                write_item_components_nbt(mut b, it)
+                crimson.nbt.end_compound(mut b)
+            }
+        }
+        crimson.nbt.end_compound(mut b)
+    }
     crimson.nbt.end_compound(mut b)
     write_zlib_file("$world_dir/containers/blocks.dat", b, mut cs, mut cbuf)
 }
@@ -3141,15 +3349,17 @@ pub fn load_containers(
     world_dir: str,
     mut isc: std.compress.deflate.InflateScratch,
     mut ibuf: Vec<u8>,
-) -> (Vec<SavedChest>, Vec<SavedFurnace>) needs { std.sys.Fs } {
+) -> (Vec<SavedChest>, Vec<SavedFurnace>, Vec<SavedHopper>, Vec<SavedDispenser>) needs { std.sys.Fs } {
     let chests: Vec<SavedChest> = []
     let furnaces: Vec<SavedFurnace> = []
+    let hoppers: Vec<SavedHopper> = []
+    let dispensers: Vec<SavedDispenser> = []
     if !read_zlib_file("$world_dir/containers/blocks.dat", mut isc, mut ibuf) {
-        return (chests, furnaces)
+        return (chests, furnaces, hoppers, dispensers)
     }
     try {
         let r = crimson.proto.Reader.new()
-        if !crimson.nbt.read_root_compound(ibuf, mut r)? { return (chests, furnaces) }
+        if !crimson.nbt.read_root_compound(ibuf, mut r)? { return (chests, furnaces, hoppers, dispensers) }
         loop {
             let (tag, name) = crimson.nbt.read_entry_header(ibuf, mut r)?
             if tag == crimson.nbt.TAG_END { break }
@@ -3172,16 +3382,21 @@ pub fn load_containers(
                                         let sl = -1
                                         let iid = 0
                                         let cnt = 0u8
+                                        let mst = crimson.survival.ItemStack.empty()
                                         loop {
                                             let (t4, n4) = crimson.nbt.read_entry_header(ibuf, mut r)?
                                             if t4 == crimson.nbt.TAG_END { break }
                                             if n4 == "Slot" && t4 == crimson.nbt.TAG_BYTE { sl = crimson.proto.read_u8(ibuf, mut r)?.to_i32() }
                                             else if n4 == "ItemId" && t4 == crimson.nbt.TAG_INT { iid = crimson.proto.read_i32_be(ibuf, mut r)? }
                                             else if n4 == "Count" && t4 == crimson.nbt.TAG_BYTE { cnt = crimson.proto.read_u8(ibuf, mut r)? }
+                                            else if n4 == "components" && t4 == crimson.nbt.TAG_COMPOUND { read_item_components_nbt(ibuf, mut r, mut mst)? }
                                             else { crimson.nbt.skip_payload(ibuf, mut r, t4)? }
                                         }
                                         if sl >= 0 && sl < 27 && iid > 0 && cnt > 0u8 {
-                                            slots[sl.to_u64()] = crimson.survival.ItemStack.of(iid, cnt)
+                                            mst.item_id = iid
+                                            mst.count = cnt
+                                            if iid == 1420 { mst.is_stored_ench = true }
+                                            slots[sl.to_u64()] = mst
                                         }
                                     }
                                 }
@@ -3225,6 +3440,84 @@ pub fn load_containers(
                         furnaces.push(move f)
                     }
                 }
+            } else if name == "Hoppers" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && len > 0 {
+                    for _ in 0..len.to_u64() {
+                        let pk = 0i64
+                        let dim_h = 0
+                        let slots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(5)
+                        for _ in 0..5u64 { slots.push(crimson.survival.ItemStack.empty()) }
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "Pos" && t2 == crimson.nbt.TAG_LONG { pk = crimson.proto.read_i64_be(ibuf, mut r)? }
+                            else if n2 == "Dim" && t2 == crimson.nbt.TAG_INT { dim_h = crimson.proto.read_i32_be(ibuf, mut r)? }
+                            else if n2 == "Items" && t2 == crimson.nbt.TAG_LIST {
+                                let (e3, l3) = crimson.nbt.read_list_header(ibuf, mut r)?
+                                if e3 == crimson.nbt.TAG_COMPOUND && l3 > 0 {
+                                    for _ in 0..l3.to_u64() {
+                                        let sl = -1; let iid = 0; let cnt = 0u8
+                                        let mst = crimson.survival.ItemStack.empty()
+                                        loop {
+                                            let (t4, n4) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                                            if t4 == crimson.nbt.TAG_END { break }
+                                            if n4 == "Slot" && t4 == crimson.nbt.TAG_BYTE { sl = crimson.proto.read_u8(ibuf, mut r)?.to_i32() }
+                                            else if n4 == "ItemId" && t4 == crimson.nbt.TAG_INT { iid = crimson.proto.read_i32_be(ibuf, mut r)? }
+                                            else if n4 == "Count" && t4 == crimson.nbt.TAG_BYTE { cnt = crimson.proto.read_u8(ibuf, mut r)? }
+                                            else if n4 == "components" && t4 == crimson.nbt.TAG_COMPOUND { read_item_components_nbt(ibuf, mut r, mut mst)? }
+                                            else { crimson.nbt.skip_payload(ibuf, mut r, t4)? }
+                                        }
+                                        if sl >= 0 && sl < 5 && iid > 0 && cnt > 0u8 {
+                                            mst.item_id = iid; mst.count = cnt
+                                            if iid == 1420 { mst.is_stored_ench = true }
+                                            slots[sl.to_u64()] = mst
+                                        }
+                                    }
+                                }
+                            } else { crimson.nbt.skip_payload(ibuf, mut r, t2)? }
+                        }
+                        hoppers.push(SavedHopper { pos_key: pk, dim: dim_h, slots: slots })
+                    }
+                }
+            } else if name == "Dispensers" && tag == crimson.nbt.TAG_LIST {
+                let (et, len) = crimson.nbt.read_list_header(ibuf, mut r)?
+                if et == crimson.nbt.TAG_COMPOUND && len > 0 {
+                    for _ in 0..len.to_u64() {
+                        let pk = 0i64
+                        let slots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(9)
+                        for _ in 0..9u64 { slots.push(crimson.survival.ItemStack.empty()) }
+                        loop {
+                            let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                            if t2 == crimson.nbt.TAG_END { break }
+                            if n2 == "Pos" && t2 == crimson.nbt.TAG_LONG { pk = crimson.proto.read_i64_be(ibuf, mut r)? }
+                            else if n2 == "Items" && t2 == crimson.nbt.TAG_LIST {
+                                let (e3, l3) = crimson.nbt.read_list_header(ibuf, mut r)?
+                                if e3 == crimson.nbt.TAG_COMPOUND && l3 > 0 {
+                                    for _ in 0..l3.to_u64() {
+                                        let sl = -1; let iid = 0; let cnt = 0u8
+                                        let mst = crimson.survival.ItemStack.empty()
+                                        loop {
+                                            let (t4, n4) = crimson.nbt.read_entry_header(ibuf, mut r)?
+                                            if t4 == crimson.nbt.TAG_END { break }
+                                            if n4 == "Slot" && t4 == crimson.nbt.TAG_BYTE { sl = crimson.proto.read_u8(ibuf, mut r)?.to_i32() }
+                                            else if n4 == "ItemId" && t4 == crimson.nbt.TAG_INT { iid = crimson.proto.read_i32_be(ibuf, mut r)? }
+                                            else if n4 == "Count" && t4 == crimson.nbt.TAG_BYTE { cnt = crimson.proto.read_u8(ibuf, mut r)? }
+                                            else if n4 == "components" && t4 == crimson.nbt.TAG_COMPOUND { read_item_components_nbt(ibuf, mut r, mut mst)? }
+                                            else { crimson.nbt.skip_payload(ibuf, mut r, t4)? }
+                                        }
+                                        if sl >= 0 && sl < 9 && iid > 0 && cnt > 0u8 {
+                                            mst.item_id = iid; mst.count = cnt
+                                            if iid == 1420 { mst.is_stored_ench = true }
+                                            slots[sl.to_u64()] = mst
+                                        }
+                                    }
+                                }
+                            } else { crimson.nbt.skip_payload(ibuf, mut r, t2)? }
+                        }
+                        dispensers.push(SavedDispenser { pos_key: pk, slots: slots })
+                    }
+                }
             } else {
                 crimson.nbt.skip_payload(ibuf, mut r, tag)?
             }
@@ -3232,7 +3525,7 @@ pub fn load_containers(
     } catch {
         _ => (),
     }
-    (chests, furnaces)
+    (chests, furnaces, hoppers, dispensers)
 }
 
 test "persistence roundtrip MC 26.4.1 Vanilla Anvil level player and mca" {
@@ -3268,6 +3561,11 @@ test "persistence roundtrip MC 26.4.1 Vanilla Anvil level player and mca" {
     for _ in 0..46u64 { slots.push(crimson.survival.ItemStack.empty()) }
     slots[36] = crimson.survival.ItemStack.of(crimson.survival.ITEM_DIRT, 17u8)
     slots[9] = crimson.survival.ItemStack.of(crimson.survival.ITEM_OAK_PLANKS, 64u8)
+    slots[5] = crimson.survival.ItemStack.of(1126, 1u8) // diamond_helmet
+    slots[45] = crimson.survival.ItemStack.of(1474, 1u8) // shield
+    let eslots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+    for _ in 0..27u64 { eslots.push(crimson.survival.ItemStack.empty()) }
+    eslots[0] = crimson.survival.ItemStack.of(1035, 12u8) // diamonds in ender chest
     let pd = PlayerData {
         dim: 0,
         x: 42.25, y: 71.5, z: -19.75,
@@ -3277,6 +3575,10 @@ test "persistence roundtrip MC 26.4.1 Vanilla Anvil level player and mca" {
         xp_level: 14, xp_total: 320, xp_progress: 0.5f32,
         has_respawn: true, respawn_dim: 0, respawn_x: 100, respawn_y: 65, respawn_z: -50,
         slots: slots,
+        ender_slots: eslots,
+        eff_ids: [0],
+        eff_amps: [1],
+        eff_durs: [400],
     }
     assert save_player(dir, 0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64, pd, lut, mut cs, mut cbuf)
     let loaded_pd = load_player(dir, 0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64, lut, mut isc, mut ibuf)
@@ -3295,6 +3597,15 @@ test "persistence roundtrip MC 26.4.1 Vanilla Anvil level player and mca" {
         assert p2.slots[36].count == 17u8
         assert p2.slots[9].item_id == crimson.survival.ITEM_OAK_PLANKS
         assert p2.slots[9].count == 64u8
+        assert p2.slots[5].item_id == 1126
+        assert p2.slots[45].item_id == 1474
+        assert p2.ender_slots.len() == 27u64
+        assert p2.ender_slots[0].item_id == 1035
+        assert p2.ender_slots[0].count == 12u8
+        assert p2.eff_ids.len() == 1u64
+        assert p2.eff_ids[0] == 0
+        assert p2.eff_amps[0] == 1
+        assert p2.eff_durs[0] == 400
     }
 
     // Native MC 26.4.1 Paletted Anvil .mca chunk roundtrip (default + property states!)
