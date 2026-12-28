@@ -2458,11 +2458,34 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     }
                 } catch { _ => () }
             } else if pid == 52 {
-                // SelectTrade (Villager Merchant)
+                // SelectTrade (Villager Merchant): exact Vanilla tryMoveItems auto-fill!
                 try {
                     let tidx = crimson.proto.read_varint(payload, mut r)?
                     c.trade_idx = tidx
                     if c.open_menu_type == crimson.packets.MENU_MERCHANT {
+                        // Return any existing items in trade input slots 0..1 back to player inventory first
+                        for wi_m in 0..2u64 {
+                            if !c.work_slots[wi_m].is_empty() {
+                                let rem_m = inv_add_stack(s, mut c.inv, c.work_slots[wi_m])
+                                c.work_slots[wi_m] = if rem_m > 0u8 { crimson.survival.ItemStack.with_count(c.work_slots[wi_m], rem_m) } else { crimson.survival.ItemStack.empty() }
+                            }
+                        }
+                        // Pull matching payment item from player inventory (slots 9..45) into trade slot 0
+                        let want_id: i32 = if tidx == 0 { 1089 } else if tidx >= 1 && tidx <= 6 { 1036 } else { 0 }
+                        if want_id > 0 && c.work_slots[0].is_empty() {
+                            let cap_m = item_max_stack(s, want_id)
+                            let cur_cnt: u8 = 0u8
+                            for k_m in 9..45u64 {
+                                if cur_cnt >= cap_m { break }
+                                let sl_m = c.inv.slots[k_m]
+                                if !sl_m.is_empty() && sl_m.item_id == want_id {
+                                    let take = if sl_m.count < cap_m - cur_cnt { sl_m.count } else { cap_m - cur_cnt }
+                                    c.inv.slots[k_m] = if sl_m.count > take { crimson.survival.ItemStack.with_count(sl_m, sl_m.count - take) } else { crimson.survival.ItemStack.empty() }
+                                    cur_cnt = cur_cnt + take
+                                    c.work_slots[0] = crimson.survival.ItemStack.with_count(sl_m, cur_cnt)
+                                }
+                            }
+                        }
                         recompute_workstation(mut s, mut c)
                         sync_active_container(mut s, mut c)
                     }

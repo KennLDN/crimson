@@ -207,9 +207,30 @@ pub fn noteblock_tune_next(st: u16, lut: crimson.anvil_lut.AnvilLut) -> (u16, i3
 
 pub fn jukebox_comparator_signal(disc_item_id: i32) -> i32 {
     if disc_item_id <= 0 { return 0 }
-    // Map music disc item IDs to Vanilla 1..15 comparator power
-    let s = ((disc_item_id - 1480) % 15) + 1
-    if s < 1 { 1 } else if s > 15 { 15 } else { s }
+    if disc_item_id == 1485 { return 1 }       // music_disc_13
+    if disc_item_id == 1486 { return 2 }       // music_disc_cat
+    if disc_item_id == 1487 { return 3 }       // music_disc_blocks
+    if disc_item_id == 1489 { return 4 }       // music_disc_chirp
+    if disc_item_id == 1492 { return 5 }       // music_disc_far
+    if disc_item_id == 1495 { return 6 }       // music_disc_mall
+    if disc_item_id == 1496 { return 7 }       // music_disc_mellohi
+    if disc_item_id == 1497 { return 8 }       // music_disc_stal
+    if disc_item_id == 1498 { return 9 }       // music_disc_strad
+    if disc_item_id == 1494 { return 9 }       // music_disc_lava_chicken
+    if disc_item_id == 1499 { return 10 }      // music_disc_ward
+    if disc_item_id == 1507 { return 10 }      // music_disc_tears
+    if disc_item_id == 1500 { return 11 }      // music_disc_11
+    if disc_item_id == 1491 { return 11 }      // music_disc_creator_music_box
+    if disc_item_id == 1501 { return 12 }      // music_disc_wait
+    if disc_item_id == 1490 { return 12 }      // music_disc_creator
+    if disc_item_id == 1505 { return 13 }      // music_disc_pigstep
+    if disc_item_id == 1506 { return 13 }      // music_disc_precipice
+    if disc_item_id == 1502 { return 14 }      // music_disc_otherside
+    if disc_item_id == 1503 { return 14 }      // music_disc_relic
+    if disc_item_id == 1504 { return 15 }      // music_disc_5
+    if disc_item_id == 1488 { return 10 }      // music_disc_bounce
+    if disc_item_id == 1493 { return 15 }      // music_disc_flurry
+    1
 }
 
 

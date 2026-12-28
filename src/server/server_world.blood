@@ -3792,15 +3792,26 @@ fn try_wave9_block_interact(
         return true
     }
     if clicked >= 25063u16 && clicked <= 25126u16
-        && held_click.item_id == 1028
+        && (held_click.item_id == 1028 || held_click.item_id == 1394)
         && ((clicked - 25063u16) % 8u16) >= 4u16 {
         let lit_cf = clicked - 4u16
         let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, lit_cf)
         s.bcast.clear()
         crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, lit_cf)
+        if held_click.item_id == 1394 {
+            crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:item.firecharge.use", 4, bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5, 1.0f32, 1.0f32, s.tick_count)
+        }
         c.outbox.push_bytes(s.bcast.view_of())
         broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
-        apply_item_durability(mut s, mut c, hidx_click, 1)
+        if held_click.item_id == 1394 {
+            if c.gamemode == 0 && held_click.count > 0u8 {
+                c.inv.slots[hidx_click] = if held_click.count > 1u8 { crimson.survival.ItemStack.with_count(held_click, held_click.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                let st_cf = crimson.survival.Inventory.next_state(mut c.inv)
+                crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_cf, hidx_click.to_i16(), c.inv.slots[hidx_click])
+            }
+        } else {
+            apply_item_durability(mut s, mut c, hidx_click, 1)
+        }
         return true
     }
     false
@@ -4835,6 +4846,7 @@ fn handle_lectern_interact(mut s: Server, mut poll: std.sys.Poller, mut c: Conn,
             let st_id = crimson.survival.Inventory.next_state(mut c.inv)
             crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx_click.to_i16(), c.inv.slots[hidx_click])
         }
+        on_block_changed(mut s, c.dim, bx, by, bz)
     } else if !lec_no_book {
         let cid = c.next_cid
         c.next_cid = if cid >= 100 { 1 } else { cid + 1 }

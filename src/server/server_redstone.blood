@@ -1149,7 +1149,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                     w = crimson_gameplay.redstone.set_container_analog_silent(w, lpos, sig)
                 }
                 let lst_cmp = crimson_gameplay.redstone.get_state(w, lpos)
-                if sig == 0 && lst_cmp >= 34970u16 && lst_cmp <= 35001u16 && ((lst_cmp - 34970u16) & 3u16) < 2u16 {
+                if sig == 0 && lst_cmp >= 24970u16 && lst_cmp <= 24985u16 && ((lst_cmp - 24970u16) & 3u16) < 2u16 {
                     w = crimson_gameplay.redstone.set_container_analog_silent(w, lpos, 15i32)
                 }
                 if lst_cmp >= 13443u16 && lst_cmp <= 13458u16 && s.block_meta.get_prop(lst_cmp, crimson_gameplay.block_meta.PNAME_POWERED) == 0i32 {
