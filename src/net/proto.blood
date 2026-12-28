@@ -120,6 +120,24 @@ pub fn pack_block_pos(x: i32, y: i32, z: i32) -> i64 {
     (lx | lz | ly).to_i64()
 }
 
+/// Dimension-tagged packed block position for server block-entity maps.
+/// Overworld (dim=0, y in [-64..319]) is bit-identical to `pack_block_pos` (bits 10..11 are 00 or 11).
+/// Nether (dim=3 or -1, y in [0..255]) uses bits 10..11 = 01 (0x400).
+/// End (dim=2 or 1, y in [0..255]) uses bits 10..11 = 10 (0x800).
+@overflow(wrap)
+pub fn pack_dim_block_pos(dim: i32, x: i32, y: i32, z: i32) -> i64 {
+    let lx: u64 = (x.to_i64().to_u64() & 0x3FF_FFFFu64) << 38u64
+    let lz: u64 = (z.to_i64().to_u64() & 0x3FF_FFFFu64) << 12u64
+    let ly: u64 = if dim == 3 || dim == -1 {
+        (y.to_i64().to_u64() & 0x3FFu64) | 0x400u64
+    } else if dim == 2 || dim == 1 {
+        (y.to_i64().to_u64() & 0x3FFu64) | 0x800u64
+    } else {
+        y.to_i64().to_u64() & 0xFFFu64
+    }
+    (lx | lz | ly).to_i64()
+}
+
 pub fn push_block_pos(mut out: std.bytes.Bytes, x: i32, y: i32, z: i32) {
     push_i64_be(mut out, pack_block_pos(x, y, z))
 }
@@ -412,6 +430,22 @@ pub fn unpack_block_pos(packed: i64) -> (i32, i32, i32) {
     (x, y, z)
 }
 
+@overflow(wrap)
+pub fn unpack_dim_block_pos(packed: i64) -> (i32, i32, i32, i32) {
+    let x = (packed >> 38i64).to_i32()
+    let z = ((packed << 26i64) >> 38i64).to_i32()
+    let ry = (packed & 0xFFFi64).to_i32()
+    let top2 = ry & 0xC00
+    if top2 == 0x400 {
+        (3, x, ry & 0x3FF, z)
+    } else if top2 == 0x800 {
+        (2, x, ry & 0x3FF, z)
+    } else {
+        let y = ((packed << 52i64) >> 52i64).to_i32()
+        (0, x, y, z)
+    }
+}
+
 pub fn read_block_pos(data: [u8], mut r: Reader) -> (i32, i32, i32) fails { DecodeErr } {
     unpack_block_pos(read_i64_be(data, mut r)?)
 }
@@ -479,4 +513,24 @@ test "block pos pack/unpack negative coords" {
     assert x == -17
     assert y == -64
     assert z == 42
+}
+
+test "pack_dim_block_pos roundtrip" {
+    let k_ow = pack_dim_block_pos(0, -17, -64, -33)
+    assert k_ow == pack_block_pos(-17, -64, -33)
+    let (d0, x0, y0, z0) = unpack_dim_block_pos(k_ow)
+    assert d0 == 0 && x0 == -17 && y0 == -64 && z0 == -33
+
+    let k_ow2 = pack_dim_block_pos(0, 10, 64, 10)
+    let k_ne = pack_dim_block_pos(3, 10, 64, 10)
+    let k_en = pack_dim_block_pos(2, 10, 64, 10)
+    assert k_ow2 != k_ne && k_ow2 != k_en && k_ne != k_en
+    let (dn, xn, yn, zn) = unpack_dim_block_pos(k_ne)
+    assert dn == 3 && xn == 10 && yn == 64 && zn == 10
+    let (de, xe, ye, ze) = unpack_dim_block_pos(k_en)
+    assert de == 2 && xe == 10 && ye == 64 && ze == 10
+
+    let k_ow_hi = pack_dim_block_pos(0, -1, 319, -1)
+    let (dh, xh, yh, zh) = unpack_dim_block_pos(k_ow_hi)
+    assert dh == 0 && xh == -1 && yh == 319 && zh == -1
 }

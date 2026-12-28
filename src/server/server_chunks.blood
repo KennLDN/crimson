@@ -913,7 +913,8 @@ fn send_signs_for_chunk_keys(mut s: Server, mut c: Conn, keys: Vec<i64>) {
     let thr = c.compression_threshold
     for sgi in 0u64..s.sign_keys.len() {
         let spk = s.sign_keys[sgi]
-        let (sgx, sgy, sgz) = crimson.proto.unpack_block_pos(spk)
+        let (sdim, sgx, sgy, sgz) = crimson.proto.unpack_dim_block_pos(spk)
+        if sdim != c.dim { continue }
         let ck = crimson.chunk.chunk_key(crimson.chunk.floor_div(sgx, 16), crimson.chunk.floor_div(sgz, 16))
         let matched = false
         for ki in 0u64..keys.len() {
@@ -1445,6 +1446,8 @@ fn evict_far_ow_chunks(mut s: Server) needs { std.sys.Fs } {
         for k in s.panda_genes.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
         for k in s.fox_brains.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
         for k in s.mob_leashes.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.mob_has_helmet.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
+        for k in s.mob_air.keys_view() { if !live_eids.contains(k) && !dead_set.contains(k) { dead_set.insert(k); dead_p.push(k) } }
         for i in 0u64..dead_p.len() {
             let ek = dead_p[i]
             let _ = s.mob_paths.remove(ek)
@@ -1471,6 +1474,8 @@ fn evict_far_ow_chunks(mut s: Server) needs { std.sys.Fs } {
             let _ = s.mob_no_gravity.remove(ek)
             let _ = s.mob_invuln.remove(ek)
             let _ = s.mob_ai_states.remove(ek)
+            let _ = s.mob_has_helmet.remove(ek)
+            let _ = s.mob_air.remove(ek)
         }
     }
     // Also evict Nether/End chunks when far & idle!

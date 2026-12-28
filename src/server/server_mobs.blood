@@ -745,6 +745,19 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                             dim: p.dim, x: tbx, y: tby, z: tbz, reset_tick: s.tick_count + 20i64, orig_state: 25938u16,
                         })
                     }
+                } else if p.flame && (tst == 3833u16 || tst == 3834u16) {
+                    // Flaming arrow ignites TNT!
+                    set_block_world_bcast(mut s, mut poll, p.dim, tbx, tby, tbz, crimson.blocks.AIR)
+                    ignite_tnt_world(mut s, mut poll, p.dim, tbx.to_f64() + 0.5, tby.to_f64(), tbz.to_f64() + 0.5, 80)
+                } else if p.flame && tst >= 25063u16 && tst <= 25126u16 {
+                    // Flaming arrow lights unlit non-waterlogged campfire / soul_campfire!
+                    let cf_base = if tst < 25095u16 { 25063u16 } else { 25095u16 }
+                    let cf_off = tst - cf_base
+                    let cf_unlit = (cf_off & 4u16) != 0u16
+                    let cf_dry = (cf_off & 1u16) != 0u16
+                    if cf_unlit && cf_dry {
+                        set_block_world_bcast(mut s, mut poll, p.dim, tbx, tby, tbz, tst - 4u16)
+                    }
                 }
             }
             notify_warden_vibration(mut s, p.dim, p.owner_fd, p.st.x, p.st.y, p.st.z, 35)
@@ -1181,7 +1194,7 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                     }
                 }
             }
-            let above_pk = crimson.proto.pack_block_pos(floor_coord(v.x), floor_coord(v.y) + 1, floor_coord(v.z))
+            let above_pk = crimson.proto.pack_dim_block_pos(v.dim, floor_coord(v.x), floor_coord(v.y) + 1, floor_coord(v.z))
             if s.chests.remove(above_pk) is .Some(src) {
                 for si in 0u64..27u64 {
                     if !src[si].is_empty() {
@@ -1840,6 +1853,11 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 crimson.packets.write_entity_varint_meta(mut s.bcast, mut s.tx, thr, m.eid, 16u8, -1)
                 broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), -1)
             }
+        }
+
+        // All live mobs (including NoAI) activate pressure plates they stand on!
+        if !m.dead {
+            trigger_pressure_plate_at(mut s, mut poll, m.dim, floor_coord(m.x), floor_coord(m.y + 0.05), floor_coord(m.z), true)
         }
 
         // NoAI skips AI goals & physics, AFTER environmental hazards (fire, lava, sun, water/rain, suffocation, peaceful)!

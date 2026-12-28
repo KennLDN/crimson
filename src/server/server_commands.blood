@@ -67,8 +67,8 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
         },
     }
 
-    c.center_cx = crimson.chunk.floor_div(c.x.to_i32(), 16)
-    c.center_cz = crimson.chunk.floor_div(c.z.to_i32(), 16)
+    c.center_cx = crimson.chunk.floor_div(floor_coord(c.x), 16)
+    c.center_cz = crimson.chunk.floor_div(floor_coord(c.z), 16)
     let thr = c.compression_threshold
 
     let dim_type = c.dim
@@ -153,8 +153,10 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
     for sgi in 0u64..s.sign_keys.len() {
         let spk = s.sign_keys[sgi]
         if s.signs.get_view(spk) is .Some(sg) {
-            let (sgx, sgy, sgz) = crimson.proto.unpack_block_pos(spk)
-            crimson.packets.write_sign_block_entity_data_full(mut c.outbox, mut s.tx, thr, sgx, sgy, sgz, sg.be_kind, sg.front, sg.back, sg.waxed, sg.front_color, sg.front_glow, sg.back_color, sg.back_glow)
+            let (sdim, sgx, sgy, sgz) = crimson.proto.unpack_dim_block_pos(spk)
+            if sdim == c.dim {
+                crimson.packets.write_sign_block_entity_data_full(mut c.outbox, mut s.tx, thr, sgx, sgy, sgz, sg.be_kind, sg.front, sg.back, sg.waxed, sg.front_color, sg.front_glow, sg.back_color, sg.back_glow)
+            }
         }
     }
 
@@ -1021,7 +1023,7 @@ fn run_execute_chain(
             let rv = run_execute_chain(mut s, mut poll, mut c, parts, pos_i + 9u64, ex, ey, ez, edim, self_eid, "", "", depth + 1)
             let wv = if is_success { if rv > 0 { 1 } else { 0 } } else { rv }
             let scaled_i = (wv.to_f64() * scale).to_i32()
-            let bpk = crimson.proto.pack_block_pos(bx, by, bz)
+            let bpk = crimson.proto.pack_dim_block_pos(edim, bx, by, bz)
             if bpath == "BurnTime" || bpath == "CookTime" || bpath == "lit_time_remaining" || bpath == "cooking_time_spent" {
                 if s.furnaces.remove(bpk) is .Some(fn_st) {
                     if bpath == "BurnTime" || bpath == "lit_time_remaining" { fn_st.burn_time = scaled_i.to_i16() }
@@ -1390,7 +1392,7 @@ fn parse_sign_side_snbt(raw_side: str) -> (Vec<str>, str, bool) {
 }
 
 fn init_setblock_container(mut s: Server, dim: i32, bx: i32, by: i32, bz: i32, st: u16) {
-    let sb_pk = crimson.proto.pack_block_pos(bx, by, bz)
+    let sb_pk = crimson.proto.pack_dim_block_pos(dim, bx, by, bz)
     let _ = s.chests.remove(sb_pk)
     let _ = s.chest_loot_tables.remove(sb_pk)
     let _ = s.hoppers.remove(sb_pk)
@@ -1426,7 +1428,7 @@ fn init_setblock_container(mut s: Server, dim: i32, bx: i32, by: i32, bz: i32, s
 fn apply_setblock_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, bx: i32, by: i32, bz: i32, st: u16, nbt_str: str) needs { std.sys.Poll, std.sys.Net } {
     if nbt_str.len() < 2u64 { return }
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
-    let bpk = crimson.proto.pack_block_pos(bx, by, bz)
+    let bpk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
     let bname = s.anvil_lut.state_block_name(st)
     let (ks, vs) = crimson.cmd_engine.parse_snbt_kv(nbt_str, 58u8)
     if bname.contains("sign") {
@@ -1467,6 +1469,7 @@ fn apply_setblock_snbt(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, bx:
         } else if k == "LootTable" {
             s.chest_loot_tables.insert(bpk, crimson.cmd_engine.unquote_snbt(v))
             let _ = s.player_placed_chests.remove(bpk)
+            let _ = s.chests.remove(bpk)
         } else if k == "Primary" || k == "primary_effect" {
             let bc = s.beacons.remove(bpk) ?? BeaconData { dim: c.dim, primary_eff: 0, secondary_eff: 0 }
             let pv = parse_snbt_num_i32(v, 0)
@@ -2102,7 +2105,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             let by = crimson.cmd_engine.parse_coord_i32(parts[4], floor_coord(c.y))
             let bz = crimson.cmd_engine.parse_coord_i32(parts[5], floor_coord(c.z))
             let st_d = world_get_block_dim(s, c.dim, bx, by, bz)
-            let bpk_g = crimson.proto.pack_block_pos(bx, by, bz)
+            let bpk_g = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
             let extra_b = ""
             if s.cmd_blocks.get_view(bpk_g) is .Some(cb_str) { extra_b = "$extra_b, Command:\"$cb_str\"" }
             if s.furnaces.get_view(bpk_g) is .Some(fd_g) { extra_b = "$extra_b, BurnTime:${fd_g.burn_time}, CookTime:${fd_g.cook_time}" }
@@ -2200,7 +2203,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             let bx = crimson.cmd_engine.parse_coord_i32(parts[3], floor_coord(c.x))
             let by = crimson.cmd_engine.parse_coord_i32(parts[4], floor_coord(c.y))
             let bz = crimson.cmd_engine.parse_coord_i32(parts[5], floor_coord(c.z))
-            let bpk = crimson.proto.pack_block_pos(bx, by, bz)
+            let bpk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
             let joined_snbt = parts[6].clone()
             for pi in 7u64..parts.len() { joined_snbt = "$joined_snbt ${parts[pi]}" }
             let snbt_b = if op == "modify" && parts.len() >= 10 { "{${parts[6]}:${parts[9]}}" } else { joined_snbt }
@@ -2317,7 +2320,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             let icnt: u8 = if parts.len() >= 10 { (try { std.num.parse_i64(parts[9])?.to_i32() } catch { _ => 1 }).to_u8() } else { 1u8 }
             if sn >= 0 && sn < 27 {
                 if build_snbt_item_stack(mut s, parts[8], icnt, c.dim) is .Some(nst) {
-                    let pk = crimson.proto.pack_block_pos(bx, by, bz)
+                    let pk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
                     let bst_ir = world_get_block_dim(s, c.dim, bx, by, bz)
                     if (bst_ir >= 665u16 && bst_ir <= 676u16) || (bst_ir >= 13612u16 && bst_ir <= 13623u16) || (bst_ir >= 37576u16 && bst_ir <= 37623u16) {
                         if sn < 9 {
@@ -3157,7 +3160,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                         true
                     } else {
                     if sb_mode == "destroy" && !s.tables.is_air(old_sb_st) {
-                        let dpk = crimson.proto.pack_block_pos(bx, by, bz)
+                        let dpk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
                         close_block_container_viewers(mut s, mut poll, c.dim, dpk, -1)
                         let sh_drop = false
                         if s.chests.remove(dpk) is .Some(ch) {

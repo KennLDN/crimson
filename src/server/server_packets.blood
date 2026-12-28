@@ -262,7 +262,7 @@ fn update_player_pos(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, nx: f
             if s.tables.is_air(world_get_block_dim(s, crimson.sim.DIM_THE_END, gx, gy - 1, gz)) {
                 for px in (-1i32)..=1i32 {
                     for pz in (-1i32)..=1i32 {
-                        let _ = world_set_block_dim(mut s, crimson.sim.DIM_THE_END, gx + px, gy - 1, gz + pz, 7732u16) // end_stone
+                        let _ = world_set_block_dim(mut s, crimson.sim.DIM_THE_END, gx + px, gy - 1, gz + pz, 11624u16) // end_stone
                     }
                 }
             }
@@ -824,7 +824,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             on_block_changed(mut s, c.dim, bx, by, bz)
 
                             // Drop container contents if chest/furnace broken (Shulker Box packs all 27 slots into ItemStack!)
-                            let pk = crimson.proto.pack_block_pos(bx, by, bz)
+                            let pk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
                             let shulker_dropped = false
                             if s.chests.remove(pk) is .Some(ch) {
                                 if old >= 17674u16 && old <= 17775u16 {
@@ -917,7 +917,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let rdy_u = (by.to_f64() + 0.5) - (c.y + 1.62)
                     let rdz_u = (bz.to_f64() + 0.5) - c.z
                     let in_reach_u = (rdx_u * rdx_u + rdy_u * rdy_u + rdz_u * rdz_u) <= (if c.gamemode == 1 { 64.0 } else { 36.0 })
-                    let pk = crimson.proto.pack_block_pos(bx, by, bz)
+                    let pk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
                     let hidx_click = if hand == 0 { 36 + c.held_slot } else { 45u64 }
                     let held_click = c.inv.slots[hidx_click]
                     let allow_interact = !c.is_sneaking || held_click.is_empty()
@@ -1080,6 +1080,9 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         crimson.packets.write_open_screen(mut c.outbox, mut s.tx, thr, cid, crimson.packets.MENU_CRAFTING, "Crafting")
                         sync_active_container(mut s, mut c)
                     } else if allow_interact && hand == 0 && crimson.survival.is_chest_block(clicked) {
+                        if s.chest_loot_tables.get_view(pk) is .Some(_) {
+                            let _ = s.chests.remove(pk)
+                        }
                         if s.chests.get_view(pk) is .None {
                             let ch_slots: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
                             for _ in 0..27u64 { ch_slots.push(crimson.survival.ItemStack.empty()) }
@@ -1115,7 +1118,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         c.next_cid = if cid >= 100 { 1 } else { cid + 1 }
                         c.open_container_id = cid
                         if has_partner_ch {
-                            let pk2 = crimson.proto.pack_block_pos(px2, py2, pz2)
+                            let pk2 = crimson.proto.pack_dim_block_pos(c.dim, px2, py2, pz2)
                             if s.chests.get_view(pk2) is .None {
                                 let ch_slots2: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
                                 for _ in 0..27u64 { ch_slots2.push(crimson.survival.ItemStack.empty()) }
@@ -1769,7 +1772,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         }
                     } else if allow_interact && clicked >= 3836u16 && clicked <= 4091u16 {
                         // Chiseled Bookshelf (6 book slots!)
-                        let bpk = crimson.proto.pack_block_pos(bx, by, bz)
+                        let bpk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
                         let books: Vec<crimson.survival.ItemStack> = if s.bookshelves.remove(bpk) is .Some(old_b) { old_b } else { [] }
                         let is_book = held_click.item_id == 1170 || held_click.item_id == 1420 || held_click.item_id == 1396 || held_click.item_id == 1397
                         if is_book && held_click.count > 0u8 && books.len() < 6u64 {
@@ -1804,7 +1807,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         process_redstone_tick(mut s, mut poll, c.dim, bx, by, bz)
                     } else if allow_interact && clicked >= 37560u16 && clicked <= 37575u16 {
                         // Decorated Pot item storage!
-                        let ppk = crimson.proto.pack_block_pos(bx, by, bz)
+                        let ppk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
                         let stored = if s.decorated_pots.remove(ppk) is .Some(old_p) { old_p } else { crimson.survival.ItemStack.empty() }
                         if !held_click.is_empty() && (stored.is_empty() || (stored.item_id == held_click.item_id && stored.count < 64u8)) {
                             let nc = if stored.is_empty() { 1u8 } else { stored.count + 1u8 }
@@ -1987,10 +1990,10 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                 if can_place_now {
                                     let _ = world_set_block_dim(mut s, c.dim, tx, ty, tz, final_state)
                                     if crimson.survival.is_chest_block(final_state) {
-                                        s.player_placed_chests.insert(crimson.proto.pack_block_pos(tx, ty, tz), true)
+                                        s.player_placed_chests.insert(crimson.proto.pack_dim_block_pos(c.dim, tx, ty, tz), true)
                                     }
                                     if bid == 534u16 {
-                                        let hpk = crimson.proto.pack_block_pos(tx, ty, tz)
+                                        let hpk = crimson.proto.pack_dim_block_pos(c.dim, tx, ty, tz)
                                         if s.hoppers.get_view(hpk) is .None {
                                             let hp: Vec<crimson.survival.ItemStack> = Vec.with_capacity(5)
                                             for _ in 0..5u64 { hp.push(crimson.survival.ItemStack.empty()) }
@@ -2014,7 +2017,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                     propagate_update_shape_neighbors(mut s, mut poll, mut c, tx, ty, tz)
                                     fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_PLACED_BLOCK, s.anvil_lut.state_block_name(final_state))
                                     if final_state >= 17674u16 && final_state <= 17775u16 {
-                                        restore_shulker_on_place(mut s, tx, ty, tz, held)
+                                        restore_shulker_on_place(mut s, c.dim, tx, ty, tz, held)
                                     }
                                     if final_state == 659u16 || final_state == 660u16 {
                                         try_sponge_absorb(mut s, mut poll, mut c, tx, ty, tz, final_state)
@@ -2977,16 +2980,15 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
             } else if pid == 62 {
                 // SignUpdate (Pos, 4 lines, SignSide VarInt: 1=front, 0=back)
                 try {
-                    let pk_s = crimson.proto.read_i64_be(payload, mut r)?
+                    let raw_pk_s = crimson.proto.read_i64_be(payload, mut r)?
                     let l0 = crimson.proto.read_str(payload, mut r, 384)?
                     let l1 = crimson.proto.read_str(payload, mut r, 384)?
                     let l2 = crimson.proto.read_str(payload, mut r, 384)?
                     let l3 = crimson.proto.read_str(payload, mut r, 384)?
                     let side_vi = crimson.proto.read_varint(payload, mut r)?
                     let is_front = side_vi != 0
-                    let sx = hopper_unpack_x(pk_s)
-                    let sy = hopper_unpack_y(pk_s)
-                    let sz = hopper_unpack_z(pk_s)
+                    let (sx, sy, sz) = crimson.proto.unpack_block_pos(raw_pk_s)
+                    let pk_s = crimson.proto.pack_dim_block_pos(c.dim, sx, sy, sz)
                     let st_s = world_get_block_dim(s, c.dim, sx, sy, sz)
                     let be_k = crimson.chunk.block_entity_type_for_state(st_s)
                     let use_k = if be_k == 7 || be_k == 8 { be_k } else { 7 }
@@ -3525,9 +3527,35 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         if c.gamemode == 1 || (rdx_p * rdx_p + rdy_p * rdy_p + rdz_p * rdz_p) <= 49.0 {
                             let bst = world_get_block_dim(s, c.dim, px, py, pz)
                             if bst != 0u16 {
-                                let iid = s.survival.block_drop(bst)
-                                let pick_id = if bst == 9u16 || bst == 8u16 { 8 } else if bst == 1u16 { 1 } else if iid > 0 { iid } else { 1 }
-                                pick_item_apply(mut s, mut c, pick_id)
+                                let bname = s.anvil_lut.state_block_name(bst)
+                                let direct_id = s.anvil_lut.item_id(bname)
+                                let pick_id = if direct_id > 0 {
+                                    direct_id
+                                } else if bname == "minecraft:wall_torch" {
+                                    s.anvil_lut.item_id("minecraft:torch")
+                                } else if bname == "minecraft:soul_wall_torch" {
+                                    s.anvil_lut.item_id("minecraft:soul_torch")
+                                } else if bname == "minecraft:redstone_wall_torch" {
+                                    s.anvil_lut.item_id("minecraft:redstone_torch")
+                                } else if bname == "minecraft:redstone_wire" {
+                                    s.anvil_lut.item_id("minecraft:redstone")
+                                } else if bname == "minecraft:wheat" {
+                                    s.anvil_lut.item_id("minecraft:wheat_seeds")
+                                } else if bname == "minecraft:carrots" {
+                                    s.anvil_lut.item_id("minecraft:carrot")
+                                } else if bname == "minecraft:potatoes" {
+                                    s.anvil_lut.item_id("minecraft:potato")
+                                } else if bname == "minecraft:beetroots" {
+                                    s.anvil_lut.item_id("minecraft:beetroot_seeds")
+                                } else if bname == "minecraft:water" {
+                                    s.anvil_lut.item_id("minecraft:water_bucket")
+                                } else if bname == "minecraft:lava" {
+                                    s.anvil_lut.item_id("minecraft:lava_bucket")
+                                } else {
+                                    let iid = s.survival.block_drop(bst)
+                                    if iid > 0 { iid } else { 0 }
+                                }
+                                if pick_id > 0 { pick_item_apply(mut s, mut c, pick_id) }
                             }
                         }
                     }
@@ -3542,7 +3570,20 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         for mi in 0..s.mobs.len() {
                             if !s.mobs[mi].dead && s.mobs[mi].eid == teid {
                                 let mk = s.mobs[mi].kind
-                                pick_id = if mk == 5 { 1430 } else if mk == 76 { 1400 } else if mk == 62 { 1401 } else if mk == crimson.sim.ENTITY_PIG { 1280 } else if mk == crimson.sim.ENTITY_COW { 1254 } else if mk == crimson.sim.ENTITY_ZOMBIE { 1326 } else { 1280 }
+                                let ename = s.anvil_lut.entity_name(mk)
+                                if ename == "minecraft:armor_stand" {
+                                    pick_id = s.anvil_lut.item_id("minecraft:armor_stand")
+                                } else if ename == "minecraft:painting" {
+                                    pick_id = s.anvil_lut.item_id("minecraft:painting")
+                                } else if ename == "minecraft:item_frame" {
+                                    pick_id = s.anvil_lut.item_id("minecraft:item_frame")
+                                } else if ename == "minecraft:glow_item_frame" {
+                                    pick_id = s.anvil_lut.item_id("minecraft:glow_item_frame")
+                                } else if ename == "minecraft:end_crystal" {
+                                    pick_id = s.anvil_lut.item_id("minecraft:end_crystal")
+                                } else {
+                                    pick_id = s.anvil_lut.item_id("${ename}_spawn_egg")
+                                }
                                 break
                             }
                         }
@@ -3576,8 +3617,10 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let _mode = crimson.proto.read_varint(payload, mut r)?
                     let flags = crimson.proto.read_u8(payload, mut r)?
                     if !c.dead && c.gamemode == 1 && is_player_op(s, c) {
-                        let _ = s.cmd_blocks.remove(packed)
-                        s.cmd_blocks.insert(packed, "${cb_cmd}")
+                        let (cbx, cby, cbz) = crimson.proto.unpack_block_pos(packed)
+                        let cb_dpk = crimson.proto.pack_dim_block_pos(c.dim, cbx, cby, cbz)
+                        let _ = s.cmd_blocks.remove(cb_dpk)
+                        s.cmd_blocks.insert(cb_dpk, "${cb_cmd}")
                         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Command set: $cb_cmd")
                         if (flags & 4u8) != 0u8 && cb_cmd.len() > 0u64 && gr_bool(s, "command_blocks_work") {
                             let clean_cb = try { std.text.strip_prefix(cb_cmd, "/")? } catch { _ => cb_cmd }

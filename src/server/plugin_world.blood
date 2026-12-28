@@ -196,8 +196,8 @@ fn plugin_edit_slot(mut s: Server, dim: i32, cx: i32, cz: i32) -> u64 {
 }
 
 /// Drops the stored contents of a container that a bulk edit replaced, so they cannot reappear later.
-fn plugin_forget_block_entity(mut s: Server, x: i32, y: i32, z: i32) {
-    let pk = crimson.proto.pack_block_pos(x, y, z)
+fn plugin_forget_block_entity(mut s: Server, dim: i32, x: i32, y: i32, z: i32) {
+    let pk = crimson.proto.pack_dim_block_pos(dim, x, y, z)
     let _ = s.chests.remove(pk)
     let _ = s.furnaces.remove(pk)
     let _ = s.hoppers.remove(pk)
@@ -293,7 +293,7 @@ fn plugin_write_section(mut s: Server, dim: i32, cx: i32, sy: i32, cz: i32, data
     if relight { s.plugins.world.edits[slot].relight = true }
     for gi in 0u64..gone.len() {
         let i = gone[gi]
-        plugin_forget_block_entity(mut s, cx * 16 + (i & 15u64).to_i32(), sy * 16 + (i >> 8u64).to_i32(), cz * 16 + ((i >> 4u64) & 15u64).to_i32())
+        plugin_forget_block_entity(mut s, dim, cx * 16 + (i & 15u64).to_i32(), sy * 16 + (i >> 8u64).to_i32(), cz * 16 + ((i >> 4u64) & 15u64).to_i32())
     }
     changed
 }

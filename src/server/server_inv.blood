@@ -570,7 +570,7 @@ fn close_open_container(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) ne
     c.open_container_id = 0
     c.open_menu_type = 0
     c.open_block_pos = 0i64
-    c.open_block_pos2 = -1i64
+    c.open_block_pos2 = 0i64
     c.drag_mode = -1
     c.drag_slots.clear()
     sync_active_container(mut s, mut c)
@@ -779,15 +779,18 @@ fn handle_container_click(
         sync_active_container(mut s, mut c)
         return
     }
-    // S08: Distance check for open block containers (max 8.5 blocks from block center)
-    if cid != 0 && c.open_menu_type != crimson.packets.MENU_MERCHANT && c.open_block_pos != (c.uuid_hi ^ c.uuid_lo).to_i64() && c.open_block_pos > -1_000_000i64 && c.open_block_pos != 0i64 {
-        let cbx = hopper_unpack_x(c.open_block_pos).to_f64() + 0.5
-        let cby = hopper_unpack_y(c.open_block_pos).to_f64() + 0.5
-        let cbz = hopper_unpack_z(c.open_block_pos).to_f64() + 0.5
+    // S08: Distance & dimension check for open block containers (max 8.5 blocks; works for negative X too!)
+    let ekey_self = -(((c.uuid_hi ^ c.uuid_lo) & 0x0000_3FFF_FFFF_FFFFu64).to_i64()) - 2_000_000_000i64
+    let is_veh_cont = c.open_block_pos <= -1_000_000i64 && c.open_block_pos > -100_000_000i64
+    if cid != 0 && c.open_menu_type != crimson.packets.MENU_MERCHANT && c.open_block_pos != ekey_self && !is_veh_cont && c.open_block_pos != 0i64 {
+        let (cbdim, cbx_i, cby_i, cbz_i) = crimson.proto.unpack_dim_block_pos(c.open_block_pos)
+        let cbx = cbx_i.to_f64() + 0.5
+        let cby = cby_i.to_f64() + 0.5
+        let cbz = cbz_i.to_f64() + 0.5
         let cdx = cbx - c.x
         let cdy = cby - (c.y + 1.62)
         let cdz = cbz - c.z
-        if (cdx * cdx + cdy * cdy + cdz * cdz) > 72.25 {
+        if cbdim != c.dim || (cdx * cdx + cdy * cdy + cdz * cdz) > 72.25 {
             let old_cid = c.open_container_id
             close_open_container(mut s, mut poll, mut c)
             crimson.packets.write_container_close(mut c.outbox, mut s.tx, c.compression_threshold, old_cid)
@@ -1384,11 +1387,13 @@ fn handle_container_click(
     sync_active_container(mut s, mut c)
     if cid != 0 && c.open_block_pos != 0i64 {
         sync_other_container_viewers(mut s, mut poll, c.open_block_pos, c.open_block_pos2, c.fd)
-        let (obx, oby, obz) = crimson.proto.unpack_block_pos(c.open_block_pos)
-        on_block_changed(mut s, c.dim, obx, oby, obz)
-        if c.open_block_pos2 != 0i64 {
-            let (obx2, oby2, obz2) = crimson.proto.unpack_block_pos(c.open_block_pos2)
-            on_block_changed(mut s, c.dim, obx2, oby2, obz2)
+        if c.open_menu_type != crimson.packets.MENU_MERCHANT && c.open_block_pos != ekey_self && !is_veh_cont {
+            let (_, obx, oby, obz) = crimson.proto.unpack_dim_block_pos(c.open_block_pos)
+            on_block_changed(mut s, c.dim, obx, oby, obz)
+            if c.open_block_pos2 != 0i64 && c.open_block_pos2 != -1i64 {
+                let (_, obx2, oby2, obz2) = crimson.proto.unpack_dim_block_pos(c.open_block_pos2)
+                on_block_changed(mut s, c.dim, obx2, oby2, obz2)
+            }
         }
     }
 }

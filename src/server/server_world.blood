@@ -96,7 +96,7 @@ fn is_fireproof_item(iid: i32) -> bool {
         || iid == 1435 || iid == 1478 || iid == 1514 || iid == 1607
 }
 
-fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
     let thr = crimson.proto.COMPRESSION_THRESHOLD
     let any_dead = false
     for i in 0..s.items.len() {
@@ -140,6 +140,10 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
         if it_in_lava && is_fireproof_item(it.stack.item_id) {
             if it.vy < 0.04 { it.vy = 0.04 }
             it.on_ground = false
+        }
+        // Items activate wooden & weighted pressure plates (NOT stone/blackstone)
+        if !it.dead {
+            trigger_pressure_plate_at(mut s, mut poll, it.dim, it_bx, it_by, it_bz, false)
         }
 
         // Flowing water/lava current push on dropped items (exact Vanilla water-stream transport!)
@@ -1749,7 +1753,7 @@ fn tick_raids_and_trials(mut s: Server, mut poll: std.sys.Poller) needs { std.sy
                             let tst = world_get_block_dim(s, pdim, px + dtx, py + dty, pz + dtz)
                             // Activate inactive or waiting_for_players trial spawners (NOT already active/cooldown)
                             if tst == 37624u16 || tst == 37625u16 || tst == 37630u16 || tst == 37631u16 {
-                                let tpk = crimson.proto.pack_block_pos(px + dtx, py + dty, pz + dtz)
+                                let tpk = crimson.proto.pack_dim_block_pos(pdim, px + dtx, py + dty, pz + dtz)
                                 let already_run = false
                                 for rri in 0u64..s.trial_runs.len() {
                                     if s.trial_runs[rri].pk == tpk { already_run = true; break }
@@ -1777,7 +1781,7 @@ fn tick_raids_and_trials(mut s: Server, mut poll: std.sys.Poller) needs { std.sy
                 }
                 let _ = std.Vec.replace(mut s.conns, pidx, .Some(move pc)) ?? .None
                 if found_ts {
-                    let tpk = crimson.proto.pack_block_pos(tsx, tsy, tsz)
+                    let tpk = crimson.proto.pack_dim_block_pos(pdim, tsx, tsy, tsz)
                     let cur_ts = world_get_block_dim(s, pdim, tsx, tsy, tsz)
                     let is_om = has_om_t || (cur_ts >= 37624u16 && cur_ts <= 37629u16)
                     let active_st = if is_om { 37626u16 } else { 37632u16 }
@@ -2326,17 +2330,21 @@ fn tick_brewing_stands(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.
     }
 }
 
+fn hopper_unpack_dim(pk: i64) -> i32 {
+    let (d, _, _, _) = crimson.proto.unpack_dim_block_pos(pk)
+    d
+}
 fn hopper_unpack_x(pk: i64) -> i32 {
-    let raw = ((pk >> 38i64) & 0x3FF_FFFFi64).to_i32()
-    if (raw & 0x200_0000) != 0 { raw - 0x400_0000 } else { raw }
+    let (_, x, _, _) = crimson.proto.unpack_dim_block_pos(pk)
+    x
 }
 fn hopper_unpack_z(pk: i64) -> i32 {
-    let raw = ((pk >> 12i64) & 0x3FF_FFFFi64).to_i32()
-    if (raw & 0x200_0000) != 0 { raw - 0x400_0000 } else { raw }
+    let (_, _, _, z) = crimson.proto.unpack_dim_block_pos(pk)
+    z
 }
 fn hopper_unpack_y(pk: i64) -> i32 {
-    let raw = (pk & 0xFFFi64).to_i32()
-    if (raw & 0x800) != 0 { raw - 0x1000 } else { raw }
+    let (_, _, y, _) = crimson.proto.unpack_dim_block_pos(pk)
+    y
 }
 
 fn hopper_try_insert_chest(mut s: Server, dst_pk: i64, item: crimson.survival.ItemStack) -> bool {
@@ -2647,7 +2655,7 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
         let tx = hx + dx
         let ty = hy + dy
         let tz = hz + dz
-        let dst_pk = crimson.proto.pack_block_pos(tx, ty, tz)
+        let dst_pk = crimson.proto.pack_dim_block_pos(dim, tx, ty, tz)
         let dst_st = world_get_block_dim(s, dim, tx, ty, tz)
         let dst_is_chest = crimson.survival.is_chest_block(dst_st) || (dst_st.to_u64() < s.block_meta.states.len() && s.block_meta.states[dst_st.to_u64()].block_id == 939u16)
         if dst_is_chest && s.chests.get_view(dst_pk) is .None {
@@ -2678,7 +2686,7 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
                 }
             }
             // 2. Pull 1 item from container above (chest/barrel/shulker/furnace/dispenser) or dropped ItemEntity above
-            let above_pk = crimson.proto.pack_block_pos(hx, hy + 1, hz)
+            let above_pk = crimson.proto.pack_dim_block_pos(dim, hx, hy + 1, hz)
             let above_st = world_get_block_dim(s, dim, hx, hy + 1, hz)
             let is_above_cont = crimson.survival.is_chest_block(above_st) || (above_st >= 17674u16 && above_st <= 17775u16) || crimson.survival.is_furnace_block(above_st) || (above_st >= 665u16 && above_st <= 676u16) || (above_st >= 13612u16 && above_st <= 13623u16)
             if is_above_cont {
@@ -2819,11 +2827,12 @@ fn tick_furnaces(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
         let f_ct = f.cook_time
         s.furnaces.insert(pk, move f)
 
-        // Sync furnace / blast_furnace / smoker block state lit=true/false & trigger comparator updates!
+        // Sync furnace / blast_furnace / smoker block state lit=true/false & trigger comparator updates in its true dimension!
+        let fdim = hopper_unpack_dim(pk)
         let fx_f = hopper_unpack_x(pk)
         let fy_f = hopper_unpack_y(pk)
         let fz_f = hopper_unpack_z(pk)
-        let fst_now = world_get_block_dim(s, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f)
+        let fst_now = world_get_block_dim(s, fdim, fx_f, fy_f, fz_f)
         let is_lit_now = f_bt > 0i16
         let f_base: u16 = if fst_now >= 6883u16 && fst_now <= 6890u16 { 6883u16 }
             else if fst_now >= 24948u16 && fst_now <= 24955u16 { 24948u16 }
@@ -2832,15 +2841,15 @@ fn tick_furnaces(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
         if f_base != 0u16 {
             let currently_lit = ((fst_now - f_base) & 1u16) == 0u16
             if is_lit_now && !currently_lit {
-                set_block_world_bcast(mut s, mut poll, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f, fst_now - 1u16)
-                on_block_changed(mut s, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f)
+                set_block_world_bcast(mut s, mut poll, fdim, fx_f, fy_f, fz_f, fst_now - 1u16)
+                on_block_changed(mut s, fdim, fx_f, fy_f, fz_f)
             } else if !is_lit_now && currently_lit {
-                set_block_world_bcast(mut s, mut poll, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f, fst_now + 1u16)
-                on_block_changed(mut s, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f)
+                set_block_world_bcast(mut s, mut poll, fdim, fx_f, fy_f, fz_f, fst_now + 1u16)
+                on_block_changed(mut s, fdim, fx_f, fy_f, fz_f)
             }
         }
         if changed_slots {
-            on_block_changed(mut s, crimson.sim.DIM_OVERWORLD, fx_f, fy_f, fz_f)
+            on_block_changed(mut s, fdim, fx_f, fy_f, fz_f)
         }
 
         if changed_slots || (changed_data && (s.tick_count % 4i64) == 0i64) {
@@ -3198,7 +3207,7 @@ fn sync_other_container_viewers(mut s: Server, mut poll: std.sys.Poller, pk: i64
         let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
         if held is .Some(other) {
             if other.state == .Play && other.open_container_id != 0 {
-                let same = other.open_block_pos == pk || (pk2 != 0i64 && other.open_block_pos == pk2) || (other.open_block_pos2 != 0i64 && other.open_block_pos2 == pk)
+                let same = other.open_block_pos == pk || (pk2 != 0i64 && pk2 != -1i64 && other.open_block_pos == pk2) || (other.open_block_pos2 != 0i64 && other.open_block_pos2 != -1i64 && other.open_block_pos2 == pk)
                 if same {
                     sync_active_container(mut s, mut other)
                     flush_or_dirty(mut s, mut poll, mut other)
@@ -3365,8 +3374,8 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
                 s.next_teleport_id += 1
                 c.awaiting_teleport_id = tid
                 c.awaiting_tp_ticks = 25
-                let ncx = crimson.chunk.floor_div(c.x.to_i32(), 16)
-                let ncz = crimson.chunk.floor_div(c.z.to_i32(), 16)
+                let ncx = crimson.chunk.floor_div(floor_coord(c.x), 16)
+                let ncz = crimson.chunk.floor_div(floor_coord(c.z), 16)
                 if c.dim != crimson.sim.DIM_OVERWORLD || s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
                     ensure_chunk_loaded_dim(mut s, c.dim, ncx, ncz)
                 }
@@ -3397,8 +3406,8 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
                 s.next_teleport_id += 1
                 other.awaiting_teleport_id = tid
                 other.awaiting_tp_ticks = 25
-                let ncx = crimson.chunk.floor_div(other.x.to_i32(), 16)
-                let ncz = crimson.chunk.floor_div(other.z.to_i32(), 16)
+                let ncx = crimson.chunk.floor_div(floor_coord(other.x), 16)
+                let ncz = crimson.chunk.floor_div(floor_coord(other.z), 16)
                 if other.dim != crimson.sim.DIM_OVERWORLD || s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
                     ensure_chunk_loaded_dim(mut s, other.dim, ncx, ncz)
                 }
@@ -3466,8 +3475,8 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
                     s.next_teleport_id += 1
                     other.awaiting_teleport_id = tid
                     other.awaiting_tp_ticks = 25
-                    let ncx = crimson.chunk.floor_div(other.x.to_i32(), 16)
-                    let ncz = crimson.chunk.floor_div(other.z.to_i32(), 16)
+                    let ncx = crimson.chunk.floor_div(floor_coord(other.x), 16)
+                    let ncz = crimson.chunk.floor_div(floor_coord(other.z), 16)
                     if other.dim != crimson.sim.DIM_OVERWORLD || s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
                         ensure_chunk_loaded_dim(mut s, other.dim, ncx, ncz)
                     }
@@ -3522,8 +3531,8 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
         s.next_teleport_id += 1
         c.awaiting_teleport_id = tid
         c.awaiting_tp_ticks = 25
-        let ncx = crimson.chunk.floor_div(c.x.to_i32(), 16)
-        let ncz = crimson.chunk.floor_div(c.z.to_i32(), 16)
+        let ncx = crimson.chunk.floor_div(floor_coord(c.x), 16)
+        let ncz = crimson.chunk.floor_div(floor_coord(c.z), 16)
         if c.dim != crimson.sim.DIM_OVERWORLD || s.worldgen.level_type == crimson.wg_density.LEVEL_FLAT {
             ensure_chunk_loaded_dim(mut s, c.dim, ncx, ncz)
         }
@@ -4677,7 +4686,7 @@ fn try_wave13_block_interact(
         let v_is_om = v_off < 4u16
         let key_ok = (v_is_om && held.item_id == 1683) || (!v_is_om && held.item_id == 1682)
         if key_ok {
-            let vpk = crimson.proto.pack_block_pos(bx, by, bz)
+            let vpk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
             let already_v = false
             if s.vault_player_opens.get_view(vpk) is .Some(lst) {
                 for li in 0u64..lst.len() { if lst[li] == c.entity_id { already_v = true; break } }
@@ -4708,7 +4717,7 @@ fn try_wave13_block_interact(
     let egg_ent = spawn_egg_entity_kind(held.item_id)
     if egg_ent >= 0 && held.count > 0u8 {
         if clicked >= 37624u16 && clicked <= 37635u16 {
-            let tpk = crimson.proto.pack_block_pos(bx, by, bz)
+            let tpk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
             let _ = s.trial_mob_kinds.remove(tpk)
             s.trial_mob_kinds.insert(tpk, egg_ent)
             let is_om_ts = clicked <= 37629u16
@@ -4751,7 +4760,7 @@ fn try_wave13_block_interact(
     // R125: Sign Honeycomb Waxing (honeycomb = 1556)!
     let sbe_k = crimson.chunk.block_entity_type_for_state(clicked)
     if (sbe_k == 7 || sbe_k == 8) && held.item_id == 1556 && held.count > 0u8 {
-        let spk = crimson.proto.pack_block_pos(bx, by, bz)
+        let spk = crimson.proto.pack_dim_block_pos(c.dim, bx, by, bz)
         let sd = if s.signs.remove(spk) is .Some(old_sd) { old_sd } else {
             s.sign_keys.push(spk)
             SignData { front: ["", "", "", ""], back: ["", "", "", ""], be_kind: sbe_k, waxed: false, front_color: "black", front_glow: false, back_color: "black", back_glow: false }
@@ -5557,6 +5566,34 @@ fn pressure_plate_pair(st: u16) -> (u16, u16, i64) {
     if st >= 13411u16 && st <= 13426u16 { return (13412u16, 13411u16, 10i64) }
     if st >= 13427u16 && st <= 13442u16 { return (13428u16, 13427u16, 10i64) }
     (0u16, 0u16, 0i64)
+}
+
+fn trigger_pressure_plate_at(mut s: Server, mut poll: std.sys.Poller, dim: i32, pbx: i32, pby: i32, pbz: i32, allow_stone: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    let feet_st = world_get_block_dim(s, dim, pbx, pby, pbz)
+    if !allow_stone && (feet_st == 8463u16 || feet_st == 8464u16 || feet_st == 26929u16 || feet_st == 26930u16) {
+        return
+    }
+    let (on_st, off_st, r_ticks) = pressure_plate_pair(feet_st)
+    if off_st == 0u16 { return }
+    if feet_st == off_st {
+        set_block_world_bcast(mut s, mut poll, dim, pbx, pby, pbz, on_st)
+        process_redstone_tick(mut s, mut poll, dim, pbx, pby, pbz)
+    }
+    let refreshed = false
+    for ti in 0u64..s.timed_resets.len() {
+        let tr = s.timed_resets[ti]
+        if tr.dim == dim && tr.x == pbx && tr.y == pby && tr.z == pbz && tr.orig_state == off_st {
+            tr.reset_tick = s.tick_count + r_ticks
+            s.timed_resets[ti] = tr
+            refreshed = true
+            break
+        }
+    }
+    if !refreshed {
+        s.timed_resets.push(TimedResetRec {
+            dim: dim, x: pbx, y: pby, z: pbz, reset_tick: s.tick_count + r_ticks, orig_state: off_st,
+        })
+    }
 }
 
 fn has_sky_access(s: Server, dim: i32, x: i32, start_y: i32, z: i32) -> bool {

@@ -12,7 +12,7 @@ def offline_uuid(name: str) -> str:
     return str(uuid.UUID(bytes=bytes(h)))
 
 PRISM_BASE = Path.home() / ".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher"
-JDK25 = Path("/home/kenn/projects/minecraft-mods/modpacks/crimson-disaster-140-mods/toolchain/jdk-25/bin")
+JDK25 = Path("/home/kenn/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/java/java-runtime-epsilon/bin")
 HARNESS_DIR = Path.home() / "projects/crimson-client-harness"
 
 def maven_to_path(name: str, classifier: str = "") -> Path:
@@ -235,10 +235,13 @@ def main():
 
     env = os.environ.copy()
     env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
-    env["WAYLAND_DISPLAY"] = args.wayland
+    if args.wayland:
+        env["WAYLAND_DISPLAY"] = args.wayland
+    else:
+        env.pop("WAYLAND_DISPLAY", None)
     env["DISPLAY"] = args.display
-    # Prefer X11 inside nested Hyprland (XWayland :1) or Wayland — SDL3 works cleanly on both!
-    env["SDL_VIDEODRIVER"] = "wayland"
+    # Respect caller SDL_VIDEODRIVER (defaults to wayland; use x11 under Xvfb for multi-window offscreen MP)
+    env["SDL_VIDEODRIVER"] = os.environ.get("SDL_VIDEODRIVER", "wayland" if args.wayland else "x11")
 
     if args.suite == "mp":
         sync_dir = HARNESS_DIR / f"mp_sync_{args.target}"

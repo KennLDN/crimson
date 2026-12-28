@@ -145,11 +145,11 @@ fn pack_shulker_break_item(mut tx: crimson.packets.PacketTx, old_st: u16, ch: Ve
     sh_item
 }
 
-fn restore_shulker_on_place(mut s: Server, tx: i32, ty: i32, tz: i32, held: crimson.survival.ItemStack) {
+fn restore_shulker_on_place(mut s: Server, dim: i32, tx: i32, ty: i32, tz: i32, held: crimson.survival.ItemStack) {
     if held.nested_id > 0u32 && !crimson.packets.PacketTx.is_nested_bundle(s.tx, held.nested_id) {
         let full_v = crimson.packets.PacketTx.get_nested_clone(s.tx, held.nested_id)
         while full_v.len() < 27u64 { full_v.push(crimson.survival.ItemStack.empty()) }
-        let pk = crimson.proto.pack_block_pos(tx, ty, tz)
+        let pk = crimson.proto.pack_dim_block_pos(dim, tx, ty, tz)
         s.chests.insert(pk, move full_v)
         s.chest_keys.push(pk)
         return
@@ -161,7 +161,7 @@ fn restore_shulker_on_place(mut s: Server, tx: i32, ty: i32, tz: i32, held: crim
         if sid > 0i16 && scnt > 0u8 { slots_sh.push(crimson.survival.ItemStack.of(sid.to_i32(), scnt)) }
         else { slots_sh.push(crimson.survival.ItemStack.empty()) }
     }
-    let pk = crimson.proto.pack_block_pos(tx, ty, tz)
+    let pk = crimson.proto.pack_dim_block_pos(dim, tx, ty, tz)
     s.chests.insert(pk, move slots_sh)
     s.chest_keys.push(pk)
 }
@@ -451,20 +451,40 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
     save_crimson_meta(s, wdir)
     let _ = crimson.persist.save_nested_pool(wdir, s.tx.nested_pool, s.tx.nested_is_bundle, mut s.tx.cs, mut s.tx.cbuf)
 
-    // Gather chests, furnaces & signs BEFORE chunk save so region/r.*.mca embeds native Vanilla MC 26.4.1 block_entities!
+    // Gather chests, furnaces & signs per-dimension BEFORE chunk save so region/r.*.mca embeds native Vanilla MC 26.4.1 block_entities without cross-dimension leakage!
     let sv_chests: Vec<crimson.persist.SavedChest> = []
-    let be_chunks: Vec<i64> = []
+    let sv_chests_ow: Vec<crimson.persist.SavedChest> = []
+    let sv_chests_ne: Vec<crimson.persist.SavedChest> = []
+    let sv_chests_en: Vec<crimson.persist.SavedChest> = []
+    let be_chunks_ow: Vec<i64> = []
+    let be_chunks_ne: Vec<i64> = []
+    let be_chunks_en: Vec<i64> = []
     for i in 0..s.chest_keys.len() {
         let pk = s.chest_keys[i]
         if s.chests.get_view(pk) is .Some(slots) {
             let copy: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
-            for k in 0..slots.len() { copy.push(slots[k]) }
+            let copy_mca: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
+            for k in 0..slots.len() { copy.push(slots[k]); copy_mca.push(slots[k]) }
             sv_chests.push(crimson.persist.SavedChest { pos_key: pk, slots: copy })
-            let (bx, _, bz) = crimson.proto.unpack_block_pos(pk)
-            be_chunks.push(crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16)))
+            let (bdim, bx, by, bz) = crimson.proto.unpack_dim_block_pos(pk)
+            let raw_pk = crimson.proto.pack_block_pos(bx, by, bz)
+            let bck = crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16))
+            if bdim == crimson.sim.DIM_THE_NETHER {
+                sv_chests_ne.push(crimson.persist.SavedChest { pos_key: raw_pk, slots: copy_mca })
+                be_chunks_ne.push(bck)
+            } else if bdim == crimson.sim.DIM_THE_END {
+                sv_chests_en.push(crimson.persist.SavedChest { pos_key: raw_pk, slots: copy_mca })
+                be_chunks_en.push(bck)
+            } else {
+                sv_chests_ow.push(crimson.persist.SavedChest { pos_key: raw_pk, slots: copy_mca })
+                be_chunks_ow.push(bck)
+            }
         }
     }
     let sv_furnaces: Vec<crimson.persist.SavedFurnace> = []
+    let sv_furnaces_ow: Vec<crimson.persist.SavedFurnace> = []
+    let sv_furnaces_ne: Vec<crimson.persist.SavedFurnace> = []
+    let sv_furnaces_en: Vec<crimson.persist.SavedFurnace> = []
     for i in 0..s.furnace_keys.len() {
         let pk = s.furnace_keys[i]
         if s.furnaces.get_view(pk) is .Some(f) {
@@ -474,11 +494,27 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
                 burn_time: f.burn_time, burn_total: f.burn_total, cook_time: f.cook_time,
                 kind: f.kind,
             })
-            let (bx, _, bz) = crimson.proto.unpack_block_pos(pk)
-            be_chunks.push(crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16)))
+            let (bdim, bx, by, bz) = crimson.proto.unpack_dim_block_pos(pk)
+            let raw_pk = crimson.proto.pack_block_pos(bx, by, bz)
+            let f_mca = crimson.persist.SavedFurnace {
+                pos_key: raw_pk,
+                input: f.input, fuel: f.fuel, output: f.output,
+                burn_time: f.burn_time, burn_total: f.burn_total, cook_time: f.cook_time,
+                kind: f.kind,
+            }
+            let bck = crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16))
+            if bdim == crimson.sim.DIM_THE_NETHER {
+                sv_furnaces_ne.push(f_mca); be_chunks_ne.push(bck)
+            } else if bdim == crimson.sim.DIM_THE_END {
+                sv_furnaces_en.push(f_mca); be_chunks_en.push(bck)
+            } else {
+                sv_furnaces_ow.push(f_mca); be_chunks_ow.push(bck)
+            }
         }
     }
-    let sv_signs: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    let sv_signs_ow: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    let sv_signs_ne: Vec<crimson.anvil_entities.AnvilSavedSign> = []
+    let sv_signs_en: Vec<crimson.anvil_entities.AnvilSavedSign> = []
     for i in 0..s.sign_keys.len() {
         let pk = s.sign_keys[i]
         if s.signs.get_view(pk) is .Some(sg) {
@@ -490,15 +526,23 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
             let b1 = if sg.back.len() > 1u64 { sg.back[1u64].clone() } else { "" }
             let b2 = if sg.back.len() > 2u64 { sg.back[2u64].clone() } else { "" }
             let b3 = if sg.back.len() > 3u64 { sg.back[3u64].clone() } else { "" }
-            sv_signs.push(crimson.anvil_entities.AnvilSavedSign {
-                pos_key: pk, l0: l0, l1: l1, l2: l2, l3: l3, b0: b0, b1: b1, b2: b2, b3: b3,
-            })
-            let (bx, _, bz) = crimson.proto.unpack_block_pos(pk)
-            be_chunks.push(crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16)))
+            let (bdim, bx, by, bz) = crimson.proto.unpack_dim_block_pos(pk)
+            let raw_pk = crimson.proto.pack_block_pos(bx, by, bz)
+            let s_mca = crimson.anvil_entities.AnvilSavedSign {
+                pos_key: raw_pk, l0: l0, l1: l1, l2: l2, l3: l3, b0: b0, b1: b1, b2: b2, b3: b3,
+            }
+            let bck = crimson.chunk.chunk_key(crimson.chunk.floor_div(bx, 16), crimson.chunk.floor_div(bz, 16))
+            if bdim == crimson.sim.DIM_THE_NETHER {
+                sv_signs_ne.push(s_mca); be_chunks_ne.push(bck)
+            } else if bdim == crimson.sim.DIM_THE_END {
+                sv_signs_en.push(s_mca); be_chunks_en.push(bck)
+            } else {
+                sv_signs_ow.push(s_mca); be_chunks_ow.push(bck)
+            }
         }
     }
-    for bi in 0u64..be_chunks.len() {
-        let bk = be_chunks[bi]
+    for bi in 0u64..be_chunks_ow.len() {
+        let bk = be_chunks_ow[bi]
         if s.chunks.remove(bk) is .Some(ch) {
             if !ch.disk_dirty {
                 ch.disk_dirty = true
@@ -506,6 +550,9 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
             }
             s.chunks.insert(bk, move ch)
         }
+    }
+    for bi in 0u64..be_chunks_ne.len() {
+        let bk = be_chunks_ne[bi]
         if s.nether_chunks.remove(bk) is .Some(ch) {
             if !ch.disk_dirty {
                 ch.disk_dirty = true
@@ -513,6 +560,9 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
             }
             s.nether_chunks.insert(bk, move ch)
         }
+    }
+    for bi in 0u64..be_chunks_en.len() {
+        let bk = be_chunks_en[bi]
         if s.end_chunks.remove(bk) is .Some(ch) {
             if !ch.disk_dirty {
                 ch.disk_dirty = true
@@ -522,13 +572,13 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
         }
     }
 
-    // Save dirty Overworld, Nether (DIM-1), and End (DIM1) chunks to Anvil .mca (with native block_entities!)
+    // Save dirty Overworld, Nether (DIM-1), and End (DIM1) chunks to Anvil .mca (with per-dimension native block_entities!)
     let saved_chunks: u64 = 0
     for i in 0..s.dirty_chunk_keys.len() {
         let key = s.dirty_chunk_keys[i]
         if s.chunks.remove(key) is .Some(ch) {
             if ch.disk_dirty {
-                if crimson.persist.save_chunk_mca_dim_be(wdir, 0, ch, s.anvil_lut, sv_chests, sv_furnaces, sv_signs, mut s.tx.cs, mut s.tx.cbuf) {
+                if crimson.persist.save_chunk_mca_dim_be(wdir, 0, ch, s.anvil_lut, sv_chests_ow, sv_furnaces_ow, sv_signs_ow, mut s.tx.cs, mut s.tx.cbuf) {
                     let rk = crimson.chunk.chunk_key(crimson.chunk.floor_div(ch.cx, 32), crimson.chunk.floor_div(ch.cz, 32))
                     let _ = s.missing_regions.remove(rk)
                     ch.disk_dirty = false
@@ -543,7 +593,7 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
         let key = s.dirty_nether_keys[i]
         if s.nether_chunks.remove(key) is .Some(ch) {
             if ch.disk_dirty {
-                if crimson.persist.save_chunk_mca_dim_be(wdir, -1, ch, s.anvil_lut, sv_chests, sv_furnaces, sv_signs, mut s.tx.cs, mut s.tx.cbuf) {
+                if crimson.persist.save_chunk_mca_dim_be(wdir, -1, ch, s.anvil_lut, sv_chests_ne, sv_furnaces_ne, sv_signs_ne, mut s.tx.cs, mut s.tx.cbuf) {
                     ch.disk_dirty = false
                     saved_chunks += 1
                 }
@@ -556,7 +606,7 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
         let key = s.dirty_end_keys[i]
         if s.end_chunks.remove(key) is .Some(ch) {
             if ch.disk_dirty {
-                if crimson.persist.save_chunk_mca_dim_be(wdir, 1, ch, s.anvil_lut, sv_chests, sv_furnaces, sv_signs, mut s.tx.cs, mut s.tx.cbuf) {
+                if crimson.persist.save_chunk_mca_dim_be(wdir, 1, ch, s.anvil_lut, sv_chests_en, sv_furnaces_en, sv_signs_en, mut s.tx.cs, mut s.tx.cbuf) {
                     ch.disk_dirty = false
                     saved_chunks += 1
                 }
@@ -612,41 +662,51 @@ fn save_all_world(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
 
 fn ingest_mca_block_entities(
     mut s: Server,
+    dim: i32,
     oc: Vec<crimson.persist.SavedChest>,
     of: Vec<crimson.persist.SavedFurnace>,
     os: Vec<crimson.anvil_entities.AnvilSavedSign>,
 ) {
+    let ndim = if dim == -1 || dim == crimson.sim.DIM_THE_NETHER { crimson.sim.DIM_THE_NETHER }
+        else if dim == 1 || dim == crimson.sim.DIM_THE_END { crimson.sim.DIM_THE_END }
+        else { crimson.sim.DIM_OVERWORLD }
     for i in 0u64..oc.len() {
         let sc = oc[i]
-        if s.chests.get_view(sc.pos_key) is .None {
+        let (cx_b, cy_b, cz_b) = crimson.proto.unpack_block_pos(sc.pos_key)
+        let dpk = crimson.proto.pack_dim_block_pos(ndim, cx_b, cy_b, cz_b)
+        if s.chests.get_view(dpk) is .None {
             let copy: Vec<crimson.survival.ItemStack> = Vec.with_capacity(27)
             for k in 0u64..sc.slots.len() { copy.push(sc.slots[k]) }
-            s.chests.insert(sc.pos_key, move copy)
-            s.chest_keys.push(sc.pos_key)
+            s.chests.insert(dpk, move copy)
+            s.chest_keys.push(dpk)
         }
     }
     for i in 0u64..of.len() {
         let sf = of[i]
-        if s.furnaces.get_view(sf.pos_key) is .None {
-            s.furnaces.insert(sf.pos_key, FurnaceState {
+        let (fx_b, fy_b, fz_b) = crimson.proto.unpack_block_pos(sf.pos_key)
+        let dpk = crimson.proto.pack_dim_block_pos(ndim, fx_b, fy_b, fz_b)
+        if s.furnaces.get_view(dpk) is .None {
+            s.furnaces.insert(dpk, FurnaceState {
                 input: sf.input, fuel: sf.fuel, output: sf.output,
                 burn_time: sf.burn_time, burn_total: sf.burn_total, cook_time: sf.cook_time,
                 kind: sf.kind,
             })
-            s.furnace_keys.push(sf.pos_key)
+            s.furnace_keys.push(dpk)
         }
     }
     for i in 0u64..os.len() {
         let sg = os[i]
-        if s.signs.get_view(sg.pos_key) is .None {
-            s.signs.insert(sg.pos_key, SignData {
+        let (sx_b, sy_b, sz_b) = crimson.proto.unpack_block_pos(sg.pos_key)
+        let dpk = crimson.proto.pack_dim_block_pos(ndim, sx_b, sy_b, sz_b)
+        if s.signs.get_view(dpk) is .None {
+            s.signs.insert(dpk, SignData {
                 front: [sg.l0.clone(), sg.l1.clone(), sg.l2.clone(), sg.l3.clone()],
                 back: [sg.b0.clone(), sg.b1.clone(), sg.b2.clone(), sg.b3.clone()],
                 be_kind: 7,
                 waxed: false,
                 front_color: "black", front_glow: false, back_color: "black", back_glow: false,
             })
-            s.sign_keys.push(sg.pos_key)
+            s.sign_keys.push(dpk)
         }
     }
 }
@@ -667,7 +727,7 @@ fn load_chunk_mca_into_server(
         mut oc, mut of, mut os,
     )
     if oc.len() > 0u64 || of.len() > 0u64 || os.len() > 0u64 {
-        ingest_mca_block_entities(mut s, oc, of, os)
+        ingest_mca_block_entities(mut s, dim, oc, of, os)
     }
     loaded
 }

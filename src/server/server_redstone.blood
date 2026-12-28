@@ -389,11 +389,23 @@ fn process_fluid_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: i32,
         for lz in 0..sz.to_u64() {
             for lx in 0..sx.to_u64() {
                 let ns = crimson_entities.fluids_fire.ff_get(w, lx.to_i32(), ly.to_i32(), lz.to_i32())
-                if ns != orig[idx] {
-                    set_block_world_bcast(mut s, mut poll, dim, ox + lx.to_i32(), oy + ly.to_i32(), oz + lz.to_i32(), ns)
+                let os_f = orig[idx]
+                if ns != os_f {
+                    let wx_f = ox + lx.to_i32()
+                    let wy_f = oy + ly.to_i32()
+                    let wz_f = oz + lz.to_i32()
+                    let was_fragile = os_f != 0u16 && !(os_f >= 89u16 && os_f <= 120u16) && !(os_f >= 4931u16 && os_f <= 5443u16)
+                    if was_fragile && ns >= 89u16 && ns <= 120u16 && gr_bool(s, "do_tile_drops") {
+                        let drop_id = s.survival.block_drop(os_f)
+                        if drop_id > 0 {
+                            spawn_item_entity_world(mut s, mut poll, dim, crimson.survival.ItemStack.of(drop_id, 1u8), wx_f.to_f64() + 0.5, wy_f.to_f64() + 0.25, wz_f.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+                        }
+                    }
+                    set_block_world_bcast(mut s, mut poll, dim, wx_f, wy_f, wz_f, ns)
+                    if was_fragile { on_block_changed(mut s, dim, wx_f, wy_f, wz_f) }
                     if ns.to_u64() < s.ff_tables.states.len() && s.ff_tables.states[ns.to_u64()].block_id == fire_bid {
                         let fdelay = 30i64 + (next_rand(mut s) % 10u64).to_i64()
-                        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + fdelay, dim, ox + lx.to_i32(), oy + ly.to_i32(), oz + lz.to_i32(), crimson.sim.TICK_FLUID)
+                        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + fdelay, dim, wx_f, wy_f, wz_f, crimson.sim.TICK_FLUID)
                     }
                 }
                 idx += 1u64
@@ -621,7 +633,7 @@ fn explode_ex(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f6
                             }
                             rem -= (res + 0.3f32) * 0.3f32
                             if rem > 0.0f32 {
-                                let pk = crimson.proto.pack_block_pos(wx, wy, wz)
+                                let pk = crimson.proto.pack_dim_block_pos(dim, wx, wy, wz)
                                 if !blown_keys.contains(pk) {
                                     blown_keys.insert(pk)
                                     blown_x.push(wx)
@@ -658,7 +670,7 @@ fn explode_ex(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f6
         crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, wx, wy, wz, crimson.blocks.AIR)
         broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
         on_block_changed(mut s, dim, wx, wy, wz)
-        let epk = crimson.proto.pack_block_pos(wx, wy, wz)
+        let epk = crimson.proto.pack_dim_block_pos(dim, wx, wy, wz)
         close_block_container_viewers(mut s, mut poll, dim, epk, -1)
         let shulker_dropped = false
         if s.chests.remove(epk) is .Some(ch) {
@@ -935,7 +947,7 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
     let fdy: i32 = if d_dir == 4u16 { 1 } else if d_dir == 5u16 { -1 } else { 0 }
     let fdz: i32 = if d_dir == 2u16 { 1 } else if d_dir == 0u16 { -1 } else { 0 }
     let tx_d = px_p + fdx; let ty_d = py_p + fdy; let tz_d = pz_p + fdz
-    let dpk = crimson.proto.pack_block_pos(px_p, py_p, pz_p)
+    let dpk = crimson.proto.pack_dim_block_pos(dim, px_p, py_p, pz_p)
     if s.dispensers.remove(dpk) is .Some(dp) {
         let chosen: i64 = -1i64
         for si_d in 0u64..dp.len() {
@@ -1039,7 +1051,7 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
             if !is_disp && !handled_d {
                 // Dropper inserts directly into a facing container (chest/barrel/hopper/dispenser/furnace)!
                 let target_st_d = world_get_block_dim(s, dim, tx_d, ty_d, tz_d)
-                let target_pk_d = crimson.proto.pack_block_pos(tx_d, ty_d, tz_d)
+                let target_pk_d = crimson.proto.pack_dim_block_pos(dim, tx_d, ty_d, tz_d)
                 let ins_ok = hopper_try_insert_target(mut s, dim, tx_d, ty_d, tz_d, target_pk_d, target_st_d, fdy == -1, crimson.survival.ItemStack.with_count(dst, 1u8))
                 if ins_ok {
                     dp[ci_u] = if dst.count > 1u8 { crimson.survival.ItemStack.with_count(dst, dst.count - 1u8) } else { crimson.survival.ItemStack.empty() }
@@ -1113,7 +1125,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                 let wx = ox + lx.to_i32()
                 let wy = oy + ly.to_i32()
                 let wz = oz + lz.to_i32()
-                let pk = crimson.proto.pack_block_pos(wx, wy, wz)
+                let pk = crimson.proto.pack_dim_block_pos(dim, wx, wy, wz)
                 let sig = 0i32
                 if s.chests.get_view(pk) is .Some(ch) {
                     let non_empty = 0i32
@@ -1301,6 +1313,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
     // Write back every changed block, ignite any triggered TNT, fire triggered dispensers/droppers, and enforce Java 0/1-tick Sticky Piston block-drop!
     let spit_pistons: Vec<(i32, i32, i32, u16)> = []
     let fired_dispensers: Vec<(i32, i32, i32, u16)> = []
+    let extended_pistons: Vec<(i32, i32, i32, u16)> = []
     let idx: u64 = 0u64
     for ly in 0..sy.to_u64() {
         for lz in 0..sz.to_u64() {
@@ -1322,12 +1335,14 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                     {
                         fired_dispensers.push((wx, wy, wz, ns))
                     }
-                    // Track sticky/normal piston extend tick from RedstoneWorld
+                    // Track sticky/normal piston extend tick from RedstoneWorld + push intersecting entities
                     if (ns >= 2350u16 && ns <= 2355u16 && os >= 2356u16 && os <= 2361u16)
                         || (ns >= 2373u16 && ns <= 2378u16 && os >= 2379u16 && os <= 2384u16) {
-                        s.piston_ext_tick.insert(crimson.proto.pack_block_pos(wx, wy, wz), s.tick_count)
+                        s.piston_ext_tick.insert(crimson.proto.pack_dim_block_pos(dim, wx, wy, wz), s.tick_count)
+                        let pdir_w = if ns >= 2373u16 { ns - 2373u16 } else { ns - 2350u16 }
+                        extended_pistons.push((wx, wy, wz, pdir_w))
                     } else if os >= 2350u16 && os <= 2355u16 && ns >= 2356u16 && ns <= 2361u16 {
-                        let ppk_w = crimson.proto.pack_block_pos(wx, wy, wz)
+                        let ppk_w = crimson.proto.pack_dim_block_pos(dim, wx, wy, wz)
                         let ext_t_w = s.piston_ext_tick.get(ppk_w) ?? -100i64
                         if crimson.tech_mechanics.sticky_piston_should_drop_block(ext_t_w, s.tick_count) {
                             spit_pistons.push((lx.to_i32(), ly.to_i32(), lz.to_i32(), os - 2350u16))
@@ -1335,6 +1350,57 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                     }
                 }
                 idx += 1u64
+            }
+        }
+    }
+    for epi in 0u64..extended_pistons.len() {
+        let (epx, epy, epz, epdir) = extended_pistons[epi]
+        // Piston facing order: 0=north(-Z), 1=east(+X), 2=south(+Z), 3=west(-X), 4=up(+Y), 5=down(-Y)
+        let fdx: i32 = if epdir == 1u16 { 1 } else if epdir == 3u16 { -1 } else { 0 }
+        let fdy: i32 = if epdir == 4u16 { 1 } else if epdir == 5u16 { -1 } else { 0 }
+        let fdz: i32 = if epdir == 2u16 { 1 } else if epdir == 0u16 { -1 } else { 0 }
+        let bthr_p = crimson.proto.COMPRESSION_THRESHOLD
+        for mi_p in 0u64..s.mobs.len() {
+            let mp = s.mobs[mi_p]
+            if mp.dead || mp.dim != dim { continue }
+            let mbx = floor_coord(mp.x); let mby = floor_coord(mp.y); let mbz = floor_coord(mp.z)
+            let hit_m = false
+            for step in 1..=13i32 {
+                let tx = epx + fdx * step; let ty = epy + fdy * step; let tz = epz + fdz * step
+                if step > 1 {
+                    let st_c = world_get_block_dim(s, dim, tx, ty, tz)
+                    if st_c == 0u16 { break }
+                }
+                if mbx == tx && mby == ty && mbz == tz { hit_m = true; break }
+            }
+            if hit_m {
+                mp.x += fdx.to_f64(); mp.y += fdy.to_f64(); mp.z += fdz.to_f64()
+                if fdy > 0 { mp.vy = 0.5 }
+                s.mobs[mi_p] = mp
+                s.bcast.clear()
+                crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr_p, mp.eid, mp.x, mp.y, mp.z, mp.yaw, mp.pitch, mp.yaw, mp.on_ground)
+                broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+            }
+        }
+        for ii_p in 0u64..s.items.len() {
+            let ip = s.items[ii_p]
+            if ip.dead || ip.dim != dim { continue }
+            let ibx = floor_coord(ip.x); let iby = floor_coord(ip.y); let ibz = floor_coord(ip.z)
+            let hit_i = false
+            for step in 1..=13i32 {
+                let tx = epx + fdx * step; let ty = epy + fdy * step; let tz = epz + fdz * step
+                if step > 1 {
+                    let st_c = world_get_block_dim(s, dim, tx, ty, tz)
+                    if st_c == 0u16 { break }
+                }
+                if ibx == tx && iby == ty && ibz == tz { hit_i = true; break }
+            }
+            if hit_i {
+                ip.x += fdx.to_f64(); ip.y += fdy.to_f64(); ip.z += fdz.to_f64()
+                s.items[ii_p] = ip
+                s.bcast.clear()
+                crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr_p, ip.eid, ip.x, ip.y, ip.z, 0.0f32, 0.0f32, 0.0f32, false)
+                broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
             }
         }
     }
@@ -1443,7 +1509,48 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                             let head_st = 2387u16 + dir_i * 4u16 + (if is_sticky_p { 1u16 } else { 0u16 })
                             set_block_world_bcast(mut s, mut poll, dim, px_p + fdx, py_p + fdy, pz_p + fdz, head_st)
                             set_block_world_bcast(mut s, mut poll, dim, px_p, py_p, pz_p, base_p + dir_i)
-                            s.piston_ext_tick.insert(crimson.proto.pack_block_pos(px_p, py_p, pz_p), s.tick_count)
+                            s.piston_ext_tick.insert(crimson.proto.pack_dim_block_pos(dim, px_p, py_p, pz_p), s.tick_count)
+                            // Push mobs & dropped items intersecting the piston head or pushed block destinations!
+                            let bthr_p = crimson.proto.COMPRESSION_THRESHOLD
+                            for mi_p in 0u64..s.mobs.len() {
+                                let mp = s.mobs[mi_p]
+                                if mp.dead || mp.dim != dim { continue }
+                                let mbx = floor_coord(mp.x); let mby = floor_coord(mp.y); let mbz = floor_coord(mp.z)
+                                let hit_m = (mbx == px_p + fdx && mby == py_p + fdy && mbz == pz_p + fdz)
+                                if !hit_m {
+                                    for ci_e in 0u64..cluster.len() {
+                                        let pb = cluster[ci_e]
+                                        if mbx == pb.x + fdx && mby == pb.y + fdy && mbz == pb.z + fdz { hit_m = true; break }
+                                    }
+                                }
+                                if hit_m {
+                                    mp.x += fdx.to_f64(); mp.y += fdy.to_f64(); mp.z += fdz.to_f64()
+                                    if fdy > 0 { mp.vy = 0.5 }
+                                    s.mobs[mi_p] = mp
+                                    s.bcast.clear()
+                                    crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr_p, mp.eid, mp.x, mp.y, mp.z, mp.yaw, mp.pitch, mp.yaw, mp.on_ground)
+                                    broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                                }
+                            }
+                            for ii_p in 0u64..s.items.len() {
+                                let ip = s.items[ii_p]
+                                if ip.dead || ip.dim != dim { continue }
+                                let ibx = floor_coord(ip.x); let iby = floor_coord(ip.y); let ibz = floor_coord(ip.z)
+                                let hit_i = (ibx == px_p + fdx && iby == py_p + fdy && ibz == pz_p + fdz)
+                                if !hit_i {
+                                    for ci_e in 0u64..cluster.len() {
+                                        let pb = cluster[ci_e]
+                                        if ibx == pb.x + fdx && iby == pb.y + fdy && ibz == pb.z + fdz { hit_i = true; break }
+                                    }
+                                }
+                                if hit_i {
+                                    ip.x += fdx.to_f64(); ip.y += fdy.to_f64(); ip.z += fdz.to_f64()
+                                    s.items[ii_p] = ip
+                                    s.bcast.clear()
+                                    crimson.packets.write_entity_position_sync(mut s.bcast, mut s.tx, bthr_p, ip.eid, ip.x, ip.y, ip.z, 0.0f32, 0.0f32, 0.0f32, false)
+                                    broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                                }
+                            }
                         }
                     } else if !p_pow && is_ext {
                         // Retract piston_head; Java 0-tick/1-tick Sticky Piston drops attached block when depowered within <= 1 tick!
@@ -1451,7 +1558,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                         if hst >= 2385u16 && hst <= 2408u16 {
                             set_block_world_bcast(mut s, mut poll, dim, px_p + fdx, py_p + fdy, pz_p + fdz, 0u16)
                         }
-                        let ppk = crimson.proto.pack_block_pos(px_p, py_p, pz_p)
+                        let ppk = crimson.proto.pack_dim_block_pos(dim, px_p, py_p, pz_p)
                         let ext_t = s.piston_ext_tick.get(ppk) ?? -100i64
                         let spit_block = crimson.tech_mechanics.sticky_piston_should_drop_block(ext_t, s.tick_count)
                         if is_sticky_p && !spit_block {
@@ -1509,7 +1616,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                         if crimson.sim.is_redstone_power_source(cnst) || crimson.sim.wire_powers_toward(cnst, -c_offs[pi_c*3u64], -c_offs[pi_c*3u64+1u64], -c_offs[pi_c*3u64+2u64]) || (crimson.sim.is_button(cnst) && crimson.sim.is_button_powered(cnst)) || (crimson.sim.is_lever(cnst) && crimson.sim.is_lever_powered(cnst)) { cb_pow = true; break }
                     }
                     if cb_pow {
-                        let cb_pk = crimson.proto.pack_block_pos(px_p, py_p, pz_p)
+                        let cb_pk = crimson.proto.pack_dim_block_pos(dim, px_p, py_p, pz_p)
                         let cb_cmd = s.cmd_blocks.get(cb_pk) ?? ""
                         if cb_cmd.len() > 0u64 {
                             let clean_cb = try { std.text.strip_prefix(cb_cmd, "/")? } catch { _ => cb_cmd }
@@ -1616,7 +1723,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                         }
                     }
                     if powered_c {
-                        let cpk = crimson.proto.pack_block_pos(cx_c, cy_c, cz_c)
+                        let cpk = crimson.proto.pack_dim_block_pos(dim, cx_c, cy_c, cz_c)
                         if s.dispensers.remove(cpk) is .Some(dp) {
                             let cgrid: Vec<crimson_entities.recipes_be.Stack> = []
                             for gi in 0..9u64 { cgrid.push(to_recipe_stack(dp[gi])) }

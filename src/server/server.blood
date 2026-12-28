@@ -1414,6 +1414,25 @@ fn drop_conn(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.P
                 s.pending_final_sends.push((fd, move fin))
             }
             if c.state == .Play {
+                // Return cursor-carried, crafting grid, and workstation temp items to inventory (or drop) BEFORE saving!
+                close_open_container(mut s, mut poll, mut c)
+                // Dismount any vehicle cleanly so it doesn't stay permanently occupied!
+                if c.riding_eid >= 0 {
+                    let veid = c.riding_eid
+                    c.riding_eid = -1
+                    for vi in 0..s.vehicles.len() {
+                        if s.vehicles[vi].eid == veid {
+                            let v = s.vehicles[vi]
+                            v.rider_fd = -1
+                            s.vehicles[vi] = v
+                            break
+                        }
+                    }
+                    let empty_p: Vec<i32> = []
+                    s.bcast.clear()
+                    crimson.packets.write_set_passengers(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, veid, empty_p)
+                    broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), fd)
+                }
                 // Save player position, gamemode, health, inventory to playerdata/<uuid>.dat!
                 save_conn_playerdata(mut s, c)
                 if s.online_play > 0 { s.online_play -= 1 }
