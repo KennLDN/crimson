@@ -3051,6 +3051,9 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                 killed_cnt += 1
             }
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Killed $killed_cnt entities")
+        } else if parts.len() >= 2 && !name_eq_ci(parts[1], c.name) {
+            s.last_cmd_result = 0
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "No entity was found")
         } else {
             apply_damage(mut s, mut poll, mut c, 1000.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
         }

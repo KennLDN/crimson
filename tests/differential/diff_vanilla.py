@@ -21,7 +21,7 @@ ROOT = Path("/home/kenn/projects/crimson")
 sys.path.insert(0, str(ROOT / "tests" / "protocol"))
 import e2e_protocol779 as proto
 
-JDK25_JAVA = "/home/kenn/projects/minecraft-mods/modpacks/clod-disaster-140-mods/toolchain/jdk-25/bin/java"
+JDK25_JAVA = "/home/kenn/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/java/java-runtime-epsilon/bin/java"
 VANILLA_JAR = ROOT / "ref" / "server-26.4.1.jar"
 CRIMSON_BIN = ROOT / "crimson"
 WORK_BASE = Path("/home/kenn/projects/crimson-diff-work")
