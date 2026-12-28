@@ -331,7 +331,14 @@ async def main():
             await bot.pump(0.25)
         bot.chats.clear()
         bot.block_updates.clear()
-        await bot.dig_block(1, 100, -1, seq=1)
+        # A chunk that is being relit reads as air for a moment, and digging air fires no event: dig again until it is
+        # back. A block that was really broken stays air, so it never gets the deny message and still fails here.
+        for attempt in range(20):
+            await bot.dig_block(1, 100, -1, seq=1 + attempt)
+            if bot.chats:
+                break
+            print("  (chunk busy, digging again)")
+            await bot.pump(0.25)
         assert any("[WASM Guard] Spawn area is protected!" in m for m in bot.chats), f"Missing WASM guard deny: {bot.chats}"
         assert bot.block_updates.get((1, 100, -1), -1) != 0, f"Protected block turned to air! {bot.block_updates}"
         bot.chats.clear()
