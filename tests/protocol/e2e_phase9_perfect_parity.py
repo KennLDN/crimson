@@ -608,12 +608,8 @@ def t91_survival_audit_regressions(host, port):
 
         px, py, pz = int(math.floor(b.x)), 155, int(math.floor(b.z))
         # Build safe test platform at y=154
-        for dx in range(-2, 7):
-            for dz in range(-2, 5):
-                b.send_command(f"setblock {px+dx} {py-1} {pz+dz} stone")
-                b.send_command(f"setblock {px+dx} {py} {pz+dz} air")
-                b.send_command(f"setblock {px+dx} {py+1} {pz+dz} air")
-                b.send_command(f"setblock {px+dx} {py+2} {pz+dz} air")
+        b.send_command(f"fill {px-2} {py-1} {pz-2} {px+6} {py-1} {pz+4} stone")
+        b.send_command(f"fill {px-2} {py} {pz-2} {px+6} {py+2} {pz+4} air")
         b.send_command(f"tp AuditSurvBot {px + 0.5} {py} {pz + 0.5}")
         b.pump(0.4)
 

@@ -3134,7 +3134,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                     if nbt_part.len() >= 2u64 {
                         apply_setblock_snbt(mut s, mut poll, mut c, bx, by, bz, st, nbt_part)
                     }
-                    on_block_changed(mut s, c.dim, bx, by, bz)
+                    on_block_changed_ex(mut s, c.dim, bx, by, bz, false)
                     if st != 0u16 && s.tables.is_solid(st) {
                         let c_dxs: [i32; 4] = [1, -1, 0, 0]
                         let c_dzs: [i32; 4] = [0, 0, 1, -1]
@@ -3154,6 +3154,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                             }
                         }
                     }
+                    process_redstone_tick(mut s, mut poll, c.dim, bx, by, bz)
                     s.last_cmd_result = 1
                     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set ($bx, $by, $bz) to $raw_spec")
                     true
