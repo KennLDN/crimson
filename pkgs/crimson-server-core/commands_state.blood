@@ -911,6 +911,32 @@ pub fn exec_tokens(mut st: ServerState, toks: Vec<Vec<u8>>, off: u64, ox: f64, o
             if cmd_bytes_eq_str(act, "add") && n >= 5u64 {
                 st.scoreboard.objectives.push(ScoreObjective { name: toks[off + 3u64].clone(), criteria: toks[off + 4u64].clone() })
                 return 1i32
+            } else if cmd_bytes_eq_str(act, "remove") && n >= 4u64 {
+                let target_o = toks[off + 3u64]
+                let found_o = false
+                let kept_objs: Vec<ScoreObjective> = Vec.new()
+                for oi in 0u64..st.scoreboard.objectives.len() {
+                    if cmd_bytes_eq(st.scoreboard.objectives[oi].name, target_o) {
+                        found_o = true
+                    } else {
+                        kept_objs.push(st.scoreboard.objectives[oi].clone())
+                    }
+                }
+                if !found_o { return -1i32 }
+                st.scoreboard.objectives = kept_objs
+                let kept_sc: Vec<ScoreEntry> = Vec.new()
+                for si in 0u64..st.scoreboard.scores.len() {
+                    if !cmd_bytes_eq(st.scoreboard.scores[si].objective, target_o) {
+                        kept_sc.push(st.scoreboard.scores[si].clone())
+                    }
+                }
+                st.scoreboard.scores = kept_sc
+                for di in 0u64..st.scoreboard.display_slots.len() {
+                    if cmd_bytes_eq(st.scoreboard.display_slots[di], target_o) {
+                        st.scoreboard.display_slots[di] = Vec.new()
+                    }
+                }
+                return 1i32
             } else if cmd_bytes_eq_str(act, "setdisplay") && n >= 4u64 {
                 let slot_t = toks[off + 3u64]
                 let obj_t = if n >= 5u64 { toks[off + 4u64].clone() } else { Vec.new() }
@@ -936,8 +962,21 @@ pub fn exec_tokens(mut st: ServerState, toks: Vec<Vec<u8>>, off: u64, ox: f64, o
             } else if cmd_bytes_eq_str(act, "get") && n >= 5u64 {
                 return sb_get_score(st.scoreboard, toks[off + 3u64], toks[off + 4u64])
             } else if cmd_bytes_eq_str(act, "reset") && n >= 4u64 {
-                if n >= 5u64 { sb_set_score(mut st.scoreboard, toks[off + 3u64], toks[off + 4u64], 0i32) }
-                return 1i32
+                let h_r = toks[off + 3u64]
+                let has_o = n >= 5u64
+                let kept_r: Vec<ScoreEntry> = Vec.new()
+                let rem_r: i32 = 0i32
+                for si in 0u64..st.scoreboard.scores.len() {
+                    let match_h = cmd_bytes_eq(st.scoreboard.scores[si].holder, h_r)
+                    let match_o = if has_o { cmd_bytes_eq(st.scoreboard.scores[si].objective, toks[off + 4u64]) } else { true }
+                    if match_h && match_o {
+                        rem_r = rem_r + 1i32
+                    } else {
+                        kept_r.push(st.scoreboard.scores[si].clone())
+                    }
+                }
+                st.scoreboard.scores = kept_r
+                return if rem_r > 0i32 { rem_r } else { 1i32 }
             } else if cmd_bytes_eq_str(act, "operation") && n >= 8u64 {
                 return sb_operation(mut st.scoreboard, toks[off + 3u64], toks[off + 4u64], toks[off + 5u64], toks[off + 6u64], toks[off + 7u64])
             }

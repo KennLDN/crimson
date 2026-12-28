@@ -3335,26 +3335,64 @@ fn handle_tp_peer_or_self(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
     }
 }
 
+fn clear_inv_matching(mut inv: crimson.survival.Inventory, filter_iid: i32, max_cnt: i32) -> i32 {
+    let total: i32 = 0
+    for si in 0u64..inv.slots.len() {
+        let st = inv.slots[si]
+        if st.is_empty() { continue }
+        if filter_iid >= 0 && st.item_id != filter_iid { continue }
+        if max_cnt == 0 {
+            total += st.count.to_i32()
+        } else if max_cnt < 0 {
+            total += st.count.to_i32()
+            inv.slots[si] = crimson.survival.ItemStack.empty()
+        } else {
+            let need = max_cnt - total
+            if need <= 0 { break }
+            let have = st.count.to_i32()
+            if have <= need {
+                total += have
+                inv.slots[si] = crimson.survival.ItemStack.empty()
+            } else {
+                total += need
+                inv.slots[si] = crimson.survival.ItemStack.with_count(st, (have - need).to_u8())
+                break
+            }
+        }
+    }
+    total
+}
+
 fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts: Vec<str>) needs { std.sys.Poll, std.sys.Net } {
     let thr = c.compression_threshold
+    let filter_iid: i32 = -1
+    if parts.len() >= 3 {
+        let short_i = strip_mc_prefix(parts[2])
+        if s.survival.item_by_name.get_view(short_i) is .Some(iid) {
+            filter_iid = iid + 0
+        } else {
+            s.last_cmd_result = 0
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Unknown item: ${parts[2]}")
+            return
+        }
+    }
+    let max_cnt: i32 = if parts.len() >= 4 {
+        try { std.num.parse_i64(parts[3])?.to_i32() } catch { _ => -1 }
+    } else { -1 }
     if parts.len() >= 2 && parts[1] != "@s" && parts[1] != "@p" && parts[1] != c.name {
         let pfd = find_peer_fd_by_name(mut s, parts[1], c.fd)
         if pfd >= 0 {
             let oidx = pfd.to_u64()
             let held = std.Vec.replace(mut s.conns, oidx, .None) ?? .None
             if held is .Some(other) {
-                let cleared = 0
-                for si in 0u64..other.inv.slots.len() {
-                    if !other.inv.slots[si].is_empty() {
-                        cleared += other.inv.slots[si].count.to_i32()
-                        other.inv.slots[si] = crimson.survival.ItemStack.empty()
-                    }
+                let cleared = clear_inv_matching(mut other.inv, filter_iid, max_cnt)
+                if max_cnt != 0 && cleared > 0 {
+                    let st_id = crimson.survival.Inventory.next_state(mut other.inv)
+                    crimson.packets.write_container_set_content(mut other.outbox, mut s.tx, other.compression_threshold, 0, st_id, other.inv.slots, other.inv.carried)
+                    sync_player_armor_attributes(mut s, mut other)
+                    broadcast_player_equipment(mut s, mut poll, other)
+                    flush_or_dirty(mut s, mut poll, mut other)
                 }
-                let st_id = crimson.survival.Inventory.next_state(mut other.inv)
-                crimson.packets.write_container_set_content(mut other.outbox, mut s.tx, other.compression_threshold, 0, st_id, other.inv.slots, other.inv.carried)
-                sync_player_armor_attributes(mut s, mut other)
-                broadcast_player_equipment(mut s, mut poll, other)
-                flush_or_dirty(mut s, mut poll, mut other)
                 let onm = other.name.clone()
                 let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
                 s.last_cmd_result = cleared
@@ -3363,17 +3401,13 @@ fn handle_clear_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts:
             }
         }
     }
-    let cleared = 0
-    for si in 0u64..c.inv.slots.len() {
-        if !c.inv.slots[si].is_empty() {
-            cleared += c.inv.slots[si].count.to_i32()
-            c.inv.slots[si] = crimson.survival.ItemStack.empty()
-        }
+    let cleared = clear_inv_matching(mut c.inv, filter_iid, max_cnt)
+    if max_cnt != 0 && cleared > 0 {
+        let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+        crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
+        sync_player_armor_attributes(mut s, mut c)
+        broadcast_player_equipment(mut s, mut poll, c)
     }
-    let st_id = crimson.survival.Inventory.next_state(mut c.inv)
-    crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
-    sync_player_armor_attributes(mut s, mut c)
-    broadcast_player_equipment(mut s, mut poll, c)
     s.last_cmd_result = cleared
     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Removed $cleared item(s) from ${c.name}")
 }
@@ -4331,6 +4365,23 @@ fn tick_player_wave13_env(
     feet_st: u16,
     below_env: u16,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    // Exact Vanilla World Border outside damage (with smooth lerp size!)
+    let wb_sz = crimson_server_core.wb_size_at(s.srv_state.border, s.tick_count)
+    if s.srv_state.border.size != wb_sz { s.srv_state.border.size = wb_sz }
+    let half_wb = wb_sz * 0.5
+    let wb_dx = if c.x > s.srv_state.border.cx + half_wb { c.x - (s.srv_state.border.cx + half_wb) }
+        else if c.x < s.srv_state.border.cx - half_wb { (s.srv_state.border.cx - half_wb) - c.x }
+        else { 0.0 }
+    let wb_dz = if c.z > s.srv_state.border.cz + half_wb { c.z - (s.srv_state.border.cz + half_wb) }
+        else if c.z < s.srv_state.border.cz - half_wb { (s.srv_state.border.cz - half_wb) - c.z }
+        else { 0.0 }
+    let wb_out = if wb_dx > wb_dz { wb_dx } else { wb_dz }
+    let wb_excess = wb_out - s.srv_state.border.safe_zone
+    if wb_excess > 0.0 && s.srv_state.border.damage_per_block > 0.0 && (s.tick_count % 10i64) == 0i64 {
+        let raw_wb = (wb_excess * s.srv_state.border.damage_per_block).to_i32()
+        let wb_dmg: f32 = if raw_wb < 1 { 1.0f32 } else { raw_wb.to_f32() }
+        apply_damage(mut s, mut poll, mut c, wb_dmg, crimson.packets.DAMAGE_OUTSIDE_BORDER, -1, "suffocated in a wall")
+    }
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
     // R114: Cactus contact damage (blocks 9010..9025) when standing on or touching cactus!
     let touch_cactus = (s.tick_count % 10i64) == 0i64 && ((feet_st >= 9010u16 && feet_st <= 9025u16) || (below_env >= 9010u16 && below_env <= 9025u16))

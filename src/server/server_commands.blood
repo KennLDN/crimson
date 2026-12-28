@@ -766,6 +766,51 @@ fn entity_pos_dim_by_eid(s: Server, c: Conn, eid: i32) -> (bool, f64, f64, f64, 
     (false, 0.0, 0.0, 0.0, 0)
 }
 
+fn exec_block_matches(s: Server, actual_st: u16, raw_want: str) -> bool {
+    if raw_want.starts_with("#") {
+        let bkey = crimson.cmd_engine.str_slice(raw_want, 1u64, raw_want.len())
+        let act_bn = strip_mc_prefix(s.anvil_lut.state_block_name(actual_st))
+        if s.datapacks.block_tags.get_view(bkey) is .Some(btv) {
+            for bti in 0u64..btv.len() {
+                if strip_mc_prefix(btv[bti]) == act_bn { return true }
+            }
+        }
+        return false
+    }
+    let br_idx: i64 = -1i64
+    for bi in 0u64..raw_want.len() {
+        if raw_want.byte(bi) == 91u8 { br_idx = bi.to_i64(); break }
+    }
+    if br_idx > 0i64 {
+        let bname_raw = crimson.cmd_engine.str_slice(raw_want, 0u64, br_idx.to_u64())
+        let want_short = strip_mc_prefix(bname_raw)
+        let act_short = strip_mc_prefix(s.anvil_lut.state_block_name(actual_st))
+        if want_short != act_short { return false }
+        // Check each requested k=v property against actual_st's full properties via anvil_lut!
+        let full_bname = "minecraft:$want_short"
+        let pkeys: Vec<str> = []
+        let pvals: Vec<str> = []
+        let pos = br_idx.to_u64() + 1u64
+        let nlen = raw_want.len()
+        while pos < nlen && raw_want.byte(pos) != 93u8 {
+            let eq = pos
+            while eq < nlen && raw_want.byte(eq) != 61u8 && raw_want.byte(eq) != 93u8 { eq += 1u64 }
+            let end = eq + 1u64
+            while end < nlen && raw_want.byte(end) != 44u8 && raw_want.byte(end) != 93u8 { end += 1u64 }
+            if eq > pos && end > eq + 1u64 {
+                pkeys.push(crimson.cmd_engine.str_slice(raw_want, pos, eq))
+                pvals.push(crimson.cmd_engine.str_slice(raw_want, eq + 1u64, end))
+            }
+            pos = if end < nlen && raw_want.byte(end) == 44u8 { end + 1u64 } else { end }
+        }
+        return s.anvil_lut.state_matches_props(actual_st, pkeys, pvals)
+    }
+    let want_name = strip_mc_prefix(raw_want)
+    if want_name == "air" { return actual_st == 0u16 }
+    let act_short = strip_mc_prefix(s.anvil_lut.state_block_name(actual_st))
+    act_short == want_name
+}
+
 fn run_execute_chain(
     mut s: Server,
     mut poll: std.sys.Poller,
@@ -852,24 +897,7 @@ fn run_execute_chain(
             let bz = crimson.cmd_engine.parse_coord_i32(parts[pos_i + 4u64], floor_coord(ez))
             let raw_want = parts[pos_i + 5u64]
             let actual_st = world_get_block_dim(s, edim, bx, by, bz)
-            let matched = if raw_want.starts_with("#") {
-                let bkey = crimson.cmd_engine.str_slice(raw_want, 1u64, raw_want.len())
-                let act_bn = strip_mc_prefix(s.anvil_lut.state_block_name(actual_st))
-                let found_bt = false
-                if s.datapacks.block_tags.get_view(bkey) is .Some(btv) {
-                    for bti in 0u64..btv.len() {
-                        if strip_mc_prefix(btv[bti]) == act_bn { found_bt = true; break }
-                    }
-                }
-                found_bt
-            } else {
-                let want_name = strip_mc_prefix(raw_want)
-                if want_name == "air" {
-                    actual_st == 0u16
-                } else if lookup_block_default_state(s, want_name) is .Some(wst) {
-                    actual_st == wst
-                } else { false }
-            }
+            let matched = exec_block_matches(s, actual_st, raw_want)
             let pass = if invert { !matched } else { matched }
             if !pass { return 0 }
             if pos_i + 6u64 >= parts.len() { return 1 }
@@ -2791,6 +2819,24 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                     apply_damage(mut s, mut poll, mut c, 1000.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
                     killed += 1
                 } else {
+                    let killed_peer = false
+                    for pfi in 0u64..s.active_fds.len() {
+                        let pfd_k = s.active_fds[pfi]
+                        if pfd_k == c.fd { continue }
+                        let pidx_k = pfd_k.to_u64()
+                        let held_k = std.Vec.replace(mut s.conns, pidx_k, .None) ?? .None
+                        if held_k is .Some(other_k) {
+                            if other_k.state == .Play && other_k.entity_id == teid {
+                                apply_damage(mut s, mut poll, mut other_k, 1000.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
+                                flush_or_dirty(mut s, mut poll, mut other_k)
+                                killed += 1
+                                killed_peer = true
+                            }
+                            let _ = std.Vec.replace(mut s.conns, pidx_k, .Some(move other_k)) ?? .None
+                            if killed_peer { break }
+                        }
+                    }
+                    if killed_peer { continue }
                     for mi in 0u64..s.mobs.len() {
                         if !s.mobs[mi].dead && s.mobs[mi].eid == teid {
                             let km = s.mobs[mi]
@@ -3213,13 +3259,13 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Usage: /setblock <x> <y> <z> <block>")
         }
     } else if cmd == "fill" && parts.len() >= 8 {
-        let ok = try {
-            let x1 = std.num.parse_i64(parts[1])?.to_i32()
-            let y1 = std.num.parse_i64(parts[2])?.to_i32()
-            let z1 = std.num.parse_i64(parts[3])?.to_i32()
-            let x2 = std.num.parse_i64(parts[4])?.to_i32()
-            let y2 = std.num.parse_i64(parts[5])?.to_i32()
-            let z2 = std.num.parse_i64(parts[6])?.to_i32()
+        let ok = {
+            let x1 = crimson.cmd_engine.parse_coord_i32(parts[1], floor_coord(c.x))
+            let y1 = crimson.cmd_engine.parse_coord_i32(parts[2], floor_coord(c.y))
+            let z1 = crimson.cmd_engine.parse_coord_i32(parts[3], floor_coord(c.z))
+            let x2 = crimson.cmd_engine.parse_coord_i32(parts[4], floor_coord(c.x))
+            let y2 = crimson.cmd_engine.parse_coord_i32(parts[5], floor_coord(c.y))
+            let z2 = crimson.cmd_engine.parse_coord_i32(parts[6], floor_coord(c.z))
             let raw_spec = parts[7]
             let fmode = if parts.len() >= 9 { parts[8] } else { "replace" }
             let found_blk = false
@@ -3348,6 +3394,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                             on_block_changed(mut s, c.dim, xa, ya, za)
                             if xb != xa || yb != ya || zb != za { on_block_changed(mut s, c.dim, xb, yb, zb) }
                         }
+                        s.last_cmd_result = placed
                         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Successfully filled $placed block(s)")
                     } else {
                         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Too many blocks in the specified area")
@@ -3356,7 +3403,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                 crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Unknown block: $raw_spec")
             }
             true
-        } catch { _ => false }
+        }
         if !ok {
             crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Usage: /fill <x1> <y1> <z1> <x2> <y2> <z2> <block>")
         }

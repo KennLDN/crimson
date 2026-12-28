@@ -315,3 +315,22 @@ test "anvil_lut roundtrip states biomes items" {
     assert lut.item_name(dirt_id) == "minecraft:dirt"
     }
 }
+
+pub fn AnvilLut.state_matches_props(lut: AnvilLut, st: u16, pkeys: Vec<str>, pvals: Vec<str>) -> bool {
+    let idx = st.to_u64()
+    if idx >= lut.state_prop_off.len() { return false }
+    let off = lut.state_prop_off[idx].to_u64()
+    let cnt = lut.state_prop_len[idx].to_u64()
+    for qi in 0u64..pkeys.len() {
+        let qk = pkeys[qi]
+        let qv = pvals[qi]
+        let found = false
+        for pi in 0u64..cnt {
+            let k_s = lut.strings[lut.prop_key_sid[off + pi].to_u64()]
+            let v_s = lut.strings[lut.prop_val_sid[off + pi].to_u64()]
+            if k_s == qk && v_s == qv { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}

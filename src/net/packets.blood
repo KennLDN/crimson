@@ -19,6 +19,7 @@ pub const DAMAGE_MAGIC: i32 = 27
 pub const DAMAGE_MOB_ATTACK: i32 = 28
 pub const DAMAGE_ON_FIRE: i32 = 31
 pub const DAMAGE_OUT_OF_WORLD: i32 = 32
+pub const DAMAGE_OUTSIDE_BORDER: i32 = 33
 pub const DAMAGE_PLAYER_ATTACK: i32 = 34
 pub const DAMAGE_PLAYER_EXPLOSION: i32 = 35
 pub const DAMAGE_SONIC_BOOM: i32 = 36
