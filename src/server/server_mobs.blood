@@ -2535,6 +2535,19 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
 
         // Undead daylight sunburn handled cleanly via fire_ticks above (exact 1.0 HP / 20t)
 
+        // Snow Golem snow trail (Vanilla: places snow[layers=1]=8589 under feet when mob_griefing is true)
+        if m.kind == crimson.sim.ENTITY_SNOW_GOLEM && !m.dead && m.dim != crimson.sim.DIM_THE_NETHER && gr_bool(s, "mob_griefing") {
+            let sgx = floor_coord(m.x)
+            let sgy = floor_coord(m.y)
+            let sgz = floor_coord(m.z)
+            if world_get_block_dim(s, m.dim, sgx, sgy, sgz) == 0u16 {
+                let below_sg = world_get_block_dim(s, m.dim, sgx, sgy - 1, sgz)
+                if s.tables.is_solid(below_sg) && below_sg != 8597u16 && below_sg != 8589u16 {
+                    set_block_world_bcast(mut s, mut poll, m.dim, sgx, sgy, sgz, 8589u16)
+                }
+            }
+        }
+
         // Iron Golem hostile defense!
         if m.kind == crimson.sim.ENTITY_IRON_GOLEM {
             let best_h = -1i64

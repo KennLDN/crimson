@@ -172,8 +172,8 @@ fn on_block_changed(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32) {
         if crimson.sim.is_redstone_wire(st) || crimson.sim.is_redstone_power_source(st) || crimson.sim.is_lamp(st) || crimson.sim.is_any_door(st) || crimson.sim.is_tnt(st) || crimson.sim.is_lever(st) || crimson.sim.is_button(st) || (st >= 2350u16 && st <= 2384u16) || (st >= 13443u16 && st <= 13458u16) || (st >= 9117u16 && st <= 9180u16) || (st >= 8555u16 && st <= 8564u16) || (st >= 665u16 && st <= 676u16) || (st >= 13612u16 && st <= 13623u16) || (st >= 13493u16 && st <= 13502u16) || (st >= 34970u16 && st <= 35001u16) {
             crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, nx, ny, nz, crimson.sim.TICK_REDSTONE)
         }
-        // R50: Concrete Powder (19232..19247) & Dry Sponge (659) immediate fluid-contact tick!
-        if (st >= 19232u16 && st <= 19247u16) || st == 659u16 {
+        // R50: Concrete Powder (19232..19247), Dry Sponge (659), & Nether Portal (9100..=9101) validation tick!
+        if (st >= 19232u16 && st <= 19247u16) || st == 659u16 || crimson.sim.is_nether_portal(st) {
             crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
         }
         // Observer (17662..17673): detect neighbor update in front of facing direction -> 2-tick pulse!
@@ -223,6 +223,38 @@ fn on_block_changed(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32) {
 
 fn process_fluid_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: i32, y: i32, z: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let center_st = world_get_block_dim(s, dim, x, y, z)
+    // Vanilla Nether Portal collapse: if any of the 4 in-plane neighbors is neither obsidian(4925) nor same portal state, BFS-clear the portal!
+    if crimson.sim.is_nether_portal(center_st) {
+        let is_x_ax = center_st == crimson.sim.BLOCK_NETHER_PORTAL_X
+        let pdx: [i32; 4] = if is_x_ax { [1, -1, 0, 0] } else { [0, 0, 0, 0] }
+        let pdy: [i32; 4] = [0, 0, 1, -1]
+        let pdz: [i32; 4] = if is_x_ax { [0, 0, 0, 0] } else { [1, -1, 0, 0] }
+        let broken = false
+        for pi in 0u64..4u64 {
+            let nst = world_get_block_dim(s, dim, x + pdx[pi], y + pdy[pi], z + pdz[pi])
+            if nst != center_st && nst != 4925u16 {
+                broken = true
+                break
+            }
+        }
+        if broken {
+            let qx: Vec<i32> = [x]; let qy: Vec<i32> = [y]; let qz: Vec<i32> = [z]
+            let head: u64 = 0u64
+            set_block_world_bcast(mut s, mut poll, dim, x, y, z, 0u16)
+            while head < qx.len() && head < 512u64 {
+                let cx = qx[head]; let cy = qy[head]; let cz = qz[head]
+                head += 1u64
+                for pi in 0u64..4u64 {
+                    let nx = cx + pdx[pi]; let ny = cy + pdy[pi]; let nz = cz + pdz[pi]
+                    if world_get_block_dim(s, dim, nx, ny, nz) == center_st {
+                        set_block_world_bcast(mut s, mut poll, dim, nx, ny, nz, 0u16)
+                        qx.push(nx); qy.push(ny); qz.push(nz)
+                    }
+                }
+            }
+        }
+        return
+    }
     // R50a: Concrete Powder (19232..19247) touching water on any non-down side hardens to Concrete (st - 1392)!
     if center_st >= 19232u16 && center_st <= 19247u16 {
         let ndx: [i32; 5] = [1, -1, 0, 0, 0]
