@@ -2229,7 +2229,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                 let en = entries[ei]
                 if s.survival.item_by_name.get_view(crimson.cmd_engine.strip_ns(en.item_name)) is .Some(iid) {
                     let cnt_d = if en.count > 0u8 { en.count } else { 1u8 }
-                    let _ = crimson.survival.Inventory.add_item(mut c.inv, iid, cnt_d)
+                    let _ = inv_add_item(s, mut c.inv, iid, cnt_d)
                     dropped += cnt_d.to_i32()
                 }
             }
@@ -2243,7 +2243,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                     let rolled = crimson.structure_loot.eval_structure_loot_by_id(tidx, next_rand(mut s), 0.0f32)
                     for ri in 0u64..rolled.len() {
                         let st_lr = loot_result_to_item_stack(rolled[ri])
-                        let _ = crimson.survival.Inventory.add_stack(mut c.inv, st_lr)
+                        let _ = inv_add_stack(s, mut c.inv, st_lr)
                         dropped += st_lr.count.to_i32()
                     }
                     tries += 1
@@ -2258,7 +2258,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                 else if tbl == "entities/zombie" { 1288 } // rotten_flesh
                 else if tbl == "entities/wither_skeleton" { 1033 } // coal
                 else { 1041 } // iron_ingot
-            let _ = crimson.survival.Inventory.add_item(mut c.inv, loot_iid, 1u8)
+            let _ = inv_add_item(s, mut c.inv, loot_iid, 1u8)
             dropped = 1
         }
         let st_id = crimson.survival.Inventory.next_state(mut c.inv)
@@ -2881,7 +2881,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
         if pot_override >= 0i16 {
             let pst = crimson.survival.ItemStack.with_potion(1295, 1u8, pot_override)
             for _ in 0..clamped_cnt {
-                let _ = crimson.survival.Inventory.add_stack(mut c.inv, pst)
+                let _ = inv_add_stack(s, mut c.inv, pst)
             }
             let st_id0 = crimson.survival.Inventory.next_state(mut c.inv)
             crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id0, c.inv.slots, c.inv.carried)
@@ -2920,7 +2920,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                         let pst = crimson.survival.ItemStack.with_potion(iid, 1u8, pid_g)
                         apply_snbt_item_spec(s.survival.item_by_name, mut s.tx, mut pst, snbt_spec, c.dim)
                         for _ in 0..clamped_cnt {
-                            let _ = crimson.survival.Inventory.add_stack(mut c.inv, pst)
+                            let _ = inv_add_stack(s, mut c.inv, pst)
                         }
                     } else {
                         let gst = crimson.survival.ItemStack.of(iid, clamped_cnt.to_u8())
@@ -3054,9 +3054,9 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                             }
                         }
                         if crimson.survival.ItemStack.has_any_components(gst) || gst.is_stored_ench {
-                            let _ = crimson.survival.Inventory.add_stack(mut c.inv, gst)
+                            let _ = inv_add_stack(s, mut c.inv, gst)
                         } else {
-                            let _ = crimson.survival.Inventory.add_item(mut c.inv, iid, clamped_cnt.to_u8())
+                            let _ = inv_add_item(s, mut c.inv, iid, clamped_cnt.to_u8())
                         }
                         fire_inv_adv(mut s, mut c, iid)
                     }

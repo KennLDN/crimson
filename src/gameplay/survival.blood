@@ -1251,9 +1251,13 @@ pub fn Inventory.next_state(mut inv: Inventory) -> i32 {
 /// Adds `count` of `item_id` into hotbar (36..44) then main (9..35), merging first.
 /// Returns leftover count that did not fit.
 pub fn Inventory.add_stack(mut inv: Inventory, stack: ItemStack) -> u8 {
+    Inventory.add_stack_cap(mut inv, stack, max_stack_size(stack.item_id))
+}
+
+pub fn Inventory.add_stack_cap(mut inv: Inventory, stack: ItemStack, cap_in: u8) -> u8 {
     if stack.is_empty() { return 0u8 }
     let left = stack.count
-    let cap = max_stack_size(stack.item_id)
+    let cap = if stack.max_stack_size > 0u8 { stack.max_stack_size } else if cap_in > 0u8 { cap_in } else { 64u8 }
     for i in 36..45u64 {
         if left == 0u8 { return 0u8 }
         let st = inv.slots[i]
@@ -1294,9 +1298,13 @@ pub fn Inventory.add_stack(mut inv: Inventory, stack: ItemStack) -> u8 {
 }
 
 pub fn Inventory.add_item(mut inv: Inventory, item_id: i32, count: u8) -> u8 {
+    Inventory.add_item_cap(mut inv, item_id, count, max_stack_size(item_id))
+}
+
+pub fn Inventory.add_item_cap(mut inv: Inventory, item_id: i32, count: u8, cap_in: u8) -> u8 {
     if item_id <= 0 || count == 0u8 { return 0u8 }
     let left = count
-    let cap = max_stack_size(item_id)
+    let cap = if cap_in > 0u8 { cap_in } else { 64u8 }
     // Pass 1: merge into existing hotbar stacks (36..45), then main (9..36)
     for i in 36..45u64 {
         if left == 0u8 { return 0u8 }

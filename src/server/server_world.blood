@@ -226,7 +226,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
                         let adz = if dz < 0.0 { -dz } else { dz }
                         if adx < 1.5 && adz < 1.5 && ady < 1.8 {
                             let before = it.stack.count
-                            let left = crimson.survival.Inventory.add_stack(mut c.inv, it.stack)
+                            let left = inv_add_stack(s, mut c.inv, it.stack)
                             if left < it.stack.count { fire_inv_adv(mut s, mut c, it.stack.item_id) }
                             let taken = before - left
                             if taken > 0u8 {
@@ -3357,7 +3357,7 @@ fn try_wave9_block_interact(
         crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, 12784u16)
         c.outbox.push_bytes(s.bcast.view_of())
         broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
-        let rem_f = crimson.survival.Inventory.add_item(mut c.inv, ret_fl, 1u8)
+        let rem_f = inv_add_item(s, mut c.inv, ret_fl, 1u8)
         if rem_f > 0u8 {
             spawn_item_entity(mut s, mut poll, mut c, crimson.survival.ItemStack.of(ret_fl, 1u8), bx.to_f64() + 0.5, by.to_f64() + 0.6, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
         }
@@ -3431,7 +3431,7 @@ fn drink_honey_bottle(mut s: Server, mut c: Conn, hidx: u64, held: crimson.survi
             c.inv.slots[hidx] = crimson.survival.ItemStack.of(1294, 1u8)
         } else {
             c.inv.slots[hidx] = crimson.survival.ItemStack.with_count(held, held.count - 1u8)
-            let _ = crimson.survival.Inventory.add_item(mut c.inv, 1294, 1u8)
+            let _ = inv_add_item(s, mut c.inv, 1294, 1u8)
         }
         let st_id = crimson.survival.Inventory.next_state(mut c.inv)
         crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
@@ -3807,7 +3807,7 @@ fn try_wave13_block_interact(
                 let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                 crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
             }
-            let _ = crimson.survival.Inventory.add_item(mut c.inv, 1466, 1u8); let st_db = crimson.survival.Inventory.next_state(mut c.inv); crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_db, c.inv.slots, c.inv.carried)
+            let _ = inv_add_item(s, mut c.inv, 1466, 1u8); let st_db = crimson.survival.Inventory.next_state(mut c.inv); crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_db, c.inv.slots, c.inv.carried)
             return true
         }
     }

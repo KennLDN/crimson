@@ -512,7 +512,7 @@ fn close_open_container(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) ne
             let st = c.work_slots[wi]
             if !st.is_empty() {
                 c.work_slots[wi] = crimson.survival.ItemStack.empty()
-                let left = crimson.survival.Inventory.add_stack(mut c.inv, st)
+                let left = inv_add_stack(s, mut c.inv, st)
                 if left > 0u8 { spawn_item_in_front(mut s, mut poll, mut c, crimson.survival.ItemStack.with_count(st, left)) }
             }
         }
@@ -524,7 +524,7 @@ fn close_open_container(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) ne
             let st = c.craft3[i]
             if !st.is_empty() {
                 c.craft3[i] = crimson.survival.ItemStack.empty()
-                let left = crimson.survival.Inventory.add_stack(mut c.inv, st)
+                let left = inv_add_stack(s, mut c.inv, st)
                 if left > 0u8 {
                     spawn_item_in_front(mut s, mut poll, mut c, crimson.survival.ItemStack.with_count(st, left))
                 }
@@ -537,7 +537,7 @@ fn close_open_container(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) ne
         let st = c.inv.slots[i]
         if !st.is_empty() {
             c.inv.slots[i] = crimson.survival.ItemStack.empty()
-            let left = crimson.survival.Inventory.add_stack(mut c.inv, st)
+            let left = inv_add_stack(s, mut c.inv, st)
             if left > 0u8 {
                 spawn_item_in_front(mut s, mut poll, mut c, crimson.survival.ItemStack.with_count(st, left))
             }
@@ -548,7 +548,7 @@ fn close_open_container(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) ne
     if !c.inv.carried.is_empty() {
         let car = c.inv.carried
         c.inv.carried = crimson.survival.ItemStack.empty()
-        let left = crimson.survival.Inventory.add_stack(mut c.inv, car)
+        let left = inv_add_stack(s, mut c.inv, car)
         if left > 0u8 {
             spawn_item_in_front(mut s, mut poll, mut c, crimson.survival.ItemStack.with_count(car, left))
         }
@@ -578,6 +578,141 @@ fn consume_craft_inputs(mut c: Conn, is_table: bool) {
             }
         }
     }
+}
+
+fn is_workstation_output_slot(c: Conn, cid: i32, si: i32) -> bool {
+    if cid == 0 { return false }
+    (c.open_menu_type == crimson.packets.MENU_STONECUTTER && si == 1)
+        || ((c.open_menu_type == crimson.packets.MENU_SMITHING || c.open_menu_type == crimson.packets.MENU_LOOM) && si == 3)
+        || ((c.open_menu_type == crimson.packets.MENU_ANVIL
+            || c.open_menu_type == crimson.packets.MENU_GRINDSTONE
+            || c.open_menu_type == crimson.packets.MENU_CARTOGRAPHY_TABLE
+            || c.open_menu_type == crimson.packets.MENU_MERCHANT) && si == 2)
+}
+
+fn item_equip_slot(s: Server, item_id: i32) -> u8 {
+    if item_id <= 0 || item_id.to_u64() >= s.item_tables.items.len() { return 0u8 }
+    s.item_tables.items[item_id.to_u64()].equip_slot
+}
+
+fn is_shulker_box_item(item_id: i32) -> bool {
+    item_id >= 678 && item_id <= 694
+}
+
+fn menu_slot_accepts(s: Server, c: Conn, cid: i32, si: i32, st: crimson.survival.ItemStack) -> bool {
+    if st.is_empty() { return true }
+    let is_craft_o = (cid == 0 && si == 0) || (c.open_menu_type == crimson.packets.MENU_CRAFTING && si == 0)
+    let is_furn_o = cid != 0 && (c.open_menu_type == crimson.packets.MENU_FURNACE || c.open_menu_type == crimson.packets.MENU_BLAST_FURNACE || c.open_menu_type == crimson.packets.MENU_SMOKER) && si == 2
+    if is_craft_o || is_furn_o || is_workstation_output_slot(c, cid, si) {
+        return false
+    }
+    if cid == 0 && si >= 5 && si <= 8 {
+        // Exact Vanilla armor slot check: slot 5=head(4), 6=chest/elytra(3), 7=legs(2), 8=feet(1)
+        let eq = item_equip_slot(s, st.item_id)
+        return eq == (9 - si).to_u8()
+    }
+    if cid != 0 && c.open_menu_type == crimson.packets.MENU_SHULKER_BOX && si >= 0 && si < 27 {
+        // Vanilla: Shulker Boxes cannot be placed inside Shulker Boxes!
+        if is_shulker_box_item(st.item_id) { return false }
+    }
+    if cid != 0 && c.open_menu_type == crimson.packets.MENU_BREWING_STAND {
+        if si >= 0 && si <= 2 {
+            return st.item_id == 1294 || st.item_id == 1295 || st.item_id == 1467 || st.item_id == 1470
+        }
+        if si == 4 {
+            return st.item_id == 1298
+        }
+    }
+    true
+}
+
+fn item_max_stack(s: Server, item_id: i32) -> u8 {
+    if item_id <= 0 || item_id.to_u64() >= s.item_tables.items.len() { return 64u8 }
+    let ms = s.item_tables.items[item_id.to_u64()].max_stack
+    if ms > 0u8 { ms } else { 64u8 }
+}
+
+fn stack_max_size(s: Server, st: crimson.survival.ItemStack) -> u8 {
+    if st.max_stack_size > 0u8 { return st.max_stack_size }
+    item_max_stack(s, st.item_id)
+}
+
+fn inv_add_stack(s: Server, mut inv: crimson.survival.Inventory, stack: crimson.survival.ItemStack) -> u8 {
+    crimson.survival.Inventory.add_stack_cap(mut inv, stack, stack_max_size(s, stack))
+}
+
+fn inv_add_item(s: Server, mut inv: crimson.survival.Inventory, item_id: i32, count: u8) -> u8 {
+    crimson.survival.Inventory.add_item_cap(mut inv, item_id, count, item_max_stack(s, item_id))
+}
+
+fn menu_slot_max_count(s: Server, c: Conn, cid: i32, si: i32, st: crimson.survival.ItemStack) -> u8 {
+    if cid == 0 && si >= 5 && si <= 8 { return 1u8 }
+    if cid != 0 && c.open_menu_type == crimson.packets.MENU_BREWING_STAND && si >= 0 && si <= 2 { return 1u8 }
+    stack_max_size(s, st)
+}
+
+fn consume_workstation_output(mut s: Server, mut c: Conn, si: i32) {
+    if c.open_menu_type == crimson.packets.MENU_STONECUTTER {
+        let in0 = c.work_slots[0]
+        c.work_slots[0] = if in0.count > 1u8 { crimson.survival.ItemStack.with_count(in0, in0.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+    } else if c.open_menu_type == crimson.packets.MENU_SMITHING || c.open_menu_type == crimson.packets.MENU_LOOM {
+        for k in 0..3u64 {
+            let st = c.work_slots[k]
+            if !st.is_empty() {
+                c.work_slots[k] = if st.count > 1u8 { crimson.survival.ItemStack.with_count(st, st.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+            }
+        }
+    } else if c.open_menu_type == crimson.packets.MENU_CARTOGRAPHY_TABLE {
+        for k in 0..2u64 {
+            let st = c.work_slots[k]
+            if !st.is_empty() {
+                c.work_slots[k] = if st.count > 1u8 { crimson.survival.ItemStack.with_count(st, st.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+            }
+        }
+    } else if c.open_menu_type == crimson.packets.MENU_MERCHANT {
+        let need: u8 = if c.trade_idx == 0 { 20u8 } else { 1u8 }
+        let in0 = c.work_slots[0]
+        c.work_slots[0] = if in0.count > need { crimson.survival.ItemStack.with_count(in0, in0.count - need) } else { crimson.survival.ItemStack.empty() }
+        add_player_xp(mut s, mut c, 3)
+        fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_VILLAGER_TRADE, "")
+        for mi in 0..s.mobs.len() {
+            if s.mobs[mi].eid.to_i64() == c.open_block_pos && !s.mobs[mi].dead {
+                let vm = s.mobs[mi]
+                if c.trade_idx >= 0 && c.trade_idx < 7 {
+                    vm.trade_uses[c.trade_idx.to_u64()] = vm.trade_uses[c.trade_idx.to_u64()] + 1
+                }
+                vm.villager_xp += 5
+                let ge = if s.villager_gossip.remove(vm.eid) is .Some(old_g) {
+                    old_g
+                } else {
+                    crimson_mobs.mob_ai.GossipEntry { major_negative: 0, minor_negative: 0, minor_positive: 0, major_positive: 0, trading: 0 }
+                }
+                crimson_mobs.mob_ai.gossip_add(s.mob_ai_db, mut ge, 4u64, 2)
+                s.villager_gossip.insert(vm.eid, ge)
+                let vg = if s.villager_econ_gossips.remove(vm.eid) is .Some(old_vg) {
+                    old_vg
+                } else { crimson.villager_economy.VillagerGossips.new() }
+                crimson.villager_economy.gossip_add(mut vg, c.uuid_lo, crimson.villager_economy.GOSSIP_TRADING, 2)
+                s.villager_econ_gossips.insert(vm.eid, move vg)
+                let new_lvl = if vm.villager_xp >= 250 { 5 } else if vm.villager_xp >= 150 { 4 } else if vm.villager_xp >= 70 { 3 } else if vm.villager_xp >= 10 { 2 } else { 1 }
+                if new_lvl > vm.villager_level {
+                    vm.villager_level = new_lvl
+                    crimson.packets.write_level_particles(mut c.outbox, mut s.tx, c.compression_threshold, 54, true, false, vm.x, vm.y + 1.5, vm.z, 0.4f32, 0.4f32, 0.4f32, 0.05f32, 8)
+                }
+                s.mobs[mi] = vm
+                send_villager_offers(mut s, mut c, c.open_container_id, vm)
+                break
+            }
+        }
+    } else {
+        // Anvil & Grindstone: consume slot 0 and 1 unit of slot 1 (preserving remaining ingots/books if stacked!)
+        c.work_slots[0] = crimson.survival.ItemStack.empty()
+        let in1 = c.work_slots[1]
+        if !in1.is_empty() {
+            c.work_slots[1] = if in1.count > 1u8 { crimson.survival.ItemStack.with_count(in1, in1.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+        }
+    }
+    c.work_slots[si.to_u64()] = crimson.survival.ItemStack.empty()
 }
 
 fn handle_container_click(
@@ -626,7 +761,8 @@ fn handle_container_click(
         return
     }
     let is_craft_out = (cid == 0 && si == 0) || (c.open_menu_type == crimson.packets.MENU_CRAFTING && si == 0)
-    let is_furnace_out = (c.open_menu_type == crimson.packets.MENU_FURNACE || c.open_menu_type == crimson.packets.MENU_BLAST_FURNACE || c.open_menu_type == crimson.packets.MENU_SMOKER) && si == 2
+    let is_furnace_out = cid != 0 && (c.open_menu_type == crimson.packets.MENU_FURNACE || c.open_menu_type == crimson.packets.MENU_BLAST_FURNACE || c.open_menu_type == crimson.packets.MENU_SMOKER) && si == 2
+    let is_ws_out = is_workstation_output_slot(c, cid, si)
 
     if mode == 0 {
         // PICKUP (left click btn=0, right click btn=1)
@@ -650,8 +786,9 @@ fn handle_container_click(
         } else if is_craft_out {
             let out_st = get_menu_slot(s, c, cid, 0)
             if !out_st.is_empty() {
+                let cap_o = stack_max_size(s, out_st).to_i32()
                 let can_take = c.inv.carried.is_empty()
-                    || (c.inv.carried.item_id == out_st.item_id && c.inv.carried.count.to_i32() + out_st.count.to_i32() <= 64)
+                    || (crimson.survival.ItemStack.same_meta(c.inv.carried, out_st) && c.inv.carried.count.to_i32() + out_st.count.to_i32() <= cap_o)
                 if can_take {
                     let nc = if c.inv.carried.is_empty() { out_st.count } else { c.inv.carried.count + out_st.count }
                     c.inv.carried = crimson.survival.ItemStack.with_count(out_st, nc)
@@ -662,8 +799,9 @@ fn handle_container_click(
         } else if is_furnace_out {
             let out_st = get_menu_slot(s, c, cid, 2)
             if !out_st.is_empty() {
+                let cap_o = stack_max_size(s, out_st).to_i32()
                 let can_take = c.inv.carried.is_empty()
-                    || (c.inv.carried.item_id == out_st.item_id && c.inv.carried.count.to_i32() + out_st.count.to_i32() <= 64)
+                    || (crimson.survival.ItemStack.same_meta(c.inv.carried, out_st) && c.inv.carried.count.to_i32() + out_st.count.to_i32() <= cap_o)
                 if can_take {
                     let nc = if c.inv.carried.is_empty() { out_st.count } else { c.inv.carried.count + out_st.count }
                     c.inv.carried = crimson.survival.ItemStack.with_count(out_st, nc)
@@ -671,66 +809,16 @@ fn handle_container_click(
                     add_player_xp(mut s, mut c, out_st.count.to_i32())
                 }
             }
-        } else if (c.open_menu_type == crimson.packets.MENU_STONECUTTER && si == 1)
-            || (c.open_menu_type == crimson.packets.MENU_SMITHING && si == 3)
-            || ((c.open_menu_type == crimson.packets.MENU_ANVIL || c.open_menu_type == crimson.packets.MENU_GRINDSTONE || c.open_menu_type == crimson.packets.MENU_MERCHANT) && si == 2) {
+        } else if is_ws_out {
             let out_st = get_menu_slot(s, c, cid, si)
             if !out_st.is_empty() {
+                let cap_o = stack_max_size(s, out_st).to_i32()
                 let can_take = c.inv.carried.is_empty()
-                    || (c.inv.carried.item_id == out_st.item_id && c.inv.carried.count.to_i32() + out_st.count.to_i32() <= 64)
+                    || (crimson.survival.ItemStack.same_meta(c.inv.carried, out_st) && c.inv.carried.count.to_i32() + out_st.count.to_i32() <= cap_o)
                 if can_take {
                     let nc = if c.inv.carried.is_empty() { out_st.count } else { c.inv.carried.count + out_st.count }
                     c.inv.carried = crimson.survival.ItemStack.with_count(out_st, nc)
-                    if c.open_menu_type == crimson.packets.MENU_STONECUTTER {
-                        let in0 = c.work_slots[0]
-                        c.work_slots[0] = if in0.count > 1u8 { crimson.survival.ItemStack.of(in0.item_id, in0.count - 1u8) } else { crimson.survival.ItemStack.empty() }
-                    } else if c.open_menu_type == crimson.packets.MENU_SMITHING {
-                        for k in 0..3u64 {
-                            let st = c.work_slots[k]
-                            if !st.is_empty() {
-                                c.work_slots[k] = if st.count > 1u8 { crimson.survival.ItemStack.of(st.item_id, st.count - 1u8) } else { crimson.survival.ItemStack.empty() }
-                            }
-                        }
-                    } else if c.open_menu_type == crimson.packets.MENU_MERCHANT {
-                        let need: u8 = if c.trade_idx == 0 { 20u8 } else { 1u8 }
-                        let in0 = c.work_slots[0]
-                        c.work_slots[0] = if in0.count > need { crimson.survival.ItemStack.of(in0.item_id, in0.count - need) } else { crimson.survival.ItemStack.empty() }
-                        add_player_xp(mut s, mut c, 3)
-                        fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_VILLAGER_TRADE, "")
-                        for mi in 0..s.mobs.len() {
-                            if s.mobs[mi].eid.to_i64() == c.open_block_pos && !s.mobs[mi].dead {
-                                let vm = s.mobs[mi]
-                                if c.trade_idx >= 0 && c.trade_idx < 7 {
-                                    vm.trade_uses[c.trade_idx.to_u64()] = vm.trade_uses[c.trade_idx.to_u64()] + 1
-                                }
-                                vm.villager_xp += 5
-                                let ge = if s.villager_gossip.remove(vm.eid) is .Some(old_g) {
-                                    old_g
-                                } else {
-                                    crimson_mobs.mob_ai.GossipEntry { major_negative: 0, minor_negative: 0, minor_positive: 0, major_positive: 0, trading: 0 }
-                                }
-                                crimson_mobs.mob_ai.gossip_add(s.mob_ai_db, mut ge, 4u64, 2)
-                                s.villager_gossip.insert(vm.eid, ge)
-                                let vg = if s.villager_econ_gossips.remove(vm.eid) is .Some(old_vg) {
-                                    old_vg
-                                } else { crimson.villager_economy.VillagerGossips.new() }
-                                crimson.villager_economy.gossip_add(mut vg, c.uuid_lo, crimson.villager_economy.GOSSIP_TRADING, 2)
-                                s.villager_econ_gossips.insert(vm.eid, move vg)
-                                let new_lvl = if vm.villager_xp >= 250 { 5 } else if vm.villager_xp >= 150 { 4 } else if vm.villager_xp >= 70 { 3 } else if vm.villager_xp >= 10 { 2 } else { 1 }
-                                if new_lvl > vm.villager_level {
-                                    vm.villager_level = new_lvl
-                                    crimson.packets.write_level_particles(mut c.outbox, mut s.tx, c.compression_threshold, 54, true, false, vm.x, vm.y + 1.5, vm.z, 0.4f32, 0.4f32, 0.4f32, 0.05f32, 8)
-                                }
-                                s.mobs[mi] = vm
-                                send_villager_offers(mut s, mut c, c.open_container_id, vm)
-                                break
-                            }
-                        }
-                    } else {
-                        c.work_slots[0] = crimson.survival.ItemStack.empty()
-                        c.work_slots[1] = crimson.survival.ItemStack.empty()
-                    }
-                    c.work_slots[si.to_u64()] = crimson.survival.ItemStack.empty()
+                    consume_workstation_output(mut s, mut c, si)
                 }
             }
         } else if si >= 0 {
@@ -759,19 +847,28 @@ fn handle_container_click(
                 if !popped_b.is_empty() { set_menu_slot(mut s, mut c, cid, si, popped_b) }
             } else if button == 0i8 {
                 if cur.is_empty() {
-                    set_menu_slot(mut s, mut c, cid, si, car)
-                    c.inv.carried = crimson.survival.ItemStack.empty()
+                    if !car.is_empty() && menu_slot_accepts(s, c, cid, si, car) {
+                        let cap_s = menu_slot_max_count(s, c, cid, si, car)
+                        let put_n = if car.count < cap_s { car.count } else { cap_s }
+                        set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.with_count(car, put_n))
+                        c.inv.carried = if car.count > put_n { crimson.survival.ItemStack.with_count(car, car.count - put_n) } else { crimson.survival.ItemStack.empty() }
+                    }
                 } else if car.is_empty() {
                     c.inv.carried = cur
                     set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.empty())
-                } else if crimson.survival.ItemStack.same_meta(cur, car) && cur.count < 64u8 {
-                    let space = 64u8 - cur.count
-                    let move_n = if car.count < space { car.count } else { space }
-                    set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.with_count(cur, cur.count + move_n))
-                    c.inv.carried = if car.count > move_n { crimson.survival.ItemStack.with_count(car, car.count - move_n) } else { crimson.survival.ItemStack.empty() }
-                } else {
-                    set_menu_slot(mut s, mut c, cid, si, car)
-                    c.inv.carried = cur
+                } else if menu_slot_accepts(s, c, cid, si, car) {
+                    let cap_s = menu_slot_max_count(s, c, cid, si, cur)
+                    if crimson.survival.ItemStack.same_meta(cur, car) {
+                        if cur.count < cap_s {
+                            let space = cap_s - cur.count
+                            let move_n = if car.count < space { car.count } else { space }
+                            set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.with_count(cur, cur.count + move_n))
+                            c.inv.carried = if car.count > move_n { crimson.survival.ItemStack.with_count(car, car.count - move_n) } else { crimson.survival.ItemStack.empty() }
+                        }
+                    } else if car.count <= menu_slot_max_count(s, c, cid, si, car) {
+                        set_menu_slot(mut s, mut c, cid, si, car)
+                        c.inv.carried = cur
+                    }
                 }
             } else if button == 1i8 {
                 if car.is_empty() && !cur.is_empty() {
@@ -779,10 +876,13 @@ fn handle_container_click(
                     let rem = cur.count - half
                     c.inv.carried = crimson.survival.ItemStack.with_count(cur, half)
                     set_menu_slot(mut s, mut c, cid, si, if rem > 0u8 { crimson.survival.ItemStack.with_count(cur, rem) } else { crimson.survival.ItemStack.empty() })
-                } else if !car.is_empty() && (cur.is_empty() || (crimson.survival.ItemStack.same_meta(cur, car) && cur.count < 64u8)) {
-                    let nc = if cur.is_empty() { 1u8 } else { cur.count + 1u8 }
-                    set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.with_count(car, nc))
-                    c.inv.carried = if car.count > 1u8 { crimson.survival.ItemStack.with_count(car, car.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                } else if !car.is_empty() && menu_slot_accepts(s, c, cid, si, car) {
+                    let cap_s = menu_slot_max_count(s, c, cid, si, car)
+                    if cur.is_empty() || (crimson.survival.ItemStack.same_meta(cur, car) && cur.count < cap_s) {
+                        let nc = if cur.is_empty() { 1u8 } else { cur.count + 1u8 }
+                        set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.with_count(car, nc))
+                        c.inv.carried = if car.count > 1u8 { crimson.survival.ItemStack.with_count(car, car.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    }
                 }
             }
         }
@@ -794,7 +894,7 @@ fn handle_container_click(
                 if cid == 0 { recompute_craft2(s, mut c) } else { recompute_craft3(s, mut c) }
                 let out_st = get_menu_slot(s, c, cid, 0)
                 if out_st.is_empty() { break }
-                let left = crimson.survival.Inventory.add_item(mut c.inv, out_st.item_id, out_st.count)
+                let left = inv_add_stack(s, mut c.inv, out_st)
                 if left == out_st.count { break }
                 fire_inv_adv(mut s, mut c, out_st.item_id)
                 fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_RECIPE_UNLOCKED, s.anvil_lut.item_name(out_st.item_id))
@@ -804,11 +904,37 @@ fn handle_container_click(
         } else if si >= 0 {
             let cur = get_menu_slot(s, c, cid, si)
             if !cur.is_empty() {
-                let cap = crimson.survival.max_stack_size(cur.item_id)
+                let cap = stack_max_size(s, cur)
                 if cid == 0 {
-                    // Move strictly between hotbar (36..44) and main (9..35); never self-merge into si!
+                    // Auto-equip armor/elytra into empty armor slot 5..8, or unequip from 5..8/45/1..4, else swap main <-> hotbar!
                     let left = cur.count
-                    if si >= 36 && si <= 44 {
+                    let eq_s = item_equip_slot(s, cur.item_id)
+                    if (si >= 9 && si <= 44) && eq_s >= 1u8 && eq_s <= 4u8 {
+                        let arm_idx = (9u8 - eq_s).to_u64()
+                        if c.inv.slots[arm_idx].is_empty() {
+                            c.inv.slots[arm_idx] = crimson.survival.ItemStack.with_count(cur, 1u8)
+                            left = left - 1u8
+                        }
+                    }
+                    if left > 0u8 && ((si >= 5 && si <= 8) || si == 45 || (si >= 1 && si <= 4)) {
+                        for k in 9..45u64 {
+                            if left == 0u8 { break }
+                            let dst = c.inv.slots[k]
+                            if crimson.survival.ItemStack.same_meta(dst, cur) && dst.count < cap {
+                                let add = if left < cap - dst.count { left } else { cap - dst.count }
+                                c.inv.slots[k] = crimson.survival.ItemStack.with_count(dst, dst.count + add)
+                                left = left - add
+                            }
+                        }
+                        for k in 9..45u64 {
+                            if left == 0u8 { break }
+                            if c.inv.slots[k].is_empty() {
+                                let add = if left < cap { left } else { cap }
+                                c.inv.slots[k] = crimson.survival.ItemStack.with_count(cur, add)
+                                left = left - add
+                            }
+                        }
+                    } else if left > 0u8 && si >= 36 && si <= 44 {
                         for k in 9..36u64 {
                             if left == 0u8 { break }
                             let dst = c.inv.slots[k]
@@ -847,13 +973,13 @@ fn handle_container_click(
                     } else {
                         // Armor (5..8), offhand (45), or 2x2 craft inputs (1..4): clear source first then add_stack
                         set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.empty())
-                        left = crimson.survival.Inventory.add_stack(mut c.inv, cur)
+                        left = inv_add_stack(s, mut c.inv, cur)
                     }
                     set_menu_slot(mut s, mut c, cid, si, if left > 0u8 { crimson.survival.ItemStack.with_count(cur, left) } else { crimson.survival.ItemStack.empty() })
                 } else if c.open_menu_type == crimson.packets.MENU_GENERIC_9X3 || c.open_menu_type == crimson.packets.MENU_GENERIC_9X6 {
                     let ch_sz: i32 = if c.open_menu_type == crimson.packets.MENU_GENERIC_9X6 { 54 } else { 27 }
                     if si < ch_sz {
-                        let left = crimson.survival.Inventory.add_stack(mut c.inv, cur)
+                        let left = inv_add_stack(s, mut c.inv, cur)
                         set_menu_slot(mut s, mut c, cid, si, if left > 0u8 { crimson.survival.ItemStack.with_count(cur, left) } else { crimson.survival.ItemStack.empty() })
                     } else {
                         // Move into chest (0..ch_sz)
@@ -884,7 +1010,7 @@ fn handle_container_click(
                             fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_RECIPE_CRAFTED, s.anvil_lut.item_name(cur.item_id))
                         }
                         set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.empty())
-                        let left = crimson.survival.Inventory.add_stack(mut c.inv, cur)
+                        let left = inv_add_stack(s, mut c.inv, cur)
                         set_menu_slot(mut s, mut c, cid, si, if left > 0u8 { crimson.survival.ItemStack.with_count(cur, left) } else { crimson.survival.ItemStack.empty() })
                     } else {
                         let f_kind: u8 = if c.open_menu_type == crimson.packets.MENU_BLAST_FURNACE { 1u8 } else if c.open_menu_type == crimson.packets.MENU_SMOKER { 2u8 } else { 0u8 }
@@ -932,9 +1058,9 @@ fn handle_container_click(
                     let c_sz: i32 = if c.open_menu_type == crimson.packets.MENU_SHULKER_BOX { 27 } else if c.open_menu_type == crimson.packets.MENU_HOPPER { 5 } else { 9 }
                     if si < c_sz {
                         set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.empty())
-                        let left = crimson.survival.Inventory.add_stack(mut c.inv, cur)
+                        let left = inv_add_stack(s, mut c.inv, cur)
                         set_menu_slot(mut s, mut c, cid, si, if left > 0u8 { crimson.survival.ItemStack.with_count(cur, left) } else { crimson.survival.ItemStack.empty() })
-                    } else {
+                    } else if c.open_menu_type != crimson.packets.MENU_SHULKER_BOX || !is_shulker_box_item(cur.item_id) {
                         let left = cur.count
                         for k in 0..c_sz {
                             if left == 0u8 { break }
@@ -958,7 +1084,7 @@ fn handle_container_click(
                 } else if c.open_menu_type == crimson.packets.MENU_BREWING_STAND {
                     if si < 5 {
                         set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.empty())
-                        let left = crimson.survival.Inventory.add_stack(mut c.inv, cur)
+                        let left = inv_add_stack(s, mut c.inv, cur)
                         set_menu_slot(mut s, mut c, cid, si, if left > 0u8 { crimson.survival.ItemStack.with_count(cur, left) } else { crimson.survival.ItemStack.empty() })
                     } else {
                         let left = cur.count
@@ -992,7 +1118,7 @@ fn handle_container_click(
                 } else if c.open_menu_type == crimson.packets.MENU_CRAFTING {
                     if si < 10 {
                         set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.empty())
-                        let left = crimson.survival.Inventory.add_stack(mut c.inv, cur)
+                        let left = inv_add_stack(s, mut c.inv, cur)
                         set_menu_slot(mut s, mut c, cid, si, if left > 0u8 { crimson.survival.ItemStack.with_count(cur, left) } else { crimson.survival.ItemStack.empty() })
                     } else {
                         let left = cur.count
@@ -1030,7 +1156,7 @@ fn handle_container_click(
                             let crafts = c.work_slots[0].count
                             let taken: u8 = 0u8
                             for _ci in 0u8..crafts {
-                                let rem_sc = crimson.survival.Inventory.add_stack(mut c.inv, cur)
+                                let rem_sc = inv_add_stack(s, mut c.inv, cur)
                                 if rem_sc > 0u8 { break }
                                 taken += 1u8
                             }
@@ -1040,9 +1166,15 @@ fn handle_container_click(
                                 c.work_slots[0] = crimson.survival.ItemStack.with_count(c.work_slots[0], c.work_slots[0].count - taken)
                             }
                             recompute_workstation(mut s, mut c)
+                        } else if is_ws_out {
+                            let left = inv_add_stack(s, mut c.inv, cur)
+                            if left == 0u8 {
+                                consume_workstation_output(mut s, mut c, si)
+                                recompute_workstation(mut s, mut c)
+                            }
                         } else {
                             set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.empty())
-                            let left = crimson.survival.Inventory.add_stack(mut c.inv, cur)
+                            let left = inv_add_stack(s, mut c.inv, cur)
                             set_menu_slot(mut s, mut c, cid, si, if left > 0u8 { crimson.survival.ItemStack.with_count(cur, left) } else { crimson.survival.ItemStack.empty() })
                         }
                     } else {
@@ -1065,8 +1197,8 @@ fn handle_container_click(
                 }
             }
         }
-    } else if mode == 2 && si >= 0 && !is_craft_out && !is_furnace_out {
-        // SWAP with hotbar button (0..8) or offhand (40)
+    } else if mode == 2 && si >= 0 && !is_craft_out && !is_furnace_out && !is_ws_out {
+        // SWAP with hotbar button (0..8) or offhand (40), enforcing slot acceptance!
         let hb_idx: i32 = if button >= 0i8 && button < 9i8 {
             36 + button.to_i32()
         } else if button == 40i8 {
@@ -1077,10 +1209,12 @@ fn handle_container_click(
         if hb_idx >= 0 {
             let cur = get_menu_slot(s, c, cid, si)
             let other = c.inv.slots[hb_idx.to_u64()]
-            c.inv.slots[hb_idx.to_u64()] = cur
-            set_menu_slot(mut s, mut c, cid, si, other)
+            if menu_slot_accepts(s, c, cid, si, other) && other.count <= menu_slot_max_count(s, c, cid, si, other) {
+                c.inv.slots[hb_idx.to_u64()] = cur
+                set_menu_slot(mut s, mut c, cid, si, other)
+            }
         }
-    } else if mode == 4 && si >= 0 && !is_craft_out {
+    } else if mode == 4 && si >= 0 && !is_craft_out && !is_furnace_out && !is_ws_out {
         // THROW (Q = 0 drops 1, Ctrl+Q = 1 drops stack)
         let cur = get_menu_slot(s, c, cid, si)
         if !cur.is_empty() {
@@ -1093,39 +1227,57 @@ fn handle_container_click(
             }
         }
     } else if mode == 5 {
-        // QUICK_CRAFT drag painting
+        // QUICK_CRAFT drag painting (preserves metadata, deduplicates slots, enforces menu_slot_accepts!)
         let b = button.to_i32()
         if b == 0 || b == 4 || b == 8 {
             c.drag_mode = b / 4
             c.drag_slots.clear()
         } else if (b == 1 || b == 5 || b == 9) && si >= 0 {
-            c.drag_slots.push(slot)
+            let dup = false
+            for di in 0..c.drag_slots.len() {
+                if c.drag_slots[di] == slot { dup = true; break }
+            }
+            if !dup { c.drag_slots.push(slot) }
         } else if (b == 2 || b == 6 || b == 10) && !c.inv.carried.is_empty() && c.drag_slots.len() > 0 {
             let car = c.inv.carried
-            let per: u8 = if c.drag_mode == 1 {
-                1u8
-            } else {
-                let d = car.count.to_u64() / c.drag_slots.len()
-                if d == 0 { 1u8 } else { d.to_u8() }
-            }
-            let left = car.count
-            for di in 0..c.drag_slots.len() {
-                if left == 0u8 { break }
-                let ds = c.drag_slots[di].to_i32()
-                let cur = get_menu_slot(s, c, cid, ds)
-                let cap_d = crimson.survival.max_stack_size(car.item_id)
-                if cur.is_empty() || (crimson.survival.ItemStack.same_meta(cur, car) && cur.count < cap_d) {
-                    let space = if cur.is_empty() { cap_d } else { cap_d - cur.count }
-                    let want = if per < left { per } else { left }
-                    let add = if want < space { want } else { space }
-                    if add > 0u8 {
-                        let nc = if cur.is_empty() { add } else { cur.count + add }
-                        set_menu_slot(mut s, mut c, cid, ds, crimson.survival.ItemStack.with_count(car, nc))
-                        left = left - add
+            let cap_d = stack_max_size(s, car)
+            if c.drag_mode == 2 && c.gamemode == 1 {
+                for di in 0..c.drag_slots.len() {
+                    let ds = c.drag_slots[di].to_i32()
+                    if !menu_slot_accepts(s, c, cid, ds, car) { continue }
+                    let cur = get_menu_slot(s, c, cid, ds)
+                    if cur.is_empty() {
+                        let s_cap = menu_slot_max_count(s, c, cid, ds, car)
+                        set_menu_slot(mut s, mut c, cid, ds, crimson.survival.ItemStack.with_count(car, s_cap))
                     }
                 }
+            } else {
+                let per: u8 = if c.drag_mode == 1 {
+                    1u8
+                } else {
+                    let d = car.count.to_u64() / c.drag_slots.len()
+                    if d == 0 { 1u8 } else { d.to_u8() }
+                }
+                let left = car.count
+                for di in 0..c.drag_slots.len() {
+                    if left == 0u8 { break }
+                    let ds = c.drag_slots[di].to_i32()
+                    if !menu_slot_accepts(s, c, cid, ds, car) { continue }
+                    let cur = get_menu_slot(s, c, cid, ds)
+                    let s_cap = menu_slot_max_count(s, c, cid, ds, car)
+                    if cur.is_empty() || (crimson.survival.ItemStack.same_meta(cur, car) && cur.count < s_cap) {
+                        let space = if cur.is_empty() { s_cap } else { s_cap - cur.count }
+                        let want = if per < left { per } else { left }
+                        let add = if want < space { want } else { space }
+                        if add > 0u8 {
+                            let nc = if cur.is_empty() { add } else { cur.count + add }
+                            set_menu_slot(mut s, mut c, cid, ds, crimson.survival.ItemStack.with_count(car, nc))
+                            left = left - add
+                        }
+                    }
+                }
+                c.inv.carried = if left > 0u8 { crimson.survival.ItemStack.with_count(car, left) } else { crimson.survival.ItemStack.empty() }
             }
-            c.inv.carried = if left > 0u8 { crimson.survival.ItemStack.of(car.item_id, left) } else { crimson.survival.ItemStack.empty() }
             c.drag_mode = -1
             c.drag_slots.clear()
         }
@@ -1134,18 +1286,20 @@ fn handle_container_click(
         if c.inv.carried.is_empty() {
             let cur = get_menu_slot(s, c, cid, si)
             if !cur.is_empty() {
-                let cap = crimson.survival.max_stack_size(cur.item_id)
+                let cap = stack_max_size(s, cur)
                 c.inv.carried = crimson.survival.ItemStack.with_count(cur, cap)
             }
         }
     } else if mode == 6 && !c.inv.carried.is_empty() {
-        // PICKUP_ALL (double-click gathers matching items from menu into cursor)
-        let cap = crimson.survival.max_stack_size(c.inv.carried.item_id)
-        let n_slots: i32 = if cid == 0 { 45 } else { 36 }
+        // PICKUP_ALL (double-click gathers matching items from ALL non-output slots in menu!)
+        let cap = stack_max_size(s, c.inv.carried)
+        let n_slots: i32 = if cid == 0 { 45 } else { max_slots }
         let start_s: i32 = if cid == 0 { 9 } else { 0 }
         for gi in start_s..n_slots {
             if c.inv.carried.count >= cap { break }
             if gi == si { continue }
+            if (cid == 0 && gi == 0) || (c.open_menu_type == crimson.packets.MENU_CRAFTING && gi == 0) || is_workstation_output_slot(c, cid, gi) { continue }
+            if cid != 0 && (c.open_menu_type == crimson.packets.MENU_FURNACE || c.open_menu_type == crimson.packets.MENU_BLAST_FURNACE || c.open_menu_type == crimson.packets.MENU_SMOKER) && gi == 2 { continue }
             let cur = get_menu_slot(s, c, cid, gi)
             if !cur.is_empty() && crimson.survival.ItemStack.same_meta(cur, c.inv.carried) {
                 let space = cap - c.inv.carried.count

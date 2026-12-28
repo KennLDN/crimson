@@ -704,9 +704,15 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         let tmp = c.inv.slots[hidx]
                         c.inv.slots[hidx] = c.inv.slots[45]
                         c.inv.slots[45] = tmp
+                        c.is_blocking = false
+                        c.last_attack_tick = s.tick_count
                         let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                         crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
                         crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, 45i16, c.inv.slots[45])
+                        s.bcast.clear()
+                        crimson.packets.write_set_equipment(mut s.bcast, mut s.tx, bthr, c.entity_id, 0u8, c.inv.slots[hidx])
+                        crimson.packets.write_set_equipment(mut s.bcast, mut s.tx, bthr, c.entity_id, 1u8, c.inv.slots[45])
+                        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
                     } else if status == 9 {
                         // STAB (MC 26.4.1 ordinal 9: spear stab animation)
                         s.bcast.clear()
@@ -838,7 +844,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     let rdx_u = (bx.to_f64() + 0.5) - c.x
                     let rdy_u = (by.to_f64() + 0.5) - (c.y + 1.62)
                     let rdz_u = (bz.to_f64() + 0.5) - c.z
-                    let in_reach_u = c.gamemode == 1 || (rdx_u * rdx_u + rdy_u * rdy_u + rdz_u * rdz_u) <= 49.0
+                    let in_reach_u = c.gamemode == 1 || (rdx_u * rdx_u + rdy_u * rdy_u + rdz_u * rdz_u) <= 36.0
                     let pk = crimson.proto.pack_block_pos(bx, by, bz)
                     let hidx_click = if hand == 0 { 36 + c.held_slot } else { 45u64 }
                     let held_click = c.inv.slots[hidx_click]
@@ -868,7 +874,8 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, nst)
                         c.outbox.push_bytes(s.bcast.view_of())
                         broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
-                        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 20i64, c.dim, bx, by, bz, crimson.sim.TICK_BUTTON_OFF)
+                        let btn_ticks: i64 = if clicked >= crimson.sim.BLOCK_OAK_BTN_MIN && clicked <= crimson.sim.BLOCK_OAK_BTN_MAX { 30i64 } else { 20i64 }
+                        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + btn_ticks, c.dim, bx, by, bz, crimson.sim.TICK_BUTTON_OFF)
                         on_block_changed(mut s, c.dim, bx, by, bz)
                     } else if allow_interact && hand == 0 && crimson.sim.is_interactive_door(clicked) {
                         let nst = crimson.sim.door_toggle_open(clicked)
@@ -1380,7 +1387,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         let wb = crimson.survival.ItemStack.with_potion(1295, 1u8, 0i16)
                         if c.gamemode == 0 {
                             c.inv.slots[hidx_wb] = crimson.survival.ItemStack.with_count(held_wb, held_wb.count - 1u8)
-                            let _ = crimson.survival.Inventory.add_stack(mut c.inv, wb)
+                            let _ = inv_add_stack(s, mut c.inv, wb)
                             let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                             crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
                         }
@@ -1922,15 +1929,24 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                     && (c.x + 0.3) > tx.to_f64() && (c.x - 0.3) < (tx + 1).to_f64()
                                     && (c.y + p_h_pl) > ty.to_f64() && c.y < (ty + 1).to_f64()
                                     && (c.z + 0.3) > tz.to_f64() && (c.z - 0.3) < (tz + 1).to_f64()
+                                let min_by_pl = if c.dim == crimson.sim.DIM_OVERWORLD { crimson.chunk.MIN_Y } else { 0 }
+                                let max_by_pl = if c.dim == crimson.sim.DIM_OVERWORLD { 319 } else { 255 }
+                                let in_build_h = ty >= min_by_pl && ty <= max_by_pl
                                 let pl_place_cancel = false
-                                if c.gamemode != 2 && c.gamemode != 3 && !overlaps_player && (pres.valid || s.tables.is_air(existing) || s.tables.is_fluid(existing)) && s.plugins.plugins.len() > 0u64 {
+                                if in_build_h && c.gamemode != 2 && c.gamemode != 3 && !overlaps_player && (pres.valid || s.tables.is_air(existing) || s.tables.is_fluid(existing)) && s.plugins.plugins.len() > 0u64 {
                                     let (pc_pl, _) = fire_plugin_event_conn(mut s, mut poll, mut c, PL_EVT_BLOCK_PLACE, c.dim, tx, ty, tz, final_state.to_i32(), "")
                                     if pc_pl {
                                         pl_place_cancel = true
                                         crimson.packets.write_block_update(mut c.outbox, mut s.tx, thr, tx, ty, tz, existing)
                                     }
                                 }
-                                if !pl_place_cancel && c.gamemode != 2 && c.gamemode != 3 && !overlaps_player && (pres.valid || s.tables.is_air(existing) || s.tables.is_fluid(existing)) {
+                                let can_place_now = !pl_place_cancel && in_build_h && c.gamemode != 2 && c.gamemode != 3 && !overlaps_player && (pres.valid || s.tables.is_air(existing) || s.tables.is_fluid(existing))
+                                if !can_place_now {
+                                    crimson.packets.write_block_update(mut c.outbox, mut s.tx, thr, tx, ty, tz, existing)
+                                    let st_id_rj = crimson.survival.Inventory.next_state(mut c.inv)
+                                    crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id_rj, hidx.to_i16(), c.inv.slots[hidx])
+                                }
+                                if can_place_now {
                                     let _ = world_set_block_dim(mut s, c.dim, tx, ty, tz, final_state)
                                     if crimson.survival.is_chest_block(final_state) {
                                         s.player_placed_chests.insert(crimson.proto.pack_block_pos(tx, ty, tz), true)
@@ -2120,9 +2136,9 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         fmap.map_id = mid
                         if c.gamemode != 1 {
                             c.inv.slots[hidx] = if held.count > 1u8 { crimson.survival.ItemStack.with_count(held, held.count - 1u8) } else { fmap }
-                            if held.count > 1u8 { let _ = crimson.survival.Inventory.add_stack(mut c.inv, fmap) }
+                            if held.count > 1u8 { let _ = inv_add_stack(s, mut c.inv, fmap) }
                         } else {
-                            let _ = crimson.survival.Inventory.add_stack(mut c.inv, fmap)
+                            let _ = inv_add_stack(s, mut c.inv, fmap)
                         }
                         let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                         crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
@@ -2217,7 +2233,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                     if c.gamemode != 1 {
                                         if held.count > 1u8 {
                                             c.inv.slots[hidx] = crimson.survival.ItemStack.with_count(held, held.count - 1u8)
-                                            let _ = crimson.survival.Inventory.add_item(mut c.inv, new_bkt, 1u8)
+                                            let _ = inv_add_item(s, mut c.inv, new_bkt, 1u8)
                                             let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                                             crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
                                         } else {
@@ -2415,7 +2431,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                 else if btn >= 100 { btn - 100 }
                                 else { cur_p }
                             if btn == 3 {
-                                let _ = crimson.survival.Inventory.add_stack(mut c.inv, crimson.survival.ItemStack.of(1397, 1u8))
+                                let _ = inv_add_stack(s, mut c.inv, crimson.survival.ItemStack.of(1397, 1u8))
                                 let st_id = crimson.survival.Inventory.next_state(mut c.inv); crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
                             } else {
                                 let _ = s.lectern_pages.remove(c.open_block_pos)
@@ -2739,7 +2755,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                 if ires.shear_success {
                                     spawn_item_entity_world(mut s, mut poll, c.dim, crimson.survival.ItemStack.of(ires.give_item_id, g_cnt), m.x, m.y + 0.7, m.z, 0.0, 0.15, 0.0, 10)
                                 } else {
-                                    let _ = crimson.survival.Inventory.add_stack(mut c.inv, crimson.survival.ItemStack.of(ires.give_item_id, g_cnt))
+                                    let _ = inv_add_stack(s, mut c.inv, crimson.survival.ItemStack.of(ires.give_item_id, g_cnt))
                                     let st_id_g = crimson.survival.Inventory.next_state(mut c.inv)
                                     crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id_g, c.inv.slots, crimson.survival.ItemStack.empty())
                                 }
@@ -3043,7 +3059,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                     } else if slot == -1i16 && count > 0 {
                         let item_id = crimson.proto.read_varint(payload, mut r)?
                         if item_id > 0 && item_id.to_u64() < s.item_tables.items.len() {
-                            let cap_c = crimson.survival.max_stack_size(item_id).to_i32()
+                            let cap_c = item_max_stack(s, item_id).to_i32()
                             let cnt_u8 = if count > cap_c { cap_c.to_u8() } else { count.to_u8() }
                             let drop_st = crimson.survival.ItemStack.of(item_id, cnt_u8)
                             let yr = c.yaw.to_f64() * 0.017453292519943295
@@ -3055,7 +3071,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         } else {
                             let item_id = crimson.proto.read_varint(payload, mut r)?
                             if item_id > 0 && item_id.to_u64() < s.item_tables.items.len() {
-                                let cap_c = crimson.survival.max_stack_size(item_id).to_i32()
+                                let cap_c = item_max_stack(s, item_id).to_i32()
                                 let cnt_u8 = if count > cap_c { cap_c.to_u8() } else { count.to_u8() }
                                 c.inv.slots[slot.to_u64()] = crimson.survival.ItemStack.of(item_id, cnt_u8)
                             }
