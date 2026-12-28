@@ -176,16 +176,6 @@ fn on_block_changed(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32) {
         if (st >= 19232u16 && st <= 19247u16) || st == 659u16 || crimson.sim.is_nether_portal(st) {
             crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 1i64, dim, nx, ny, nz, crimson.sim.TICK_FLUID)
         }
-        // Observer (17662..17673): detect neighbor update in front of facing direction -> 2-tick pulse!
-        if k > 0u64 && st >= 17662u16 && st <= 17673u16 {
-            let dir_idx = (st - 17662u16) / 2u16
-            let fdx: i32 = if dir_idx == 1u16 { 1 } else if dir_idx == 3u16 { -1 } else { 0 }
-            let fdy: i32 = if dir_idx == 4u16 { 1 } else if dir_idx == 5u16 { -1 } else { 0 }
-            let fdz: i32 = if dir_idx == 0u16 { -1 } else if dir_idx == 2u16 { 1 } else { 0 }
-            if nx + fdx == wx && ny + fdy == wy && nz + fdz == wz {
-                crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + 2i64, dim, nx, ny, nz, crimson.sim.TICK_OBSERVER)
-            }
-        }
     }
     let self_st = world_get_block_dim(s, dim, wx, wy, wz)
     if self_st < 17662u16 || self_st > 17673u16 {
@@ -954,8 +944,15 @@ fn fire_dispenser_or_dropper(mut s: Server, mut poll: std.sys.Poller, dim: i32, 
             if is_disp {
                 let front_st = world_get_block_dim(s, dim, tx_d, ty_d, tz_d)
                 if dst.item_id == 1152 && (s.tables.is_air(front_st) || s.tables.is_fluid(front_st)) {
-                    set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 89u16)
-                    on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
+                    if dim == crimson.sim.DIM_THE_NETHER {
+                        s.bcast.clear()
+                        crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, "minecraft:block.fire.extinguish", 4, tx_d.to_f64() + 0.5, ty_d.to_f64() + 0.5, tz_d.to_f64() + 0.5, 0.5f32, 2.6f32, s.tick_count)
+                        crimson.packets.write_level_particles(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, 53, true, false, tx_d.to_f64() + 0.5, ty_d.to_f64() + 0.5, tz_d.to_f64() + 0.5, 0.3f32, 0.3f32, 0.3f32, 0.02f32, 8)
+                        broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), -1)
+                    } else {
+                        set_block_world_bcast(mut s, mut poll, dim, tx_d, ty_d, tz_d, 89u16)
+                        on_block_changed(mut s, dim, tx_d, ty_d, tz_d)
+                    }
                     dp[ci_u] = crimson.survival.ItemStack.of(1151, 1u8)
                     handled_d = true
                 } else if dst.item_id == 1153 && (s.tables.is_air(front_st) || s.tables.is_fluid(front_st)) {
@@ -1490,7 +1487,14 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                     let d_offs: [i32; 18] = [1,0,0, -1,0,0, 0,1,0, 0,-1,0, 0,0,1, 0,0,-1]
                     for di_n in 0..6u64 {
                         let dnst = world_get_block_dim(s, dim, px_p + d_offs[di_n*3u64], py_p + d_offs[di_n*3u64+1u64], pz_p + d_offs[di_n*3u64+2u64])
-                        if crimson.sim.is_redstone_power_source(dnst) || (crimson.sim.is_redstone_wire(dnst) && (((dnst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16) || (crimson.sim.is_button(dnst) && crimson.sim.is_button_powered(dnst)) || (crimson.sim.is_lever(dnst) && crimson.sim.is_lever_powered(dnst)) {
+                        if crimson.sim.is_redstone_power_source(dnst)
+                            || (crimson.sim.is_redstone_wire(dnst) && (((dnst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16)
+                            || (crimson.sim.is_button(dnst) && crimson.sim.is_button_powered(dnst))
+                            || (crimson.sim.is_lever(dnst) && crimson.sim.is_lever_powered(dnst))
+                            || (dnst >= 9117u16 && dnst <= 9180u16 && (((dnst - 9117u16) & 1u16) == 0u16))
+                            || (dnst >= 13443u16 && dnst <= 13458u16 && (((dnst - 13443u16) & 1u16) == 0u16))
+                            || (dnst >= 17662u16 && dnst <= 17673u16 && (((dnst - 17662u16) & 1u16) == 0u16))
+                        {
                             d_pow = true; break
                         }
                     }
@@ -1513,6 +1517,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                             || (crimson.sim.is_lever(hnst) && crimson.sim.is_lever_powered(hnst))
                             || (hnst >= 9117u16 && hnst <= 9180u16 && (((hnst - 9117u16) & 1u16) == 0u16))
                             || (hnst >= 13443u16 && hnst <= 13458u16 && (((hnst - 13443u16) & 1u16) == 0u16))
+                            || (hnst >= 17662u16 && hnst <= 17673u16 && (((hnst - 17662u16) & 1u16) == 0u16))
                         {
                             h_pow = true; break
                         }
@@ -1595,13 +1600,6 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
         }
     }
 
-    // Forward all multi-tick redstone delays (repeaters, torches, comparators, pistons, observers, buttons)
-    for ti in 0..w.scheduled_ticks.len() {
-        let tk = w.scheduled_ticks[ti]
-        let delay = tk.trigger_tick - w.game_time
-        let d_eff = if delay < 1i64 { 1i64 } else { delay }
-        crimson.sim.TickQueue.schedule(mut s.tick_queue, s.tick_count + d_eff, dim, ox + tk.pos.x, oy + tk.pos.y, oz + tk.pos.z, crimson.sim.TICK_REDSTONE)
-    }
 }
 
 fn process_button_off(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: i32, y: i32, z: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {

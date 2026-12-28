@@ -3154,7 +3154,6 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                             }
                         }
                     }
-                    process_redstone_tick(mut s, mut poll, c.dim, bx, by, bz)
                     s.last_cmd_result = 1
                     crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set ($bx, $by, $bz) to $raw_spec")
                     true
