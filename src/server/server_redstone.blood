@@ -1471,10 +1471,17 @@ fn cascade_break_vertical(
     old: u16,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
-    let casc_drop: i32 = if old >= 24892u16 && old <= 24923u16 { 846 }
-        else if old >= 9028u16 && old <= 9043u16 { 339 }
-        else if old >= 19464u16 && old <= 19476u16 { 352 }
-        else if old >= 9010u16 && old <= 9025u16 { 335 }
+    let abv_st = world_get_block_dim(s, c.dim, bx, by + 1, bz)
+    let probe_st = if (old >= 24892u16 && old <= 24923u16) || (old >= 9028u16 && old <= 9043u16)
+        || (old >= 19464u16 && old <= 19476u16) || (old >= 9010u16 && old <= 9025u16) {
+        old
+    } else {
+        abv_st
+    }
+    let casc_drop: i32 = if probe_st >= 24892u16 && probe_st <= 24923u16 { 846 }
+        else if probe_st >= 9028u16 && probe_st <= 9043u16 { 339 }
+        else if probe_st >= 19464u16 && probe_st <= 19476u16 { 352 }
+        else if probe_st >= 9010u16 && probe_st <= 9025u16 { 335 }
         else { 0 }
     if casc_drop == 0 { return }
     let cy2: i32 = by + 1
@@ -1880,7 +1887,11 @@ fn propagate_update_shape_neighbors(
         let nst = world_get_block_dim(s, dim, nx, ny, nz)
         if nst == 0u16 { continue }
         let nb_dir = crimson_gameplay.placement.dir_opposite(d)
-        let updated = if is_fence_block_state(nst) {
+        let floor_pop = d == 1u64 && self_st == 0u16 && needs_floor_support(s, nst)
+        let cactus_side_pop = d >= 2u64 && nst >= 9010u16 && nst <= 9025u16 && self_st != 0u16 && s.tables.is_solid(self_st)
+        let updated = if floor_pop || cactus_side_pop {
+            0u16
+        } else if is_fence_block_state(nst) {
             recompute_fence_state(s, dim, nx, ny, nz, nst)
         } else if is_pane_or_bar_state(nst) {
             recompute_pane_bar_state(s, dim, nx, ny, nz, nst)
@@ -1902,6 +1913,29 @@ fn propagate_update_shape_neighbors(
             broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), c.fd)
             if updated == 0u16 && c.gamemode == 0 {
                 spawn_vanilla_block_loot(mut s, mut poll, dim, nx, ny, nz, nst, 0u16, 0.0f32)
+            }
+            if updated == 0u16 {
+                // Cascade upward for Door upper half, 2-tall plants, and cactus columns!
+                if cactus_side_pop {
+                    cascade_break_vertical(mut s, mut poll, mut c, nx, ny, nz, nst)
+                } else {
+                    let up_st = world_get_block_dim(s, dim, nx, ny + 1, nz)
+                    if up_st != 0u16 {
+                        let up_env = build_place_env(s, dim, nx, ny + 1, nz)
+                        let up_upd = if needs_floor_support(s, up_st) {
+                            0u16
+                        } else {
+                            crimson_gameplay.placement.update_shape(s.block_meta, s.place_tables, up_st, crimson_gameplay.placement.DIR_DOWN, up_env)
+                        }
+                        if up_upd != up_st {
+                            let _ = world_set_block_dim(mut s, dim, nx, ny + 1, nz, up_upd)
+                            s.bcast.clear()
+                            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, nx, ny + 1, nz, up_upd)
+                            c.outbox.push_bytes(s.bcast.view_of())
+                            broadcast_dim(mut s, mut poll, dim, s.bcast.view_of(), c.fd)
+                        }
+                    }
+                }
             }
             // If a wall or block changed at (nx, ny, nz), a wall directly below it may change low<->tall or up!
             let b_st = world_get_block_dim(s, dim, nx, ny - 1, nz)
@@ -2283,13 +2317,29 @@ fn tick_random_blocks(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
                             }
                         }
                     }
+                    let (sky_p_u, blk_p_u) = world_get_light_dim(s, p_dim, rx, ry, rz)
+                    let (sky_a_u, blk_a_u) = world_get_light_dim(s, p_dim, rx, ry + 1, rz)
+                    let tod_rt = s.day_time % 24000i64
+                    let sky_dark: i32 = if p_dim != crimson.sim.DIM_OVERWORLD { 15 }
+                        else {
+                            let base_d = if tod_rt >= 13000i64 && tod_rt < 23000i64 { 11 }
+                                else if tod_rt >= 12000i64 && tod_rt < 13000i64 { ((tod_rt - 12000i64) * 11i64 / 1000i64).to_i32() }
+                                else if tod_rt >= 23000i64 { ((24000i64 - tod_rt) * 11i64 / 1000i64).to_i32() }
+                                else { 0 }
+                            let w_d = if s.srv_state.thundering { 2 } else if s.srv_state.raining { 1 } else { 0 }
+                            if base_d + w_d > 11 { 11 } else { base_d + w_d }
+                        }
+                    let eff_sky_p = if sky_p_u.to_i32() > sky_dark { sky_p_u.to_i32() - sky_dark } else { 0 }
+                    let eff_sky_a = if sky_a_u.to_i32() > sky_dark { sky_a_u.to_i32() - sky_dark } else { 0 }
+                    let rb_pos = if eff_sky_p > blk_p_u.to_i32() { eff_sky_p } else { blk_p_u.to_i32() }
+                    let rb_abv = if eff_sky_a > blk_a_u.to_i32() { eff_sky_a } else { blk_a_u.to_i32() }
                     let env = crimson.ws_random_ticks.RandomTickEnv {
                         is_nether: is_ne,
                         is_raining: s.srv_state.raining,
-                        raw_brightness_pos: 15,
-                        raw_brightness_above: 15,
-                        block_light_pos: 0,
-                        max_local_raw_brightness_above: 15,
+                        raw_brightness_pos: rb_pos,
+                        raw_brightness_above: rb_abv,
+                        block_light_pos: blk_p_u.to_i32(),
+                        max_local_raw_brightness_above: rb_abv,
                     }
                     crimson.ws_random_ticks.run_random_tick(s.rt_states, mut lw, rx, ry, rz, env, mut s.rt_rng)
                     let ci_o: u64 = 0u64
@@ -2379,3 +2429,23 @@ fn process_observer_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, x: i
 
 // ---- Mobs & AI ----
 
+
+
+fn needs_floor_support(s: Server, st: u16) -> bool {
+    if st == 0u16 { return false }
+    // Rails (normal, powered, detector, activator)
+    if (st >= 7315u16 && st <= 7334u16) || (st >= 2302u16 && st <= 2349u16) || (st >= 13588u16 && st <= 13611u16) { return true }
+    // Redstone wire, repeaters, comparators
+    if crimson.sim.is_redstone_wire(st) || (st >= 9117u16 && st <= 9180u16) || (st >= 13443u16 && st <= 13458u16) { return true }
+    // All 17 pressure plates
+    let (_, pp_off, _) = pressure_plate_pair(st)
+    if pp_off != 0u16 { return true }
+    // Carpets & Snow layers
+    if (st >= 15156u16 && st <= 15171u16) || st == 35780u16 || (st >= 37671u16 && st <= 37832u16) { return true }
+    if st >= 8589u16 && st <= 8596u16 { return true }
+    // Crops, saplings, flowers, short grass, sweet berry bush
+    if (st >= 6867u16 && st <= 6874u16) || (st >= 12815u16 && st <= 12830u16) || (st >= 17617u16 && st <= 17620u16) { return true }
+    if (st >= 25127u16 && st <= 25130u16) || st == 2363u16 || st == 3813u16 || st == 3816u16 { return true }
+    if st >= 30u16 && st <= 45u16 { return true }
+    false
+}

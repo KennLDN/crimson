@@ -263,7 +263,7 @@ pub fn RtStates.load(path: str) -> RtStates needs { std.sys.Fs } {
     let tickable_lut: Vec<u8> = Vec.with_capacity(40000u64)
     let li_t: u64 = 0u64
     while li_t < 40000u64 { tickable_lut.push(0u8); li_t += 1u64 }
-    mark_lut_id(mut tickable_lut, ice_s); mark_lut_id(mut tickable_lut, snow_1_s); mark_lut_id(mut tickable_lut, snow_3_s)
+    mark_lut_id(mut tickable_lut, ice_s); mark_lut_id(mut tickable_lut, snow_1_s); mark_lut_id(mut tickable_lut, snow_3_s); let sn_i: i32 = 8589; while sn_i <= 8596 { mark_lut_id(mut tickable_lut, sn_i); sn_i = sn_i + 1 }
     mark_lut_id(mut tickable_lut, grass_false_s); mark_lut_id(mut tickable_lut, grass_true_s)
     mark_lut_id(mut tickable_lut, mycelium_false_s); mark_lut_id(mut tickable_lut, mycelium_true_s)
     mark_lut_id(mut tickable_lut, budding_amethyst_s); mark_lut_id(mut tickable_lut, oak_sapling_0_s); mark_lut_id(mut tickable_lut, oak_sapling_1_s)
@@ -590,8 +590,8 @@ pub fn run_random_tick(
         return
     }
 
-    // 8. SnowLayerBlock
-    if cur == rt.snow_1 || cur == rt.snow_3 {
+    // 8. SnowLayerBlock (all 8 layers 8589..=8596!)
+    if cur == rt.snow_1 || cur == rt.snow_3 || (cur >= 8589 && cur <= 8596) {
         if env.block_light_pos > 11 {
             w.set(x, y, z, 0)
         }
