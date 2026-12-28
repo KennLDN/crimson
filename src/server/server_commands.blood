@@ -1933,13 +1933,52 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
     } else if cmd == "damage" && parts.len() >= 3 {
         let targets = resolve_selector_eids(mut s, c, parts[1], c.x, c.y, c.z, c.dim, c.entity_id)
         let dmg = (try { std.num.parse_f64(parts[2])? } catch { _ => 1.0 }).to_f32()
+        let dtype_raw = if parts.len() >= 4 {
+            try { std.text.strip_prefix(parts[3], "minecraft:")? } catch { _ => parts[3].clone() }
+        } else { "generic" }
+        let dmg_type = if dtype_raw == "mob_attack" { crimson.packets.DAMAGE_MOB_ATTACK }
+            else if dtype_raw == "player_attack" { crimson.packets.DAMAGE_PLAYER_ATTACK }
+            else if dtype_raw == "fall" { crimson.packets.DAMAGE_FALL }
+            else if dtype_raw == "magic" || dtype_raw == "indirect_magic" { crimson.packets.DAMAGE_MAGIC }
+            else if dtype_raw == "wither" { crimson.packets.DAMAGE_WITHER }
+            else if dtype_raw == "on_fire" { crimson.packets.DAMAGE_ON_FIRE }
+            else if dtype_raw == "in_fire" { crimson.packets.DAMAGE_IN_FIRE }
+            else if dtype_raw == "lava" { crimson.packets.DAMAGE_LAVA }
+            else if dtype_raw == "drown" { crimson.packets.DAMAGE_DROWN }
+            else if dtype_raw == "starve" { crimson.packets.DAMAGE_STARVE }
+            else if dtype_raw == "out_of_world" || dtype_raw == "generic_kill" { crimson.packets.DAMAGE_OUT_OF_WORLD }
+            else if dtype_raw == "explosion" { crimson.packets.DAMAGE_EXPLOSION }
+            else if dtype_raw == "arrow" { crimson.packets.DAMAGE_ARROW }
+            else if dtype_raw == "sonic_boom" { crimson.packets.DAMAGE_SONIC_BOOM }
+            else if dtype_raw == "cactus" { crimson.packets.DAMAGE_CACTUS }
+            else if dtype_raw == "freeze" { crimson.packets.DAMAGE_FREEZE }
+            else if dtype_raw == "in_wall" { crimson.packets.DAMAGE_IN_WALL }
+            else { crimson.packets.DAMAGE_GENERIC }
         let hit_n: i32 = 0i32
         for ti in 0u64..targets.len() {
             let teid = targets[ti]
             if teid == c.entity_id {
-                apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_GENERIC, -1, "was killed")
+                apply_damage(mut s, mut poll, mut c, dmg, dmg_type, -1, "was killed")
                 hit_n += 1
             } else {
+                let hit_pl = false
+                for pfi in 0u64..s.active_fds.len() {
+                    let ofd = s.active_fds[pfi]
+                    if ofd == c.fd { continue }
+                    let oidx = ofd.to_u64()
+                    let oheld = std.Vec.replace(mut s.conns, oidx, .None) ?? .None
+                    if oheld is .Some(other) {
+                        if other.state == .Play && other.entity_id == teid {
+                            apply_damage(mut s, mut poll, mut other, dmg, dmg_type, -1, "was killed")
+                            flush_or_dirty(mut s, mut poll, mut other)
+                            hit_pl = true
+                            hit_n += 1
+                        }
+                        let _ = std.Vec.replace(mut s.conns, oidx, .Some(move other)) ?? .None
+                        if hit_pl { break }
+                    }
+                }
+                if hit_pl { continue }
                 for mi in 0u64..s.mobs.len() {
                     if !s.mobs[mi].dead && s.mobs[mi].eid == teid {
                         let mm = s.mobs[mi]

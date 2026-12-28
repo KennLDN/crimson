@@ -535,6 +535,54 @@ fn difficulty_id_of(d: Vec<u8>) -> i32 {
     else { 2 }
 }
 
+fn explosion_seen_percent(s: Server, dim: i32, cx: f64, cy: f64, cz: f64, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> f64 {
+    let dx = 1.0 / ((max_x - min_x) * 2.0 + 1.0)
+    let dy = 1.0 / ((max_y - min_y) * 2.0 + 1.0)
+    let dz = 1.0 / ((max_z - min_z) * 2.0 + 1.0)
+    let x_off = (1.0 - std.f64.floor(1.0 / dx) * dx) * 0.5
+    let z_off = (1.0 - std.f64.floor(1.0 / dz) * dz) * 0.5
+    if dx < 0.0 || dy < 0.0 || dz < 0.0 { return 0.0 }
+    let hits: i32 = 0
+    let total: i32 = 0
+    let fx: f64 = 0.0
+    while fx <= 1.0001 {
+        let fy: f64 = 0.0
+        while fy <= 1.0001 {
+            let fz: f64 = 0.0
+            while fz <= 1.0001 {
+                let tx = min_x + (max_x - min_x) * fx + x_off
+                let ty = min_y + (max_y - min_y) * fy
+                let tz = min_z + (max_z - min_z) * fz + z_off
+                let rdx = tx - cx
+                let rdy = ty - cy
+                let rdz = tz - cz
+                let rlen = std.f64.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+                let blocked = false
+                if rlen > 0.01 {
+                    let steps = (rlen / 0.25).to_i32() + 1
+                    for si in 1..steps {
+                        let t = si.to_f64() / steps.to_f64()
+                        let bx = floor_coord(cx + rdx * t)
+                        let by = floor_coord(cy + rdy * t)
+                        let bz = floor_coord(cz + rdz * t)
+                        let st = world_get_block_dim(s, dim, bx, by, bz)
+                        if st != 0u16 && s.tables.is_solid(st) {
+                            blocked = true
+                            break
+                        }
+                    }
+                }
+                if !blocked { hits += 1 }
+                total += 1
+                fz += dz
+            }
+            fy += dy
+        }
+        fx += dx
+    }
+    if total > 0 { hits.to_f64() / total.to_f64() } else { 0.0 }
+}
+
 fn explode(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f64, cz: f64, radius: f64) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
     explode_ex(mut s, mut poll, dim, cx, cy, cz, radius, true)
 }
@@ -674,6 +722,7 @@ fn explode_ex(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f6
         }
     }
 
+    // Exact Vanilla Explosion.getSeenPercent: raycast from blast center to entity AABB sample grid
     // Blast damage + knockback to players in dim (exact Vanilla ServerExplosion formula + Creative/Spectator immunity)
     let dmg_r = radius * 2.0
     let diff_e = if s.srv_state.difficulty.len() == 0u64 { 2i32 }
@@ -691,21 +740,24 @@ fn explode_ex(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f6
                 let dz = c.z - cz
                 let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
                 if dist < dmg_r {
-                    let impact = 1.0 - (dist / dmg_r)
-                    let base_dmg = ((impact * impact + impact) * 0.5 * 7.0 * dmg_r + 1.0).to_f32()
-                    let dmg = if diff_e == 0 { 0.0f32 }
-                        else if diff_e == 1 {
-                            let h = base_dmg * 0.5f32 + 1.0f32
-                            if h < base_dmg { h } else { base_dmg }
+                    let seen = explosion_seen_percent(s, dim, cx, cy, cz, c.x - 0.3, c.y, c.z - 0.3, c.x + 0.3, c.y + 1.8, c.z + 0.3)
+                    let impact = (1.0 - (dist / dmg_r)) * seen
+                    if impact > 0.0 {
+                        let base_dmg = ((impact * impact + impact) * 0.5 * 7.0 * dmg_r + 1.0).to_f32()
+                        let dmg = if diff_e == 0 { 0.0f32 }
+                            else if diff_e == 1 {
+                                let h = base_dmg * 0.5f32 + 1.0f32
+                                if h < base_dmg { h } else { base_dmg }
+                            }
+                            else if diff_e == 3 { base_dmg * 1.5f32 }
+                            else { base_dmg }
+                        if dmg > 0.0f32 {
+                            apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_EXPLOSION, -1, "blew up")
                         }
-                        else if diff_e == 3 { base_dmg * 1.5f32 }
-                        else { base_dmg }
-                    if dmg > 0.0f32 {
-                        apply_damage(mut s, mut poll, mut c, dmg, crimson.packets.DAMAGE_EXPLOSION, -1, "blew up")
+                        let inv_d = if dist > 0.01 { 1.0 / dist } else { 1.0 }
+                        crimson.packets.write_set_entity_motion(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, dx * inv_d * impact, 0.4 * impact + 0.15, dz * inv_d * impact)
+                        flush_or_dirty(mut s, mut poll, mut c)
                     }
-                    let inv_d = if dist > 0.01 { 1.0 / dist } else { 1.0 }
-                    crimson.packets.write_set_entity_motion(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, dx * inv_d * impact, 0.4 * impact + 0.15, dz * inv_d * impact)
-                    flush_or_dirty(mut s, mut poll, mut c)
                 }
             }
             let _ = std.Vec.replace(mut s.conns, idx, .Some(move c)) ?? .None
@@ -741,7 +793,9 @@ fn explode_ex(mut s: Server, mut poll: std.sys.Poller, dim: i32, cx: f64, cy: f6
         let dz = m.z - cz
         let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
         if dist < dmg_r {
-            let impact = 1.0 - (dist / dmg_r)
+            let mseen = explosion_seen_percent(s, dim, cx, cy, cz, m.x - 0.3, m.y, m.z - 0.3, m.x + 0.3, m.y + 1.8, m.z + 0.3)
+            let impact = (1.0 - (dist / dmg_r)) * mseen
+            if impact <= 0.0 { continue }
             let mdmg = ((impact * impact + impact) * 0.5 * 7.0 * dmg_r + 1.0).to_f32()
             m.health = m.health - mdmg
             if m.health <= 0.0f32 {

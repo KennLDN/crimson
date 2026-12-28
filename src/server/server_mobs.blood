@@ -616,7 +616,14 @@ fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                 } else if p.entity_type == 149 {
                     1.0f32
                 } else { 0.0f32 }
-                if p.flame && m.fire_ticks < 100 { m.fire_ticks = 100 }
+                if p.flame && !mob_is_fire_immune(m.kind) {
+                    if m.fire_ticks == 0 {
+                        s.bcast.clear()
+                        crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, bthr, m.eid, 0u8, 0x01u8)
+                        broadcast_dim(mut s, mut poll, p.dim, s.bcast.view_of(), -1)
+                    }
+                    if m.fire_ticks < 100 { m.fire_ticks = 100 }
+                }
                 if p.entity_type == 128 {
                     s.mob_glowing.insert(m.eid, true)
                     s.bcast.clear()

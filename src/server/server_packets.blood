@@ -3175,6 +3175,12 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                 let final_dmg = mob_atk_res.total_damage
                                 if fire_lvl_a > 0 && !mob_is_fire_immune(m.kind) {
                                     let f_dur = fire_lvl_a * 80
+                                    if m.fire_ticks == 0 {
+                                        s.bcast.clear()
+                                        crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, bthr, m.eid, 0u8, 0x01u8)
+                                        c.outbox.push_bytes(s.bcast.view_of())
+                                        broadcast_dim(mut s, mut poll, m.dim, s.bcast.view_of(), c.fd)
+                                    }
                                     if m.fire_ticks < f_dur { m.fire_ticks = f_dur }
                                 }
                                 if m.kind == crimson.sim.ENTITY_CREAKING {
