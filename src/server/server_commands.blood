@@ -27,6 +27,7 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
             c.xp_total = pd.xp_total
             c.xp_progress = pd.xp_progress
             c.has_respawn = pd.has_respawn
+            c.respawn_dim = pd.respawn_dim
             c.respawn_x = pd.respawn_x
             c.respawn_y = pd.respawn_y
             c.respawn_z = pd.respawn_z
@@ -2386,7 +2387,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
         let sx_p = if parts.len() >= 5 { crimson.cmd_engine.parse_coord_i32(parts[2], floor_coord(c.x)) } else { floor_coord(c.x) }
         let sy_p = if parts.len() >= 5 { crimson.cmd_engine.parse_coord_i32(parts[3], floor_coord(c.y)) } else { floor_coord(c.y) }
         let sz_p = if parts.len() >= 5 { crimson.cmd_engine.parse_coord_i32(parts[4], floor_coord(c.z)) } else { floor_coord(c.z) }
-        c.has_respawn = true; c.respawn_x = sx_p; c.respawn_y = sy_p; c.respawn_z = sz_p
+        c.has_respawn = true; c.respawn_dim = c.dim; c.respawn_forced = true; c.respawn_x = sx_p; c.respawn_y = sy_p; c.respawn_z = sz_p
         s.last_cmd_result = 1
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set spawn point to $sx_p, $sy_p, $sz_p for ${c.name}")
     } else if cmd == "spectate" {
@@ -3347,21 +3348,8 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
         handle_tp_peer_or_self(mut s, mut poll, mut c, parts, -1)
     } else if cmd == "summon" && parts.len() >= 2 {
         handle_summon_cmd(mut s, mut poll, mut c, raw_cmd, parts)
-    } else if (cmd == "xp" || cmd == "experience") && parts.len() >= 4 {
-        let act = parts[1]
-        let amt = parse_i32_simple(parts[3])
-        let is_lvl = parts.len() >= 5 && (parts[4] == "levels" || parts[4] == "L")
-        if act == "add" {
-            if is_lvl { set_player_xp_levels(mut s, mut c, c.xp_level + amt) }
-            else { add_player_xp(mut s, mut c, amt) }
-            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Gave $amt experience to ${c.name} (level=${c.xp_level})")
-        } else if act == "set" {
-            if is_lvl { set_player_xp_levels(mut s, mut c, amt) }
-            else { c.xp_total = amt; c.xp_level = 0; c.xp_progress = 0.0f32; add_player_xp(mut s, mut c, amt) }
-            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set ${c.name} experience to $amt (level=${c.xp_level})")
-        } else {
-            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "${c.name} has ${c.xp_level} experience levels (${c.xp_total} total)")
-        }
+    } else if (cmd == "xp" || cmd == "experience") && parts.len() >= 3 {
+        handle_xp_cmd(mut s, mut c, parts, thr)
     } else if cmd == "effect" && parts.len() >= 2 {
         handle_effect_cmd(mut s, mut poll, mut c, parts)
     } else if cmd == "seed" {
@@ -3907,3 +3895,58 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
 
 // ---- Movement + Fall Damage helper ----
 
+
+
+fn handle_xp_cmd(mut s: Server, mut c: Conn, parts: Vec<str>, thr: i32) {
+    let act = parts[1]
+    if act == "query" {
+        let is_lvl = parts.len() >= 4 && (parts[3] == "levels" || parts[3] == "L")
+        if is_lvl {
+            s.last_cmd_result = c.xp_level
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "${c.name} has ${c.xp_level} experience levels")
+        } else {
+            let need_xp = if c.xp_level >= 30 { 112 + (c.xp_level - 30) * 9 } else if c.xp_level >= 15 { 37 + (c.xp_level - 15) * 5 } else { 7 + c.xp_level * 2 }
+            let pts_in_lvl = (c.xp_progress * need_xp.to_f32() + 0.5f32).to_i32()
+            s.last_cmd_result = pts_in_lvl
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "${c.name} has $pts_in_lvl experience points")
+        }
+        return
+    }
+    if parts.len() < 4 { return }
+    let amt = parse_i32_simple(parts[3])
+    let is_lvl = parts.len() >= 5 && (parts[4] == "levels" || parts[4] == "L")
+    if act == "add" {
+        if is_lvl { set_player_xp_levels(mut s, mut c, c.xp_level + amt) }
+        else { add_player_xp(mut s, mut c, amt) }
+        s.last_cmd_result = 1
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Gave $amt experience to ${c.name} (level=${c.xp_level})")
+    } else if act == "set" {
+        if is_lvl {
+            set_player_xp_levels(mut s, mut c, amt)
+            s.last_cmd_result = 1
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set ${c.name} experience to $amt levels")
+        } else {
+            let max_p = if c.xp_level >= 30 { 112 + (c.xp_level - 30) * 9 } else if c.xp_level >= 15 { 37 + (c.xp_level - 15) * 5 } else { 7 + c.xp_level * 2 }
+            if amt < 0 || amt >= max_p {
+                s.last_cmd_result = 0
+                crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Cannot set experience points above max for level")
+            } else {
+                // Exact Vanilla cumulative XP up to c.xp_level + amt
+                let base_xp = if c.xp_level <= 16 {
+                    c.xp_level * c.xp_level + 6 * c.xp_level
+                } else if c.xp_level <= 31 {
+                    (25 * c.xp_level * c.xp_level - 405 * c.xp_level + 3600) / 10
+                } else {
+                    (45 * c.xp_level * c.xp_level - 1625 * c.xp_level + 22200) / 10
+                }
+                c.xp_progress = amt.to_f32() / max_p.to_f32()
+                c.xp_total = base_xp + amt
+                crimson.packets.write_set_experience(mut c.outbox, mut s.tx, thr, c.xp_progress, c.xp_level, c.xp_total)
+                s.last_cmd_result = 1
+                crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Set ${c.name} experience to $amt points")
+            }
+        }
+    } else {
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "${c.name} has ${c.xp_level} experience levels (${c.xp_total} total)")
+    }
+}

@@ -368,6 +368,8 @@ fn recompute_workstation(mut s: Server, mut c: Conn) {
     } else if c.open_menu_type == crimson.packets.MENU_ANVIL {
         if c.work_slots[0].is_empty() {
             c.work_slots[2] = crimson.survival.ItemStack.empty()
+            c.anvil_xp_cost = 0
+            c.anvil_mat_used = 1u8
             crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, cid, 0i16, 0i16)
         } else {
             let l_es: Vec<crimson_entities.recipes_be.EnchEntry> = Vec.new()
@@ -385,7 +387,7 @@ fn recompute_workstation(mut s: Server, mut c: Conn) {
                 l_cnt: c.work_slots[0].count,
                 l_dmg: c.work_slots[0].damage.to_u16(),
                 l_rep_cost: c.work_slots[0].repair_cost.to_u8(),
-                l_has_name: 0u8,
+                l_has_name: if c.work_slots[0].name_len > 0u8 { 1u8 } else { 0u8 },
                 l_enchs: l_es,
                 r_item: if c.work_slots[1].is_empty() { 0u16 } else { c.work_slots[1].item_id.to_u16() },
                 r_cnt: if c.work_slots[1].is_empty() { 0u8 } else { c.work_slots[1].count },
@@ -395,7 +397,7 @@ fn recompute_workstation(mut s: Server, mut c: Conn) {
                 rename_diff: if c.anvil_name.len() > 0u64 { 1u8 } else { 0u8 }, creative: if c.gamemode == 1 { 1u8 } else { 0u8 },
             }
             let ar = crimson_entities.recipes_be.anvil_create_result(s.recipe_db, inp)
-            if ar.out_item != 0u16 {
+            if ar.out_item != 0u16 && (c.gamemode == 1 || ar.xp_cost < 40) {
                 let out_st = crimson.survival.ItemStack.of(ar.out_item.to_i32(), c.work_slots[0].count)
                 out_st.damage = ar.out_dmg.to_i32()
                 out_st.repair_cost = ar.out_rep_cost.to_i32()
@@ -406,10 +408,14 @@ fn recompute_workstation(mut s: Server, mut c: Conn) {
                     crimson.survival.ItemStack.set_name(mut out_st, c.anvil_name)
                 }
                 c.work_slots[2] = out_st
+                c.anvil_xp_cost = ar.xp_cost
+                c.anvil_mat_used = if ar.repair_item_used > 0u8 { ar.repair_item_used } else { 1u8 }
                 crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, cid, 0i16, ar.xp_cost.to_i16())
             } else {
                 c.work_slots[2] = crimson.survival.ItemStack.empty()
-                crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, cid, 0i16, 0i16)
+                c.anvil_xp_cost = if ar.out_item != 0u16 { ar.xp_cost } else { 0 }
+                c.anvil_mat_used = 1u8
+                crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, cid, 0i16, c.anvil_xp_cost.to_i16())
             }
         }
     } else if c.open_menu_type == crimson.packets.MENU_GRINDSTONE {
@@ -443,7 +449,7 @@ fn recompute_workstation(mut s: Server, mut c: Conn) {
         let by = hopper_unpack_y(c.open_block_pos)
         let bz = hopper_unpack_z(c.open_block_pos)
         let bs = count_bookshelves_near(s, c.dim, bx, by, bz)
-        if !c.work_slots[0].is_empty() {
+        if !c.work_slots[0].is_empty() && c.work_slots[0].ench_count == 0u8 {
             let offers = crimson_entities.recipes_be.enchant_compute_offers(s.recipe_db, c.work_slots[0].item_id.to_u16(), bs, c.enchant_seed)
             for k in 0..3u64 {
                 crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, cid, k.to_i16(), offers.costs[k].to_i16())
@@ -704,8 +710,41 @@ fn consume_workstation_output(mut s: Server, mut c: Conn, si: i32) {
                 break
             }
         }
+    } else if c.open_menu_type == crimson.packets.MENU_ANVIL {
+        // Anvil: deduct XP cost in Survival/Adventure and consume exact repair material count!
+        if c.gamemode != 1 && c.anvil_xp_cost > 0 {
+            set_player_xp_levels(mut s, mut c, c.xp_level - c.anvil_xp_cost)
+        }
+        c.work_slots[0] = crimson.survival.ItemStack.empty()
+        let in1 = c.work_slots[1]
+        if !in1.is_empty() {
+            let used = if c.anvil_mat_used > 0u8 { c.anvil_mat_used } else { 1u8 }
+            c.work_slots[1] = if in1.count > used { crimson.survival.ItemStack.with_count(in1, in1.count - used) } else { crimson.survival.ItemStack.empty() }
+        }
+        c.anvil_xp_cost = 0
+        c.anvil_mat_used = 1u8
+    } else if c.open_menu_type == crimson.packets.MENU_GRINDSTONE {
+        // Grindstone: award XP for stripped non-curse enchantments!
+        let stripped_xp: i32 = 0
+        for wi_g in 0..2u64 {
+            let wst = c.work_slots[wi_g]
+            for ei in 0..wst.ench_count.to_u64() {
+                if ei < 6u64 {
+                    let eid_g = wst.ench_ids[ei].to_i32()
+                    if eid_g != 2 && eid_g != 41 {
+                        stripped_xp += 5 * wst.ench_lvls[ei].to_i32()
+                    }
+                }
+            }
+        }
+        if stripped_xp > 0 {
+            let half_xp = (stripped_xp + 1) / 2
+            let bonus_xp = if half_xp > 0 { (next_rand(mut s) % half_xp.to_u64()).to_i32() } else { 0 }
+            add_player_xp(mut s, mut c, half_xp + bonus_xp)
+        }
+        c.work_slots[0] = crimson.survival.ItemStack.empty()
+        c.work_slots[1] = crimson.survival.ItemStack.empty()
     } else {
-        // Anvil & Grindstone: consume slot 0 and 1 unit of slot 1 (preserving remaining ingots/books if stacked!)
         c.work_slots[0] = crimson.survival.ItemStack.empty()
         let in1 = c.work_slots[1]
         if !in1.is_empty() {
@@ -763,6 +802,15 @@ fn handle_container_click(
     let is_craft_out = (cid == 0 && si == 0) || (c.open_menu_type == crimson.packets.MENU_CRAFTING && si == 0)
     let is_furnace_out = cid != 0 && (c.open_menu_type == crimson.packets.MENU_FURNACE || c.open_menu_type == crimson.packets.MENU_BLAST_FURNACE || c.open_menu_type == crimson.packets.MENU_SMOKER) && si == 2
     let is_ws_out = is_workstation_output_slot(c, cid, si)
+    // Curse of Binding (2): Survival/Adventure players cannot remove bound armor from slots 5..8!
+    if cid == 0 && si >= 5 && si <= 8 && c.gamemode != 1 {
+        let arm_st = c.inv.slots[si.to_u64()]
+        if !arm_st.is_empty() && crimson.survival.ItemStack.ench_level(arm_st, 2) > 0 {
+            sync_active_container(mut s, mut c)
+            return
+        }
+    }
+    let anvil_can_afford = c.open_menu_type != crimson.packets.MENU_ANVIL || c.gamemode == 1 || (c.anvil_xp_cost > 0 && c.anvil_xp_cost < 40 && c.xp_level >= c.anvil_xp_cost)
 
     if mode == 0 {
         // PICKUP (left click btn=0, right click btn=1)
@@ -811,7 +859,7 @@ fn handle_container_click(
             }
         } else if is_ws_out {
             let out_st = get_menu_slot(s, c, cid, si)
-            if !out_st.is_empty() {
+            if !out_st.is_empty() && anvil_can_afford {
                 let cap_o = stack_max_size(s, out_st).to_i32()
                 let can_take = c.inv.carried.is_empty()
                     || (crimson.survival.ItemStack.same_meta(c.inv.carried, out_st) && c.inv.carried.count.to_i32() + out_st.count.to_i32() <= cap_o)
@@ -1167,10 +1215,12 @@ fn handle_container_click(
                             }
                             recompute_workstation(mut s, mut c)
                         } else if is_ws_out {
-                            let left = inv_add_stack(s, mut c.inv, cur)
-                            if left == 0u8 {
-                                consume_workstation_output(mut s, mut c, si)
-                                recompute_workstation(mut s, mut c)
+                            if anvil_can_afford {
+                                let left = inv_add_stack(s, mut c.inv, cur)
+                                if left == 0u8 {
+                                    consume_workstation_output(mut s, mut c, si)
+                                    recompute_workstation(mut s, mut c)
+                                }
                             }
                         } else {
                             set_menu_slot(mut s, mut c, cid, si, crimson.survival.ItemStack.empty())

@@ -486,7 +486,7 @@ pub fn food_tick(move fs: FoodState, difficulty: i32) -> FoodState {
     } else if fs.food <= 0i32 {
         fs.tick_timer = fs.tick_timer + 1i32
         if fs.tick_timer >= 80i32 {
-            if fs.hp > 10.0f32 || difficulty == 3i32 || (fs.hp > 1.0f32 && difficulty == 2i32) {
+            if difficulty != 0i32 && (fs.hp > 10.0f32 || difficulty == 3i32 || (fs.hp > 1.0f32 && difficulty == 2i32)) {
                 let nhp = fs.hp - 1.0f32
                 fs.hp = if nhp > 0.0f32 { nhp } else { 0.0f32 }
             }

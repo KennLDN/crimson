@@ -35,6 +35,7 @@ pub struct PlayerData {
     pub xp_total: i32,
     pub xp_progress: f32,
     pub has_respawn: bool,
+    pub respawn_dim: i32,
     pub respawn_x: i32,
     pub respawn_y: i32,
     pub respawn_z: i32,
@@ -692,7 +693,8 @@ pub fn save_player(
     crimson.nbt.put_float(mut b, "XpP", p.xp_progress)
     if p.has_respawn {
         crimson.nbt.begin_compound(mut b, "respawn")
-        crimson.nbt.put_string(mut b, "dimension", "minecraft:overworld")
+        let rdim_s = if p.respawn_dim == 1 { "minecraft:the_nether" } else if p.respawn_dim == 2 { "minecraft:the_end" } else { "minecraft:overworld" }
+        crimson.nbt.put_string(mut b, "dimension", rdim_s)
         crimson.nbt.put_int_array(mut b, "pos", [p.respawn_x, p.respawn_y, p.respawn_z])
         crimson.nbt.put_float(mut b, "yaw", 0.0f32)
         crimson.nbt.put_float(mut b, "pitch", 0.0f32)
@@ -2174,6 +2176,7 @@ pub fn load_player(
             xp_total: 0,
             xp_progress: 0.0f32,
             has_respawn: false,
+            respawn_dim: 0,
             respawn_x: 0,
             respawn_y: 80,
             respawn_z: 0,
@@ -2232,7 +2235,9 @@ pub fn load_player(
                 loop {
                     let (t2, n2) = crimson.nbt.read_entry_header(ibuf, mut r)?
                     if t2 == crimson.nbt.TAG_END { break }
-                    if n2 == "pos" && t2 == crimson.nbt.TAG_INT_ARRAY {
+                    if n2 == "dimension" && t2 == crimson.nbt.TAG_STRING {
+                        pd.respawn_dim = dim_from_name(crimson.nbt.read_nbt_str(ibuf, mut r)?)
+                    } else if n2 == "pos" && t2 == crimson.nbt.TAG_INT_ARRAY {
                         let cnt = crimson.proto.read_i32_be(ibuf, mut r)?
                         if cnt >= 3 {
                             pd.has_respawn = true
@@ -3270,7 +3275,7 @@ test "persistence roundtrip MC 26.4.1 Vanilla Anvil level player and mca" {
         gamemode: 0, health: 14.5f32, food: 16, saturation: 3.2f32,
         held_slot: 3u64,
         xp_level: 14, xp_total: 320, xp_progress: 0.5f32,
-        has_respawn: true, respawn_x: 100, respawn_y: 65, respawn_z: -50,
+        has_respawn: true, respawn_dim: 0, respawn_x: 100, respawn_y: 65, respawn_z: -50,
         slots: slots,
     }
     assert save_player(dir, 0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64, pd, lut, mut cs, mut cbuf)

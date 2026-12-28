@@ -2742,6 +2742,7 @@ fn apply_damage(
         c.dead = true
         c.fire_ticks = 0
         c.air_supply = 300
+        c.eat_ticks = 0
         c.is_gliding = false
         c.is_blocking = false
         c.mace_safe_fall = false
@@ -2750,24 +2751,41 @@ fn apply_damage(
             fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_ENTITY_KILLED_PLAYER, "")
         }
         if !gr_bool(s, "keep_inventory") {
-            for i in 0..c.inv.slots.len() {
+            // Skip slot 0 (2x2 crafting output); destroy Curse of Vanishing (41); drop carried cursor!
+            for i in 1..c.inv.slots.len() {
                 let st = c.inv.slots[i]
                 if !st.is_empty() {
                     c.inv.slots[i] = crimson.survival.ItemStack.empty()
-                    let rx = (rand_unit(mut s) - 0.5) * 0.25
-                    let rz = (rand_unit(mut s) - 0.5) * 0.25
-                    spawn_item_entity(mut s, mut poll, mut c, st, c.x, c.y + 0.5, c.z, rx, 0.2, rz, 20)
+                    if crimson.survival.ItemStack.ench_level(st, 41) == 0 {
+                        let rx = (rand_unit(mut s) - 0.5) * 0.25
+                        let rz = (rand_unit(mut s) - 0.5) * 0.25
+                        spawn_item_entity(mut s, mut poll, mut c, st, c.x, c.y + 0.5, c.z, rx, 0.2, rz, 20)
+                    }
                 }
             }
-            c.inv.carried = crimson.survival.ItemStack.empty()
+            c.inv.slots[0] = crimson.survival.ItemStack.empty()
+            if !c.inv.carried.is_empty() {
+                let car_d = c.inv.carried
+                c.inv.carried = crimson.survival.ItemStack.empty()
+                if crimson.survival.ItemStack.ench_level(car_d, 41) == 0 {
+                    let rx = (rand_unit(mut s) - 0.5) * 0.25
+                    let rz = (rand_unit(mut s) - 0.5) * 0.25
+                    spawn_item_entity(mut s, mut poll, mut c, car_d, c.x, c.y + 0.5, c.z, rx, 0.2, rz, 20)
+                }
+            }
+            c.xp_level = 0
+            c.xp_progress = 0.0f32
+            c.xp_total = 0
         }
         let msg = "${c.name} $death_reason"
         log_line("[death] $msg")
         crimson.packets.write_player_combat_kill(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, msg)
-        s.bcast.clear()
-        crimson.packets.write_system_chat(mut s.bcast, mut s.tx, thr, msg)
-        c.outbox.push_bytes(s.bcast.view_of())
-        broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
+        if gr_bool(s, "show_death_messages") {
+            s.bcast.clear()
+            crimson.packets.write_system_chat(mut s.bcast, mut s.tx, thr, msg)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_play(mut s, mut poll, s.bcast.view_of(), c.fd)
+        }
     }
 }
 
@@ -3162,10 +3180,11 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
                 crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Cleared effects from ${other.name}")
             } else if act == "give" && parts.len() >= 4 {
                 let eff_id = mob_effect_id_from_name(parts[3])
-                let secs = if parts.len() >= 5 { parse_i32_simple(parts[4]) } else { 30 }
+                let is_inst = eff_id == 5 || eff_id == 6 || eff_id == 22
+                let secs = if parts.len() >= 5 { parse_i32_simple(parts[4]) } else if is_inst { 1 } else { 30 }
                 let amp = if parts.len() >= 6 { parse_i32_simple(parts[5]) } else { 0 }
                 if eff_id >= 0 {
-                    let dur = if secs <= 0 { 600 } else { secs * 20 }
+                    let dur = if is_inst { (if secs <= 0 { 1 } else { secs }) } else if secs <= 0 { 600 } else { secs * 20 }
                     if eff_id == 6 {
                         apply_instant_damage(mut s, mut poll, mut other, amp)
                     } else {
@@ -3185,10 +3204,11 @@ fn handle_effect_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, parts
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Cleared effects from ${c.name}")
     } else if act == "give" && parts.len() >= 4 {
         let eff_id = mob_effect_id_from_name(parts[3])
-        let secs = if parts.len() >= 5 { parse_i32_simple(parts[4]) } else { 30 }
+        let is_inst = eff_id == 5 || eff_id == 6 || eff_id == 22
+        let secs = if parts.len() >= 5 { parse_i32_simple(parts[4]) } else if is_inst { 1 } else { 30 }
         let amp = if parts.len() >= 6 { parse_i32_simple(parts[5]) } else { 0 }
         if eff_id >= 0 {
-            let dur = if secs <= 0 { 600 } else { secs * 20 }
+            let dur = if is_inst { (if secs <= 0 { 1 } else { secs }) } else if secs <= 0 { 600 } else { secs * 20 }
             if eff_id == 6 {
                 apply_instant_damage(mut s, mut poll, mut c, amp)
             } else {
@@ -3438,7 +3458,7 @@ fn drink_honey_bottle(mut s: Server, mut c: Conn, hidx: u64, held: crimson.survi
     c.saturation = c.saturation + 1.2f32
     if c.saturation > c.food.to_f32() { c.saturation = c.food.to_f32() }
     crimson.packets.write_set_health(mut c.outbox, mut s.tx, thr, c.health, c.food, c.saturation)
-    if c.gamemode == 0 {
+    if c.gamemode != 1 {
         if held.count <= 1u8 {
             c.inv.slots[hidx] = crimson.survival.ItemStack.of(1294, 1u8)
         } else {
@@ -4291,13 +4311,162 @@ fn try_wave10_wither_summon(mut s: Server, mut poll: std.sys.Poller, mut c: Conn
     false
 }
 
+fn finish_consume_item(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, hidx: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    if hidx >= c.inv.slots.len() { return }
+    let held = c.inv.slots[hidx]
+    if held.is_empty() { return }
+    let thr = c.compression_threshold
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    // Notify client that item consumption finished (MC 26.4.1 EntityEvent 9 = FINISH_USING_ITEM)
+    crimson.packets.write_entity_event(mut c.outbox, mut s.tx, thr, c.entity_id, 9u8)
+    if held.item_id == 1158 {
+        // Milk Bucket -> clear all active status effects & return empty bucket (1151)!
+        conn_clear_effects(mut s, mut c, -1)
+        if c.gamemode != 1 {
+            c.inv.slots[hidx] = crimson.survival.ItemStack.of(1151, 1u8)
+            let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+            crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
+        }
+        return
+    }
+    if held.item_id == 1559 {
+        drink_honey_bottle(mut s, mut c, hidx, held)
+        return
+    }
+    if held.item_id == 1685 {
+        // Ominous Bottle -> Bad Omen (30) 100 min!
+        conn_give_effect(mut s, mut c, 30, 120000, 0)
+        if c.gamemode != 1 {
+            c.inv.slots[hidx] = if held.count > 1u8 { crimson.survival.ItemStack.with_count(held, held.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+            let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+            crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
+        }
+        return
+    }
+    if held.item_id == 1295 && held.potion_id >= 0i16 {
+        drink_potion_item(mut s, mut poll, mut c, hidx, held.potion_id.to_i32())
+        return
+    }
+    if held.item_id == 1123 || held.item_id == 1124 {
+        c.food = if c.food + 4 > 20 { 20 } else { c.food + 4 }
+        let nsat = c.saturation + 9.6f32
+        c.saturation = if nsat > c.food.to_f32() { c.food.to_f32() } else { nsat }
+        if held.item_id == 1123 {
+            conn_give_effect(mut s, mut c, 9, 100, 1)   // Regeneration II 5s
+            conn_give_effect(mut s, mut c, 21, 2400, 0) // Absorption I 2m
+        } else {
+            conn_give_effect(mut s, mut c, 9, 400, 1)   // Regeneration II 20s
+            conn_give_effect(mut s, mut c, 10, 6000, 0) // Resistance I 5m
+            conn_give_effect(mut s, mut c, 11, 6000, 0) // Fire Resistance 5m
+            conn_give_effect(mut s, mut c, 21, 2400, 3) // Absorption IV 2m
+        }
+        fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_CONSUME_ITEM, s.anvil_lut.item_name(held.item_id))
+        if c.gamemode != 1 {
+            c.inv.slots[hidx] = if held.count > 1u8 { crimson.survival.ItemStack.with_count(held, held.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+            let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+            crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
+        }
+        crimson.packets.write_set_health(mut c.outbox, mut s.tx, thr, c.health, c.food, c.saturation)
+        return
+    }
+    if held.item_id > 0 && held.item_id.to_u64() < s.item_tables.items.len() {
+        let ist = s.item_tables.items[held.item_id.to_u64()]
+        let edible = (ist.flags & crimson_entities.item_tables.IFLAG_EDIBLE) != 0u32 || held.food_nutrition >= 0i8 || held.stew_eff_id >= 0i8
+        let always_eat = ist.food_always_eat != 0u8 || held.food_always_eat || held.stew_eff_id >= 0i8 || held.item_id == 1459
+        if edible && (c.gamemode == 1 || c.food < 20 || always_eat) {
+            let fs0 = crimson_entities.combat.FoodState {
+                food: c.food, saturation: c.saturation, exhaustion: c.exhaustion,
+                tick_timer: c.regen_ticks, hp: c.health,
+            }
+            let eat_nut = if held.food_nutrition >= 0i8 { held.food_nutrition.to_i32() } else { ist.food_nutrition.to_i32() }
+            let eat_sat = if held.food_nutrition >= 0i8 { held.food_sat_x10.to_f32() / 10.0f32 } else { ist.food_saturation }
+            let fs1 = crimson_entities.combat.food_eat(fs0, eat_nut, eat_sat)
+            c.food = fs1.food
+            c.saturation = fs1.saturation
+            if held.stew_eff_id >= 0i8 {
+                conn_give_effect(mut s, mut c, held.stew_eff_id.to_i32(), if held.stew_eff_ticks > 0i16 { held.stew_eff_ticks.to_i32() } else { 160 }, 0)
+            }
+            // Exact Vanilla food secondary effects!
+            if held.item_id == 1288 {
+                if (next_rand(mut s) % 100u64) < 80u64 { conn_give_effect(mut s, mut c, 16, 600, 0) } // Rotten Flesh: 80% Hunger 30s
+            } else if held.item_id == 1296 {
+                conn_give_effect(mut s, mut c, 18, 100, 0) // Spider Eye: Poison 5s
+            } else if held.item_id == 1286 {
+                if (next_rand(mut s) % 100u64) < 30u64 { conn_give_effect(mut s, mut c, 16, 600, 0) } // Raw Chicken: 30% Hunger 30s
+            } else if held.item_id == 1406 {
+                if (next_rand(mut s) % 100u64) < 60u64 { conn_give_effect(mut s, mut c, 18, 100, 0) } // Poisonous Potato: 60% Poison 5s
+            } else if held.item_id == 1217 {
+                conn_give_effect(mut s, mut c, 18, 1200, 3) // Pufferfish: Poison IV 60s
+                conn_give_effect(mut s, mut c, 16, 300, 2)  // Hunger III 15s
+                conn_give_effect(mut s, mut c, 8, 300, 0)   // Nausea I 15s
+            } else if held.item_id == 1459 {
+                // Chorus Fruit: random safe teleport within +/-8 blocks + 20-tick cooldown!
+                c.chorus_cd_until = s.tick_count + 20i64
+                crimson.packets.write_cooldown(mut c.outbox, mut s.tx, thr, "minecraft:chorus_fruit", 20)
+                let min_y_cf = if c.dim == crimson.sim.DIM_OVERWORLD { -60 } else { 4 }
+                for _att in 0..16 {
+                    let tx = floor_coord(c.x + (rand_unit(mut s) - 0.5) * 16.0)
+                    let tz = floor_coord(c.z + (rand_unit(mut s) - 0.5) * 16.0)
+                    let ty = floor_coord(c.y + (rand_unit(mut s) - 0.5) * 16.0)
+                    let found_cf = false
+                    while ty > min_y_cf && ty > floor_coord(c.y) - 16 {
+                        let g = world_get_block_dim(s, c.dim, tx, ty - 1, tz)
+                        let b0 = world_get_block_dim(s, c.dim, tx, ty, tz)
+                        let b1 = world_get_block_dim(s, c.dim, tx, ty + 1, tz)
+                        if s.tables.is_solid(g) && !s.tables.is_solid(b0) && !s.tables.is_solid(b1) && !s.tables.is_fluid(b0) {
+                            c.x = tx.to_f64() + 0.5
+                            c.y = ty.to_f64()
+                            c.z = tz.to_f64() + 0.5
+                            c.fall_distance = 0.0
+                            let tid = s.next_teleport_id
+                            s.next_teleport_id += 1
+                            c.awaiting_teleport_id = tid
+                            c.awaiting_tp_ticks = 25
+                            crimson.packets.write_player_position(mut c.outbox, mut s.tx, thr, tid, c.x, c.y, c.z, c.yaw, c.pitch)
+                            s.bcast.clear()
+                            crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:item.chorus_fruit.teleport", 7, c.x, c.y, c.z, 1.0f32, 1.0f32, s.tick_count)
+                            c.outbox.push_bytes(s.bcast.view_of())
+                            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                            found_cf = true
+                            break
+                        }
+                        ty -= 1
+                    }
+                    if found_cf { break }
+                }
+            }
+            fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_CONSUME_ITEM, s.anvil_lut.item_name(held.item_id))
+            if c.gamemode != 1 {
+                let is_bowl_food = held.item_id == 1084 || held.item_id == 1427 || held.item_id == 1465 || held.item_id == 1518
+                if is_bowl_food && held.count <= 1u8 {
+                    c.inv.slots[hidx] = crimson.survival.ItemStack.of(1029, 1u8) // Return empty bowl!
+                } else {
+                    c.inv.slots[hidx] = if held.count > 1u8 {
+                        crimson.survival.ItemStack.with_count(held, held.count - 1u8)
+                    } else {
+                        crimson.survival.ItemStack.empty()
+                    }
+                    if is_bowl_food {
+                        let _ = inv_add_item(s, mut c.inv, 1029, 1u8)
+                    }
+                }
+                let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+                crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
+            }
+            crimson.packets.write_set_health(mut c.outbox, mut s.tx, thr, c.health, c.food, c.saturation)
+        }
+    }
+}
+
 fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
     c.dead = false
     c.health = 20.0f32
+    c.absorption = 0.0f32
     c.food = 20
     c.saturation = 5.0f32
     c.exhaustion = 0.0f32
     c.regen_ticks = 0
+    c.eat_ticks = 0
     c.fall_distance = 0.0
     c.fire_ticks = 0
     c.air_supply = 300
@@ -4310,10 +4479,44 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
     c.eff_amps.clear()
     c.eff_durs.clear()
     c.invuln_ticks = 20
-    let rx = if c.has_respawn { c.respawn_x } else { s.spawn_x }
-    let ry = if c.has_respawn { c.respawn_y } else { s.spawn_y }
-    let rz = if c.has_respawn { c.respawn_z } else { s.spawn_z }
-    c.dim = crimson.sim.DIM_OVERWORLD
+    let thr = c.compression_threshold
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    let use_home = c.has_respawn
+    let target_dim = if use_home { c.respawn_dim } else { crimson.sim.DIM_OVERWORLD }
+    let rx = if use_home { c.respawn_x } else { s.spawn_x }
+    let ry = if use_home { c.respawn_y } else { s.spawn_y }
+    let rz = if use_home { c.respawn_z } else { s.spawn_z }
+    // Validate home bed or charged Nether Respawn Anchor unless forced via /spawnpoint!
+    if use_home && !c.respawn_forced {
+        let rcx = crimson.chunk.floor_div(rx, 16)
+        let rcz = crimson.chunk.floor_div(rz, 16)
+        ensure_chunk_loaded_dim(mut s, target_dim, rcx, rcz)
+        let blk = world_get_block_dim(s, target_dim, rx, ry - 1, rz)
+        let valid_home = if target_dim == crimson.sim.DIM_THE_NETHER {
+            blk >= 26008u16 && blk <= 26011u16
+        } else if target_dim == crimson.sim.DIM_OVERWORLD {
+            blk.to_u64() < s.block_meta.states.len() && s.block_meta.states[blk.to_u64()].block_id >= 119u16 && s.block_meta.states[blk.to_u64()].block_id <= 134u16
+        } else {
+            false
+        }
+        if valid_home && target_dim == crimson.sim.DIM_THE_NETHER {
+            // Decrement Respawn Anchor charge by 1 on respawn!
+            let next_ra = blk - 1u16
+            let _ = world_set_block_dim(mut s, target_dim, rx, ry - 1, rz, next_ra)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, rx, ry - 1, rz, next_ra)
+            broadcast_dim(mut s, mut poll, target_dim, s.bcast.view_of(), -1)
+        } else if !valid_home {
+            c.has_respawn = false
+            c.respawn_dim = crimson.sim.DIM_OVERWORLD
+            target_dim = crimson.sim.DIM_OVERWORLD
+            rx = s.spawn_x
+            ry = s.spawn_y
+            rz = s.spawn_z
+            crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "You have no home bed or charged respawn anchor, or it was obstructed")
+        }
+    }
+    c.dim = target_dim
     c.x = rx.to_f64() + 0.5
     c.y = ry.to_f64()
     c.z = rz.to_f64() + 0.5
@@ -4326,8 +4529,9 @@ fn respawn_player(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { 
     cq_clear(mut c)
     c.awaiting_batch_ack = false
 
-    let thr = c.compression_threshold
-    crimson.packets.write_respawn(mut c.outbox, mut s.tx, thr, c.gamemode, 0u8)
+    let r_dname = crimson.sim.dim_name_of(target_dim)
+    crimson.packets.write_respawn_dim(mut c.outbox, mut s.tx, thr, target_dim, r_dname, c.gamemode, 0u8)
+    crimson.packets.write_entity_float_meta(mut c.outbox, mut s.tx, thr, c.entity_id, 17u8, 0.0f32)
     crimson.packets.write_change_difficulty(mut c.outbox, mut s.tx, thr, difficulty_id_of(s.srv_state.difficulty))
     let flags: u8 = if c.gamemode == 1 { 0x0Du8 } else if c.gamemode == 3 { 0x07u8 } else { 0x00u8 }
     crimson.packets.write_player_abilities(mut c.outbox, mut s.tx, thr, flags, 0.05f32, 0.1f32)

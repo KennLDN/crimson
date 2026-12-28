@@ -194,9 +194,20 @@ pub struct Conn {
     pub regen_ticks: i32,
     pub dead: bool,
     pub has_respawn: bool,
+    pub respawn_dim: i32,
+    pub respawn_forced: bool,
     pub respawn_x: i32,
     pub respawn_y: i32,
     pub respawn_z: i32,
+    pub anvil_xp_cost: i32,
+    pub anvil_mat_used: u8,
+    pub shield_cd_until: i64,
+    pub pearl_cd_until: i64,
+    pub wind_cd_until: i64,
+    pub chorus_cd_until: i64,
+    pub eat_ticks: i32,
+    pub eat_slot: u64,
+    pub eat_item_id: i32,
     pub held_slot: u64,
     pub inv: crimson.survival.Inventory,
     pub open_container_id: i32,
@@ -330,9 +341,20 @@ pub fn Conn.new(fd: i32) -> Conn {
         regen_ticks: 0,
         dead: false,
         has_respawn: false,
+        respawn_dim: crimson.sim.DIM_OVERWORLD,
+        respawn_forced: false,
         respawn_x: 0,
         respawn_y: 80,
         respawn_z: 0,
+        anvil_xp_cost: 0,
+        anvil_mat_used: 1u8,
+        shield_cd_until: 0i64,
+        pearl_cd_until: 0i64,
+        wind_cd_until: 0i64,
+        chorus_cd_until: 0i64,
+        eat_ticks: 0,
+        eat_slot: 36u64,
+        eat_item_id: 0,
         held_slot: 0u64,
         inv: crimson.survival.Inventory.new(),
         open_container_id: 0,
@@ -1827,56 +1849,36 @@ fn run_tick(
                     c.awaiting_tp_ticks -= 1
                     if c.awaiting_tp_ticks == 0 { c.awaiting_teleport_id = -1 }
                 }
-                if !c.dead && (c.gamemode == 0 || c.gamemode == 2) {
-                    let old_hp = c.health
-                    let old_food = c.food
-                    let old_sat = c.saturation
-                    let nat_regen = gr_bool(s, "natural_health_regeneration")
-                    let fs0 = crimson_entities.combat.FoodState {
-                        food: c.food, saturation: c.saturation, exhaustion: c.exhaustion,
-                        tick_timer: c.regen_ticks,
-                        hp: if nat_regen { c.health } else { 20.0f32 },
-                    }
-                    let diff_i = if s.srv_state.difficulty.len() == 0u64 { 2i32 }
-                        else if s.srv_state.difficulty[0u64] == 112u8 { 0i32 }
-                        else if s.srv_state.difficulty[0u64] == 101u8 { 1i32 }
-                        else if s.srv_state.difficulty[0u64] == 104u8 { 3i32 }
-                        else { 2i32 }
-                    let fs1 = crimson_entities.combat.food_tick(fs0, diff_i)
-                    c.food = fs1.food
-                    c.saturation = fs1.saturation
-                    c.exhaustion = fs1.exhaustion
-                    c.regen_ticks = fs1.tick_timer
-                    if nat_regen && fs1.hp > old_hp {
-                        c.health = fs1.hp
-                    } else if !nat_regen && fs1.hp < 20.0f32 {
-                        // Starvation damage still applies when natural_health_regeneration is false!
-                        let s_dmg = 20.0f32 - fs1.hp
-                        let min_starve = if diff_i == 3i32 { 0.0f32 } else if diff_i == 2i32 { 1.0f32 } else { 10.0f32 }
-                        if c.health > min_starve {
-                            let nh = c.health - s_dmg
-                            c.health = if nh < min_starve { min_starve } else { nh }
+                // Tick active eating/drinking timer (exact Vanilla 32/16/40-tick item consumption!)
+                if !c.dead && c.eat_ticks > 0 {
+                    let cur_use_st = if c.eat_slot < c.inv.slots.len() { c.inv.slots[c.eat_slot] } else { crimson.survival.ItemStack.empty() }
+                    if cur_use_st.is_empty() || cur_use_st.item_id != c.eat_item_id {
+                        c.eat_ticks = 0
+                    } else {
+                        c.eat_ticks -= 1
+                        if c.eat_ticks == 0 {
+                            finish_consume_item(mut s, mut poll, mut c, c.eat_slot)
                         }
-                    } else if nat_regen && fs1.hp < old_hp {
-                        c.health = fs1.hp
                     }
-                    if c.health != old_hp || c.food != old_food || c.saturation != old_sat {
-                        crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
-                    }
-                    // Tick active status effects (Regen, Poison, Wither, Saturation, Hunger, Instant Health/Damage)
-                    if c.eff_ids.len() > 0u64 {
-                        let eids: Vec<i32> = []
-                        let eamps: Vec<i32> = []
-                        let edurs: Vec<i32> = []
-                        for ei in 0..c.eff_ids.len() {
-                            let eid_v = c.eff_ids[ei]
-                            let eamp = c.eff_amps[ei]
-                            let cur_dur = c.eff_durs[ei]
-                            let edur = cur_dur - 1
-                            if eid_v == 9 && c.health < 20.0f32 {
+                }
+                let hb_amp = conn_effect_amp(c, 20)
+                let player_max_hp = 20.0f32 + if hb_amp >= 0 { ((hb_amp + 1) * 4).to_f32() } else { 0.0f32 }
+                // Tick active status effects in ALL gamemodes so Creative/Spectator effects expire properly!
+                if !c.dead && c.eff_ids.len() > 0u64 {
+                    let is_surv_eff = c.gamemode == 0 || c.gamemode == 2
+                    let eids: Vec<i32> = []
+                    let eamps: Vec<i32> = []
+                    let edurs: Vec<i32> = []
+                    for ei in 0..c.eff_ids.len() {
+                        let eid_v = c.eff_ids[ei]
+                        let eamp = c.eff_amps[ei]
+                        let cur_dur = c.eff_durs[ei]
+                        let edur = cur_dur - 1
+                        if is_surv_eff && !c.dead {
+                            if eid_v == 9 && c.health < player_max_hp {
                                 let r_iv = if eamp >= 5 { 1 } else { 50 >> eamp }
                                 if (cur_dur % (if r_iv < 1 { 1 } else { r_iv })) == 0 {
-                                    c.health = if c.health + 1.0f32 > 20.0f32 { 20.0f32 } else { c.health + 1.0f32 }
+                                    c.health = if c.health + 1.0f32 > player_max_hp { player_max_hp } else { c.health + 1.0f32 }
                                     crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
                                 }
                             } else if eid_v == 18 && c.health > 1.0f32 {
@@ -1893,26 +1895,76 @@ fn run_tick(
                                     apply_damage(mut s, mut poll, mut c, 1.0f32, crimson.packets.DAMAGE_MAGIC, -1, "withered away")
                                 }
                             } else if eid_v == 22 {
-                                c.food = if c.food + eamp + 1 > 20 { 20 } else { c.food + eamp + 1 }
+                                let add_f = eamp + 1
+                                c.food = if c.food + add_f > 20 { 20 } else { c.food + add_f }
+                                let nsat_s = c.saturation + (add_f * 2).to_f32()
+                                c.saturation = if nsat_s > c.food.to_f32() { c.food.to_f32() } else { nsat_s }
                                 crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
                             } else if eid_v == 16 {
                                 c.exhaustion = if c.exhaustion + 0.005f32 * (eamp + 1).to_f32() > 40.0f32 { 40.0f32 } else { c.exhaustion + 0.005f32 * (eamp + 1).to_f32() }
                             }
-                            if edur > 0 {
-                                eids.push(eid_v)
-                                eamps.push(eamp)
-                                edurs.push(edur)
-                            } else {
-                                crimson.packets.write_remove_mob_effect(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, eid_v)
-                                if eid_v == 21 {
-                                    c.absorption = 0.0f32
-                                    crimson.packets.write_entity_float_meta(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, 17u8, 0.0f32)
-                                }
+                        }
+                        if edur > 0 {
+                            eids.push(eid_v)
+                            eamps.push(eamp)
+                            edurs.push(edur)
+                        } else {
+                            crimson.packets.write_remove_mob_effect(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, eid_v)
+                            if eid_v == 21 {
+                                c.absorption = 0.0f32
+                                crimson.packets.write_entity_float_meta(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, 17u8, 0.0f32)
                             }
                         }
-                        c.eff_ids = eids
-                        c.eff_amps = eamps
-                        c.eff_durs = edurs
+                    }
+                    c.eff_ids = eids
+                    c.eff_amps = eamps
+                    c.eff_durs = edurs
+                }
+                if !c.dead && (c.gamemode == 0 || c.gamemode == 2) {
+                    let old_hp = c.health
+                    let old_food = c.food
+                    let old_sat = c.saturation
+                    let nat_regen = gr_bool(s, "natural_health_regeneration")
+                    let diff_i = if s.srv_state.difficulty.len() == 0u64 { 2i32 }
+                        else if s.srv_state.difficulty[0u64] == 112u8 { 0i32 }
+                        else if s.srv_state.difficulty[0u64] == 101u8 { 1i32 }
+                        else if s.srv_state.difficulty[0u64] == 104u8 { 3i32 }
+                        else { 2i32 }
+                    // Exact Vanilla Peaceful passive regeneration (gated by natural_health_regeneration: +1 HP/20t, +1 food/10t)
+                    if diff_i == 0i32 && nat_regen {
+                        if (s.tick_count % 20i64) == 0i64 && c.health < player_max_hp {
+                            c.health = if c.health + 1.0f32 > player_max_hp { player_max_hp } else { c.health + 1.0f32 }
+                        }
+                        if (s.tick_count % 10i64) == 0i64 && c.food < 20 {
+                            c.food += 1
+                        }
+                    }
+                    let fs0 = crimson_entities.combat.FoodState {
+                        food: c.food, saturation: c.saturation, exhaustion: c.exhaustion,
+                        tick_timer: c.regen_ticks,
+                        hp: if nat_regen { (if c.health > 20.0f32 { 20.0f32 } else { c.health }) } else { 20.0f32 },
+                    }
+                    let fs1 = crimson_entities.combat.food_tick(fs0, diff_i)
+                    c.food = fs1.food
+                    c.saturation = fs1.saturation
+                    c.exhaustion = fs1.exhaustion
+                    c.regen_ticks = fs1.tick_timer
+                    let starve_hit = false
+                    if nat_regen && fs1.hp > fs0.hp {
+                        c.health = if c.health + (fs1.hp - fs0.hp) > player_max_hp { player_max_hp } else { c.health + (fs1.hp - fs0.hp) }
+                    } else if diff_i != 0i32 && fs1.hp < fs0.hp {
+                        let s_dmg = fs0.hp - fs1.hp
+                        let min_starve = if diff_i == 3i32 { 0.0f32 } else if diff_i == 2i32 { 1.0f32 } else { 10.0f32 }
+                        if c.health > min_starve {
+                            let apply_sd = if c.health - s_dmg < min_starve { c.health - min_starve } else { s_dmg }
+                            if apply_sd > 0.0f32 {
+                                starve_hit = true
+                                apply_damage(mut s, mut poll, mut c, apply_sd, crimson.packets.DAMAGE_STARVE, -1, "starved to death")
+                            }
+                        }
+                    }
+                    if !starve_hit && (c.health != old_hp || c.food != old_food || c.saturation != old_sat) {
+                        crimson.packets.write_set_health(mut c.outbox, mut s.tx, c.compression_threshold, c.health, c.food, c.saturation)
                     }
                     // Environmental Fire / Lava / Underwater Drowning
                     let pbx = floor_coord(c.x)
@@ -2000,11 +2052,14 @@ fn run_tick(
                     } else if c.air_supply < 300 {
                         c.air_supply = if c.air_supply + 4 > 300 { 300 } else { c.air_supply + 4 }
                     }
-                    // Sync player shared flags (on_fire/sneak/sprint/glide) and HUD underwater air bubbles via CB 102!
+                }
+                // Sync player shared flags (on_fire/sneak/sprint/invis/glowing/glide) and air bubbles in ALL gamemodes!
+                if !c.dead {
                     let cur_eflags: u8 = (if c.fire_ticks > 0 { 0x01u8 } else { 0u8 })
                         | (if c.is_sneaking { 0x02u8 } else { 0u8 })
                         | (if c.is_sprinting { 0x08u8 } else { 0u8 })
                         | (if conn_has_effect(c, 13) { 0x20u8 } else { 0u8 })
+                        | (if conn_has_effect(c, 23) { 0x40u8 } else { 0u8 })
                         | (if c.is_gliding { 0x80u8 } else { 0u8 })
                     if cur_eflags != c.last_sent_flags || c.air_supply != c.last_sent_air {
                         crimson.packets.write_entity_flags_and_air(mut c.outbox, mut s.tx, c.compression_threshold, c.entity_id, cur_eflags, c.air_supply)

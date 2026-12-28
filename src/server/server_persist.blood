@@ -16,7 +16,7 @@ fn save_conn_playerdata(mut s: Server, c: Conn) needs { std.sys.Fs } {
         health: c.health, food: c.food, saturation: c.saturation,
         held_slot: c.held_slot,
         xp_level: c.xp_level, xp_total: c.xp_total, xp_progress: c.xp_progress,
-        has_respawn: c.has_respawn, respawn_x: c.respawn_x, respawn_y: c.respawn_y, respawn_z: c.respawn_z,
+        has_respawn: c.has_respawn, respawn_dim: c.respawn_dim, respawn_x: c.respawn_x, respawn_y: c.respawn_y, respawn_z: c.respawn_z,
         slots: slots,
     }
     let _ = crimson.persist.save_player(s.cfg.world_dir, c.uuid_hi, c.uuid_lo, pd, s.anvil_lut, mut s.tx.cs, mut s.tx.cbuf)
