@@ -3111,7 +3111,7 @@ class McBot:
         w.varint(SB_INTERACT)
         w.varint(target_eid)
         w.varint(hand)
-        w.f32(0.0); w.f32(0.5); w.f32(0.0)
+        w.u8(0)  # MC 26.4.1 LpVec3 zero
         w.bool(sneaking)
         self.send_raw_packet(w.bytes())
 

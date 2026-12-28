@@ -2767,6 +2767,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                 s.mobs[mi] = m
                                 s.bcast.clear()
                                 crimson.packets.write_entity_event(mut s.bcast, mut s.tx, bthr, m.eid, 7u8)
+                                crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, bthr, m.eid, 18u8, 4u8)
                                 c.outbox.push_bytes(s.bcast.view_of())
                                 broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
                                 fire_adv_trigger(mut s, mut c, crimson_server_core.TRIG_TAME_ANIMAL, s.anvil_lut.entity_name(m.kind))

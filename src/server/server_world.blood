@@ -4031,6 +4031,11 @@ fn try_wave9_mob_interact(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
     }
     // Wave 17 (R167): Name Tag (1438) renames mob & consumes 1!
     if i_held.item_id == 1438 && i_held.name_len > 0u8 {
+        let nt_str = crimson.survival.ItemStack.name_str(i_held)
+        if nt_str.len() > 0u64 {
+            let _ = s.mob_custom_names.remove(m.eid)
+            s.mob_custom_names.insert(m.eid, nt_str)
+        }
         s.bcast.clear()
         crimson.packets.write_entity_custom_name(mut s.bcast, mut s.tx, bthr, m.eid, i_held.name_len, i_held.name_buf)
         c.outbox.push_bytes(s.bcast.view_of())
@@ -4342,19 +4347,31 @@ fn try_wave13_block_interact(
         }
         if tied_any { return true }
     }
-    // R170: Fire Charge (1394) ignites fire on clicked face (or relights campfire) & consumes 1!
-    if held.item_id == 1394 && held.count > 0u8 {
+    // R170: Fire Charge (1394) ignites Nether Portal on obsidian or fire on clicked face & consumes 1!
+    if held.item_id == 1394 && held.count > 0u8 && !crimson.survival.is_furnace_block(clicked) && !(clicked >= 13493u16 && clicked <= 13502u16) && !(clicked >= 665u16 && clicked <= 676u16) && !(clicked >= 13612u16 && clicked <= 13623u16) && !(clicked >= 8642u16 && clicked <= 8649u16) {
         let tx = bx + (if face == 4 { -1 } else if face == 5 { 1 } else { 0 })
         let ty = by + (if face == 0 { -1 } else if face == 1 { 1 } else { 0 })
         let tz = bz + (if face == 2 { -1 } else if face == 3 { 1 } else { 0 })
+        let lit_portal = if clicked == crimson.blocks.OBSIDIAN {
+            let lp = try_ignite_nether_portal(mut s, mut poll, mut c, tx, ty, tz)
+            if !lp && face != 1 { try_ignite_nether_portal(mut s, mut poll, mut c, bx, by + 1, bz) } else { lp }
+        } else { false }
         let cur_t = world_get_block_dim(s, c.dim, tx, ty, tz)
-        if cur_t == 0u16 {
-            let _ = world_set_block_dim(mut s, c.dim, tx, ty, tz, 4962u16)
-            s.bcast.clear()
-            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, tx, ty, tz, 4962u16)
-            crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:item.firecharge.use", 4, tx.to_f64() + 0.5, ty.to_f64() + 0.5, tz.to_f64() + 0.5, 1.0f32, 1.0f32, s.tick_count)
-            c.outbox.push_bytes(s.bcast.view_of())
-            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        if lit_portal || cur_t == 0u16 {
+            if !lit_portal {
+                let _ = world_set_block_dim(mut s, c.dim, tx, ty, tz, 4962u16)
+                s.bcast.clear()
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, tx, ty, tz, 4962u16)
+                crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:item.firecharge.use", 4, tx.to_f64() + 0.5, ty.to_f64() + 0.5, tz.to_f64() + 0.5, 1.0f32, 1.0f32, s.tick_count)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                on_block_changed(mut s, c.dim, tx, ty, tz)
+            } else {
+                s.bcast.clear()
+                crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:item.firecharge.use", 4, tx.to_f64() + 0.5, ty.to_f64() + 0.5, tz.to_f64() + 0.5, 1.0f32, 1.0f32, s.tick_count)
+                c.outbox.push_bytes(s.bcast.view_of())
+                broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            }
             if c.gamemode == 0 {
                 c.inv.slots[hidx] = if held.count > 1u8 { crimson.survival.ItemStack.with_count(held, held.count - 1u8) } else { crimson.survival.ItemStack.empty() }
                 let st_id = crimson.survival.Inventory.next_state(mut c.inv)

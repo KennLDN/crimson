@@ -2261,6 +2261,16 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
                                 s.hopper_dims.insert(pk, c.dim)
                             }
                         }
+                    } else if crimson.survival.is_furnace_block(bst_ir) {
+                        if sn < 3 {
+                            let existed_fn = s.furnaces.get_view(pk) is .Some(_)
+                            let fst = s.furnaces.remove(pk) ?? FurnaceState.of_kind(furnace_kind_for_state(bst_ir))
+                            if sn == 0 { fst.input = nst }
+                            else if sn == 1 { fst.fuel = nst }
+                            else if sn == 2 { fst.output = nst }
+                            s.furnaces.insert(pk, move fst)
+                            if !existed_fn { s.furnace_keys.push(pk) }
+                        }
                     } else {
                         let existed_ch = s.chests.get_view(pk) is .Some(_)
                         let slots = s.chests.remove(pk) ?? {
