@@ -4033,6 +4033,135 @@ fn try_wave9_mob_interact(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, 
     false
 }
 
+fn axe_strip_state(clicked: u16) -> u16 {
+    if clicked >= 139u16 && clicked <= 141u16 { return 198u16 + (clicked - 139u16) } // oak_log
+    if clicked >= 142u16 && clicked <= 144u16 { return 177u16 + (clicked - 142u16) } // spruce_log
+    if clicked >= 145u16 && clicked <= 147u16 { return 180u16 + (clicked - 145u16) } // birch_log
+    if clicked >= 148u16 && clicked <= 150u16 { return 183u16 + (clicked - 148u16) } // jungle_log
+    if clicked >= 151u16 && clicked <= 153u16 { return 186u16 + (clicked - 151u16) } // acacia_log
+    if clicked >= 154u16 && clicked <= 156u16 { return 189u16 + (clicked - 154u16) } // cherry_log
+    if clicked >= 157u16 && clicked <= 159u16 { return 192u16 + (clicked - 157u16) } // dark_oak_log
+    if clicked >= 160u16 && clicked <= 162u16 { return 195u16 + (clicked - 160u16) } // pale_oak_log
+    if clicked >= 163u16 && clicked <= 165u16 { return 201u16 + (clicked - 163u16) } // mangrove_log
+    if clicked >= 174u16 && clicked <= 176u16 { return 207u16 + (clicked - 174u16) } // bamboo_block
+    if clicked >= 25148u16 && clicked <= 25150u16 { return 25151u16 + (clicked - 25148u16) } // crimson_stem
+    if clicked >= 25131u16 && clicked <= 25133u16 { return 25134u16 + (clicked - 25131u16) } // warped_stem
+    if clicked >= 210u16 && clicked <= 212u16 { return 237u16 + (clicked - 210u16) } // oak_wood
+    if clicked >= 213u16 && clicked <= 215u16 { return 240u16 + (clicked - 213u16) } // spruce_wood
+    if clicked >= 216u16 && clicked <= 218u16 { return 243u16 + (clicked - 216u16) } // birch_wood
+    if clicked >= 219u16 && clicked <= 221u16 { return 246u16 + (clicked - 219u16) } // jungle_wood
+    if clicked >= 222u16 && clicked <= 224u16 { return 249u16 + (clicked - 222u16) } // acacia_wood
+    if clicked >= 225u16 && clicked <= 227u16 { return 252u16 + (clicked - 225u16) } // cherry_wood
+    if clicked >= 228u16 && clicked <= 230u16 { return 255u16 + (clicked - 228u16) } // dark_oak_wood
+    if clicked >= 22u16 && clicked <= 24u16 { return 258u16 + (clicked - 22u16) } // pale_oak_wood
+    if clicked >= 231u16 && clicked <= 233u16 { return 261u16 + (clicked - 231u16) } // mangrove_wood
+    if clicked >= 25154u16 && clicked <= 25156u16 { return 25157u16 + (clicked - 25154u16) } // crimson_hyphae
+    if clicked >= 25137u16 && clicked <= 25139u16 { return 25140u16 + (clicked - 25137u16) } // warped_hyphae
+    0u16
+}
+
+fn composter_item_chance(item_id: i32) -> i32 {
+    if item_id == 1242 || item_id == 1417 { return 100 } // cake, pumpkin_pie
+    if item_id == 596 || item_id == 1090 || item_id == 1405 || item_id == 1250 { return 85 } // hay_block, bread, baked_potato, cookie
+    if item_id == 1089 || item_id == 1403 || item_id == 1404 || item_id == 1463 || item_id == 1030 || item_id == 446 || item_id == 508 { return 65 } // wheat, carrot, potato, beetroot, apple, pumpkin, melon
+    if item_id == 1280 || item_id == 417 { return 50 } // melon_slice, sugar_cane
+    if item_id == 1088 || item_id == 1464 || item_id == 1281 || item_id == 1282 || (item_id >= 89 && item_id <= 97) || (item_id >= 227 && item_id <= 236) { return 30 } // seeds, saplings, leaves
+    0
+}
+
+fn give_or_drop_stack(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    hidx: u64,
+    held: crimson.survival.ItemStack,
+    result_stack: crimson.survival.ItemStack,
+) needs { std.sys.Poll, std.sys.Net } {
+    let thr = c.compression_threshold
+    if c.gamemode == 0 {
+        if held.count <= 1u8 {
+            c.inv.slots[hidx] = result_stack
+        } else {
+            c.inv.slots[hidx] = crimson.survival.ItemStack.with_count(held, held.count - 1u8)
+            let rem = inv_add_stack(s, mut c.inv, result_stack)
+            if rem > 0u8 {
+                let drop_st = crimson.survival.ItemStack.with_count(result_stack, rem)
+                spawn_item_entity(mut s, mut poll, mut c, drop_st, c.x, c.y + 0.5, c.z, 0.0, 0.15, 0.0, 10)
+            }
+        }
+        let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+        crimson.packets.write_container_set_content(mut c.outbox, mut s.tx, thr, 0, st_id, c.inv.slots, c.inv.carried)
+    }
+}
+
+fn try_sponge_absorb(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    placed_state: u16,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    if placed_state == 660u16 && c.dim == crimson.sim.DIM_THE_NETHER {
+        let _ = world_set_block_dim(mut s, c.dim, tx, ty, tz, 659u16)
+        s.bcast.clear()
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, tx, ty, tz, 659u16)
+        crimson.packets.write_sound_inline(mut s.bcast, mut s.tx, bthr, "minecraft:block.fire.extinguish", 4, tx.to_f64() + 0.5, ty.to_f64() + 0.5, tz.to_f64() + 0.5, 0.5f32, 2.6f32, s.tick_count)
+        crimson.packets.write_level_particles(mut s.bcast, mut s.tx, bthr, 53, true, false, tx.to_f64() + 0.5, ty.to_f64() + 0.5, tz.to_f64() + 0.5, 0.3f32, 0.3f32, 0.3f32, 0.02f32, 8)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        on_block_changed(mut s, c.dim, tx, ty, tz)
+        return
+    }
+    if placed_state != 659u16 { return }
+    let qx: Vec<i32> = [tx]
+    let qy: Vec<i32> = [ty]
+    let qz: Vec<i32> = [tz]
+    let qd: Vec<i32> = [0]
+    let head: u64 = 0u64
+    let absorbed: i32 = 0
+    let dxs: [i32; 6] = [1, -1, 0, 0, 0, 0]
+    let dys: [i32; 6] = [0, 0, 1, -1, 0, 0]
+    let dzs: [i32; 6] = [0, 0, 0, 0, 1, -1]
+    s.bcast.clear()
+    while head < qx.len() && absorbed < 65 {
+        let cx = qx[head]
+        let cy = qy[head]
+        let cz = qz[head]
+        let cd = qd[head]
+        head += 1u64
+        if cd >= 6 { continue }
+        for d in 0..6u64 {
+            if absorbed >= 65 { break }
+            let nx = cx + dxs[d]
+            let ny = cy + dys[d]
+            let nz = cz + dzs[d]
+            let nst = world_get_block_dim(s, c.dim, nx, ny, nz)
+            let is_w = (nst >= 89u16 && nst <= 104u16) || nst == crimson.world_mechanics.BUBBLE_COL_UP || nst == crimson.world_mechanics.BUBBLE_COL_DOWN
+            let is_wl = s.waterlog_lut.is_waterlogged(nst)
+            if is_w || is_wl {
+                let nrepl = if is_wl { s.waterlog_lut.set_waterlogged(nst, false) } else { crimson.blocks.AIR }
+                let _ = world_set_block_dim(mut s, c.dim, nx, ny, nz, nrepl)
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, nx, ny, nz, nrepl)
+                absorbed += 1
+                qx.push(nx)
+                qy.push(ny)
+                qz.push(nz)
+                qd.push(cd + 1)
+            }
+        }
+    }
+    if absorbed > 0 {
+        let _ = world_set_block_dim(mut s, c.dim, tx, ty, tz, 660u16)
+        crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, tx, ty, tz, 660u16)
+        c.outbox.push_bytes(s.bcast.view_of())
+        broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+        on_block_changed(mut s, c.dim, tx, ty, tz)
+    }
+}
+
 fn try_wave13_block_interact(
     mut s: Server,
     mut poll: std.sys.Poller,
@@ -4047,6 +4176,97 @@ fn try_wave13_block_interact(
 ) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let thr = c.compression_threshold
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
+    // Wave 15: Cauldron (11607..11614) bucket & bottle interactions
+    if clicked >= 11607u16 && clicked <= 11614u16 {
+        if (held.item_id == 1152 || held.item_id == 1153 || held.item_id == 1154) && held.count > 0u8 {
+            c.last_bucket_tick = s.tick_count
+            let nst_c: u16 = if held.item_id == 1152 { 11610u16 } else if held.item_id == 1153 { 11611u16 } else { 11614u16 }
+            let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, nst_c)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, nst_c)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            on_block_changed(mut s, c.dim, bx, by, bz)
+            give_or_drop_stack(mut s, mut poll, mut c, hidx, held, crimson.survival.ItemStack.of(1151, 1u8))
+            return true
+        }
+        if held.item_id == 1151 && held.count > 0u8 && (clicked == 11610u16 || clicked == 11611u16 || clicked == 11614u16) {
+            c.last_bucket_tick = s.tick_count
+            let out_bkt: i32 = if clicked == 11610u16 { 1152 } else if clicked == 11611u16 { 1153 } else { 1154 }
+            let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, 11607u16)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, 11607u16)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            on_block_changed(mut s, c.dim, bx, by, bz)
+            give_or_drop_stack(mut s, mut poll, mut c, hidx, held, crimson.survival.ItemStack.of(out_bkt, 1u8))
+            return true
+        }
+        if held.item_id == 1294 && held.count > 0u8 && clicked >= 11608u16 && clicked <= 11610u16 {
+            let nst_w: u16 = if clicked == 11608u16 { 11607u16 } else { clicked - 1u16 }
+            let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, nst_w)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, nst_w)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            on_block_changed(mut s, c.dim, bx, by, bz)
+            give_or_drop_stack(mut s, mut poll, mut c, hidx, held, crimson.survival.ItemStack.with_potion(1295, 1u8, 0i16))
+            return true
+        }
+        if held.item_id == 1295 && held.potion_id == 0i16 && held.count > 0u8 && clicked >= 11607u16 && clicked <= 11609u16 {
+            let nst_f: u16 = clicked + 1u16
+            let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, nst_f)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, nst_f)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            on_block_changed(mut s, c.dim, bx, by, bz)
+            give_or_drop_stack(mut s, mut poll, mut c, hidx, held, crimson.survival.ItemStack.of(1294, 1u8))
+            return true
+        }
+    }
+    // Wave 15: Composter (25929..25937) composting + bone_meal harvest
+    if clicked >= 25929u16 && clicked <= 25937u16 {
+        if clicked == 25937u16 {
+            let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, 25929u16)
+            s.bcast.clear()
+            crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, 25929u16)
+            c.outbox.push_bytes(s.bcast.view_of())
+            broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+            on_block_changed(mut s, c.dim, bx, by, bz)
+            spawn_item_entity_world(mut s, mut poll, c.dim, crimson.survival.ItemStack.of(1239, 1u8), bx.to_f64() + 0.5, by.to_f64() + 1.0, bz.to_f64() + 0.5, 0.0, 0.15, 0.0, 10)
+            return true
+        }
+        if clicked <= 25935u16 && held.count > 0u8 {
+            let ch = composter_item_chance(held.item_id)
+            if ch > 0 {
+                if c.gamemode == 0 {
+                    c.inv.slots[hidx] = if held.count > 1u8 { crimson.survival.ItemStack.with_count(held, held.count - 1u8) } else { crimson.survival.ItemStack.empty() }
+                    let st_id = crimson.survival.Inventory.next_state(mut c.inv)
+                    crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
+                }
+                let ok_lvl = ch >= 100 || (next_rand(mut s) % 100u64).to_i32() < ch
+                if ok_lvl {
+                    let nst_cp = clicked + 1u16
+                    let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, nst_cp)
+                    s.bcast.clear()
+                    crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, nst_cp)
+                    crimson.packets.write_level_event(mut s.bcast, mut s.tx, bthr, 1500, bx, by, bz, 1, false)
+                    c.outbox.push_bytes(s.bcast.view_of())
+                    broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
+                    on_block_changed(mut s, c.dim, bx, by, bz)
+                    if nst_cp == 25936u16 {
+                        let cseq = s.rs_sub_tick_seq
+                        s.rs_sub_tick_seq += 1u64
+                        crimson.tech_mechanics.rs_sched_insert(mut s.rs_scheduled_ticks, crimson.tech_mechanics.RsSchedTick {
+                            dim: c.dim, x: bx, y: by, z: bz, block_id: 25936u16, trigger_tick: s.tick_count + 20, priority: 0, sub_tick_order: cseq,
+                        })
+                    }
+                }
+                return true
+            }
+        }
+    }
     // R128+R169: All 6 Mob Buckets (Axolotl/Cod/Salmon/Pufferfish/TropicalFish/Tadpole) block placement release!
     if entity_for_mob_bucket(held.item_id) >= 0 {
         let tx = bx + (if face == 4 { -1 } else if face == 5 { 1 } else { 0 })

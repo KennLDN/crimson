@@ -2199,6 +2199,22 @@ fn spawn_vanilla_block_loot_for_player(
             rx, 0.18, rz, 10,
         )
     }
+    if silk_touch == 0u8 {
+        let oxp = ore_break_xp(mut s, broken_state)
+        if oxp > 0 {
+            add_player_xp(mut s, mut c, oxp)
+        }
+    }
+}
+
+fn ore_break_xp(mut s: Server, st: u16) -> i32 {
+    if st == 136u16 || st == 137u16 { return (next_rand(mut s) % 3u64).to_i32() } // coal_ore: 0..2
+    if st == 6863u16 || st == 6864u16 || st == 11728u16 || st == 11729u16 { return 3 + (next_rand(mut s) % 5u64).to_i32() } // diamond/emerald: 3..7
+    if st == 662u16 || st == 663u16 || st == 13492u16 { return 2 + (next_rand(mut s) % 4u64).to_i32() } // lapis/quartz: 2..5
+    if st >= 8551u16 && st <= 8554u16 { return 1 + (next_rand(mut s) % 5u64).to_i32() } // redstone_ore: 1..5
+    if st == 138u16 { return (next_rand(mut s) % 2u64).to_i32() } // nether_gold_ore: 0..1
+    if st == 33076u16 { return 1 } // sculk: 1
+    0
 }
 
 // ---- Exact MC 26.4.1 Random Ticks (Crops, Saplings, Leaves, Grass, Farmland, Ice/Snow, Copper, Amethyst, Dripstone, Chorus) ----

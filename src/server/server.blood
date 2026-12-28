@@ -1606,7 +1606,15 @@ fn tick_persistent_redstone(mut s: Server, mut poll: std.sys.Poller) needs { std
         s.rs_scheduled_ticks = keep
         for di in 0u64..due.len() {
             let e = due[di]
-            process_redstone_tick(mut s, mut poll, e.dim, e.x, e.y, e.z)
+            if world_get_block_dim(s, e.dim, e.x, e.y, e.z) == 25936u16 {
+                let _ = world_set_block_dim(mut s, e.dim, e.x, e.y, e.z, 25937u16)
+                s.bcast.clear()
+                crimson.packets.write_block_update(mut s.bcast, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, e.x, e.y, e.z, 25937u16)
+                broadcast_dim(mut s, mut poll, e.dim, s.bcast.view_of(), -1)
+                on_block_changed(mut s, e.dim, e.x, e.y, e.z)
+            } else {
+                process_redstone_tick(mut s, mut poll, e.dim, e.x, e.y, e.z)
+            }
         }
     }
     if s.rs_block_events.len() > 0u64 {
