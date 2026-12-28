@@ -524,9 +524,10 @@ pub fn fox_should_sleep(day_time: i64, sky_shaded: bool, threat_near: bool) -> b
 
 /// Official Vanilla RangedBowAttackGoal lateral strafing & backpedal vector.
 pub fn skeleton_strafe_vel(dx: f64, dz: f64, dist: f64, strafe_right: bool) -> (f64, f64) {
-    if dist < 0.05 { return (0.0, 0.0) }
-    let ux = dx / dist
-    let uz = dz / dist
+    let hdist = std.f64.sqrt(dx * dx + dz * dz)
+    if hdist < 0.75 || dist < 0.75 { return (0.0, 0.0) }
+    let ux = dx / hdist
+    let uz = dz / hdist
     let px = -uz
     let pz = ux
     let side = if strafe_right { 1.0 } else { -1.0 }
@@ -1248,6 +1249,7 @@ pub struct MobTickInput {
     pub difficulty: i32,
     pub biome_temp: f64,
     pub has_player: bool,
+    pub player_targetable: bool,
     pub player_eid: i32,
     pub player_dx: f64,
     pub player_dy: f64,
@@ -1288,6 +1290,7 @@ pub fn MobTickInput.default() -> MobTickInput {
         difficulty: 2,
         biome_temp: 0.8,
         has_player: false,
+        player_targetable: true,
         player_eid: -1,
         player_dx: 0.0,
         player_dy: 0.0,
@@ -1436,14 +1439,24 @@ pub fn MobInteractResult.none() -> MobInteractResult {
 // Internal movement vector helpers
 fn steer_xz(dx: f64, dz: f64, speed: f64) -> (f64, f64) {
     let d = std.f64.sqrt(dx * dx + dz * dz)
-    if d < 0.001 { return (0.0, 0.0) }
-    (dx / d * speed, dz / d * speed)
+    if d < 0.35 { return (0.0, 0.0) }
+    let eff0 = speed * 0.48
+    let eff = if eff0 < 0.06 { 0.06 } else if eff0 > 0.22 { 0.22 } else { eff0 }
+    let max_step = d - 0.25
+    if max_step <= 0.0 { return (0.0, 0.0) }
+    let step = if eff > max_step { max_step } else { eff }
+    (dx / d * step, dz / d * step)
 }
 
 fn steer_3d(dx: f64, dy: f64, dz: f64, speed: f64) -> (f64, f64, f64) {
     let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-    if d < 0.001 { return (0.0, 0.0, 0.0) }
-    (dx / d * speed, dy / d * speed, dz / d * speed)
+    if d < 0.45 { return (0.0, 0.0, 0.0) }
+    let eff0 = speed * 0.55
+    let eff = if eff0 < 0.06 { 0.06 } else if eff0 > 0.24 { 0.24 } else { eff0 }
+    let max_step = d - 0.25
+    if max_step <= 0.0 { return (0.0, 0.0, 0.0) }
+    let step = if eff > max_step { max_step } else { eff }
+    (dx / d * step, dy / d * step, dz / d * step)
 }
 
 fn clear_flag(bits: u32, flag: u32) -> u32 {
@@ -1464,7 +1477,14 @@ fn diff_damage(base_normal: f32, difficulty: i32) -> f32 {
 
 // ---- 17. Hostile, Nether, End & Boss Mob Tick Brains ----
 
-fn tick_hostile_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobAction {
+fn tick_hostile_brain(kind: i32, mut st: MobAiState, inp_raw: MobTickInput) -> MobAction {
+    let inp = inp_raw
+    if !inp.player_targetable {
+        inp.has_player = false
+        inp.player_looking_at_mob = false
+        st.anger_ticks = 0
+        st.fuse_ticks = 0
+    }
     let act = MobAction.none()
     if st.cooldown > 0 { st.cooldown -= 1 }
     if st.sub_timer > 0 { st.sub_timer -= 1 }
@@ -2141,7 +2161,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
 
     // 1. Zombified Piglin (160): neutral until provoked, then pack chase
     if kind == 160 {
-        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 1024.0 {
+        if st.anger_ticks > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 1024.0 {
             let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
             act.has_move = true; act.move_vx = vx; act.move_vz = vz
             if inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
@@ -2154,7 +2174,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
 
     // 2. Iron Golem (73): village defender (7..21 dmg + 0.4 fling)
     if kind == 73 {
-        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 {
+        if st.anger_ticks > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 256.0 {
             let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.25)
             act.has_move = true; act.move_vx = vx; act.move_vz = vz
             if inp.player_dist_sq <= 6.25 && st.cooldown <= 0 {
@@ -2172,7 +2192,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
         if snow_golem_takes_heat_damage(inp.biome_temp, inp.in_rain || inp.in_water) && (st.timer % 20) == 0 {
             act.self_damage = 1.0f32
         }
-        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 100.0 && st.cooldown <= 0 {
+        if st.anger_ticks > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 100.0 && st.cooldown <= 0 {
             act.proj_kind = PROJ_SNOWBALL
             act.proj_count = 1
             act.proj_speed = 1.4
@@ -2209,7 +2229,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
                 let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
                 act.has_move = true; act.move_vx = vx; act.move_vz = vz
             }
-        } else if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 {
+        } else if st.anger_ticks > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 256.0 {
             let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.32)
             act.has_move = true; act.move_vx = vx; act.move_vz = vz
             if inp.player_dist_sq <= 3.5 && st.cooldown <= 0 {
@@ -2225,7 +2245,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
         let tamed = (st.flag_bits & MFLAG_TAMED) != 0u32
         let sitting = (st.flag_bits & MFLAG_SITTING) != 0u32
         if tamed && sitting { return act }
-        if !tamed && inp.has_player && !inp.player_sneaking && inp.player_dist_sq <= 64.0 {
+        if !tamed && inp.has_player && inp.player_targetable && !inp.player_sneaking && inp.player_dist_sq <= 64.0 {
             let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.32)
             act.has_move = true; act.move_vx = vx; act.move_vz = vz
         } else if tamed && inp.has_player && inp.player_eid == st.owner_eid {
@@ -2266,7 +2286,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
 
     // 9. Armadillo (4): roll-up defense + periodic scute shed (`6000..10800`t)
     if kind == 4 {
-        let threatened = inp.has_player && !inp.player_sneaking && inp.player_dist_sq <= 49.0
+        let threatened = inp.has_player && inp.player_targetable && !inp.player_sneaking && inp.player_dist_sq <= 49.0
         let (ns, nt) = armadillo_roll_state(threatened, st.anger_ticks > 0, st.phase, st.sub_timer)
         st.phase = ns
         st.sub_timer = nt
@@ -2289,9 +2309,9 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
 
     // 11. Pufferfish (112): 3-stage inflation + poison aura on contact
     if kind == 112 {
-        let (puff, p_ticks, dmg) = if inp.has_player { pufferfish_puff_state(inp.player_dist_sq) } else { (0i32, 0i32, 0i32) }
+        let (puff, p_ticks, dmg) = if inp.has_player && inp.player_targetable { pufferfish_puff_state(inp.player_dist_sq) } else { (0i32, 0i32, 0i32) }
         st.phase = puff
-        if puff > 0 && inp.has_player && inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+        if puff > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
             act.melee_damage = dmg.to_f32()
             act.apply_target_effect = EFF_POISON
             act.apply_target_effect_ticks = p_ticks
@@ -2358,7 +2378,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
 
     // 16. Goat (64): high jump + periodic ram
     if kind == 64 {
-        if inp.has_player && goat_should_ram(st.cooldown, inp.player_dist_sq) {
+        if inp.has_player && inp.player_targetable && goat_should_ram(st.cooldown, inp.player_dist_sq) {
             let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.55)
             act.has_move = true; act.move_vx = vx; act.move_vy = 0.20; act.move_vz = vz
             act.melee_damage = 2.0f32
@@ -2370,7 +2390,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
 
     // 17. Polar Bear (107): neutral/protective of cubs
     if kind == 107 {
-        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 {
+        if st.anger_ticks > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 256.0 {
             let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.30)
             act.has_move = true; act.move_vx = vx; act.move_vz = vz
             if inp.player_dist_sq <= 5.0 && st.cooldown <= 0 {
@@ -2383,14 +2403,14 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
 
     // 18. Rabbit (113): hop flee, Killer Bunny (MFLAG_KILLER_BUNNY) hostile attack
     if kind == 113 {
-        if (st.flag_bits & MFLAG_KILLER_BUNNY) != 0u32 && inp.has_player && inp.player_dist_sq <= 256.0 {
+        if (st.flag_bits & MFLAG_KILLER_BUNNY) != 0u32 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 256.0 {
             let (vx, vz) = steer_xz(inp.player_dx, inp.player_dz, 0.36)
             act.has_move = true; act.move_vx = vx; act.move_vy = if inp.on_ground { 0.35 } else { 0.0 }; act.move_vz = vz
             if inp.player_dist_sq <= 2.5 && st.cooldown <= 0 {
                 act.melee_damage = diff_damage(8.0f32, inp.difficulty)
                 st.cooldown = 16
             }
-        } else if inp.has_player && inp.player_held_item != ITM_CARROT && inp.player_held_item != ITM_GOLDEN_CARROT && inp.player_held_item != ITM_DANDELION && inp.player_dist_sq <= 64.0 {
+        } else if inp.has_player && inp.player_targetable && inp.player_held_item != ITM_CARROT && inp.player_held_item != ITM_GOLDEN_CARROT && inp.player_held_item != ITM_DANDELION && inp.player_dist_sq <= 64.0 {
             let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.32)
             act.has_move = true; act.move_vx = vx; act.move_vy = if inp.on_ground { 0.34 } else { 0.0 }; act.move_vz = vz
         }
@@ -2400,7 +2420,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
     // 19. Horse (68), Donkey (37), Mule (90), Skeleton Horse (121), Zombie Horse (157),
     //     Llama (81), Trader Llama (140), Camel (19), Camel Husk (20 — MC 26.4.1)
     if kind == 68 || kind == 37 || kind == 90 || kind == 121 || kind == 157 || kind == 81 || kind == 140 || kind == 19 || kind == 20 {
-        if (kind == 81 || kind == 140) && st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 && st.cooldown <= 0 {
+        if (kind == 81 || kind == 140) && st.anger_ticks > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 256.0 && st.cooldown <= 0 {
             act.proj_kind = PROJ_LLAMA_SPIT
             act.proj_count = 1
             act.proj_speed = 1.5
@@ -2470,7 +2490,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
             if st.sub_timer <= 0 { act.self_damage = 20.0f32 }
             return act
         }
-        if st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 256.0 {
+        if st.anger_ticks > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 256.0 {
             let (vx, vy, vz) = steer_3d(inp.player_dx, inp.player_dy + 0.8, inp.player_dz, 0.30)
             act.has_move = true; act.move_vx = vx; act.move_vy = vy; act.move_vz = vz
             if inp.player_dist_sq <= 2.5 {
@@ -2517,7 +2537,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
             act.drop_item_id = ITM_SLIME_BALL
             act.drop_item_count = 1
         }
-        if st.variant == (PANDA_AGGRESSIVE.to_i32()) && st.anger_ticks > 0 && inp.has_player && inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
+        if st.variant == (PANDA_AGGRESSIVE.to_i32()) && st.anger_ticks > 0 && inp.has_player && inp.player_targetable && inp.player_dist_sq <= 4.0 && st.cooldown <= 0 {
             act.melee_damage = 6.0f32
             st.cooldown = 20
         }
@@ -2529,7 +2549,7 @@ fn tick_peaceful_brain(kind: i32, mut st: MobAiState, inp: MobTickInput) -> MobA
             return act
         }
         st.phase = 0
-        if (st.flag_bits & MFLAG_TAMED) == 0u32 && inp.has_player && !inp.player_sneaking && inp.player_dist_sq <= 64.0 {
+        if (st.flag_bits & MFLAG_TAMED) == 0u32 && inp.has_player && inp.player_targetable && !inp.player_sneaking && inp.player_dist_sq <= 64.0 {
             let (vx, vz) = steer_xz(-inp.player_dx, -inp.player_dz, 0.34)
             act.has_move = true; act.move_vx = vx; act.move_vz = vz
         }
@@ -2955,4 +2975,30 @@ test "mob_brain passive, aquatic, utility, 26.4.1 mounts and interactions" {
     assert wither_is_armored(140.0f32, 300.0f32)
     let (dp, _) = ender_dragon_phase_step(0, 360, 4, 400.0)
     assert dp == 2 // LANDING_APPROACH
+}
+
+test "mob_brain creative/spectator target gate and steer_xz anti-overshoot" {
+    let kinds: [i32; 12] = [129, 22, 156, 120, 14, 42, 32, 104, 150, 31, 112, 64]
+    for i in 0u64..12u64 {
+        let st = MobAiState.new()
+        st.anger_ticks = 200
+        let inp = MobTickInput.default()
+        inp.has_player = true
+        inp.player_targetable = false
+        inp.player_dx = 2.0
+        inp.player_dz = 0.0
+        inp.player_dist_sq = 4.0
+        inp.time_of_day = 18000i64
+        inp.sky_exposed = false
+        inp.player_looking_at_mob = true
+        let act = mob_brain_tick(kinds[i], mut st, inp)
+        assert !act.has_move
+        assert act.melee_damage == 0.0f32
+        assert act.proj_kind == 0
+        assert act.apply_target_effect < 0
+    }
+    let (vx0, vz0) = steer_xz(0.05, -0.04, 0.30)
+    assert vx0 == 0.0 && vz0 == 0.0
+    let (vx1, vz1) = steer_xz(0.40, 0.0, 0.30)
+    assert vx1 > 0.0 && vx1 <= 0.16 && vz1 == 0.0
 }

@@ -1391,7 +1391,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                             let is_cmp_pow = nst >= 13443u16 && nst <= 13458u16 && ((nst - 13443u16) & 1u16) == 0u16
                             let is_tgt_pow = nst >= 25939u16 && nst <= 25953u16
                             let is_pp_pow = is_powered_pressure_plate(nst)
-                            if crimson.sim.is_redstone_power_source(nst) || is_obs_pow || is_rep_pow || is_cmp_pow || is_tgt_pow || is_pp_pow || (crimson.sim.is_redstone_wire(nst) && (((nst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16) || (crimson.sim.is_button(nst) && crimson.sim.is_button_powered(nst)) || (crimson.sim.is_lever(nst) && crimson.sim.is_lever_powered(nst)) {
+                            if crimson.sim.is_redstone_power_source(nst) || is_obs_pow || is_rep_pow || is_cmp_pow || is_tgt_pow || is_pp_pow || crimson.sim.wire_powers_toward(nst, -n_offs_p[ni*3u64], -n_offs_p[ni*3u64+1u64], -n_offs_p[ni*3u64+2u64]) || (crimson.sim.is_button(nst) && crimson.sim.is_button_powered(nst)) || (crimson.sim.is_lever(nst) && crimson.sim.is_lever_powered(nst)) {
                                 p_pow = true; break
                             }
                         }
@@ -1470,7 +1470,7 @@ fn process_redstone_tick(mut s: Server, mut poll: std.sys.Poller, dim: i32, rx: 
                     let c_offs: [i32; 18] = [1,0,0, -1,0,0, 0,1,0, 0,-1,0, 0,0,1, 0,0,-1]
                     for pi_c in 0..6u64 {
                         let cnst = world_get_block_dim(s, dim, px_p + c_offs[pi_c*3u64], py_p + c_offs[pi_c*3u64+1u64], pz_p + c_offs[pi_c*3u64+2u64])
-                        if crimson.sim.is_redstone_power_source(cnst) || (crimson.sim.is_redstone_wire(cnst) && (((cnst - crimson.sim.BLOCK_REDSTONE_WIRE_MIN) / 9u16) % 16u16) > 0u16) || (crimson.sim.is_button(cnst) && crimson.sim.is_button_powered(cnst)) || (crimson.sim.is_lever(cnst) && crimson.sim.is_lever_powered(cnst)) { cb_pow = true; break }
+                        if crimson.sim.is_redstone_power_source(cnst) || crimson.sim.wire_powers_toward(cnst, -c_offs[pi_c*3u64], -c_offs[pi_c*3u64+1u64], -c_offs[pi_c*3u64+2u64]) || (crimson.sim.is_button(cnst) && crimson.sim.is_button_powered(cnst)) || (crimson.sim.is_lever(cnst) && crimson.sim.is_lever_powered(cnst)) { cb_pow = true; break }
                     }
                     if cb_pow {
                         let cb_pk = crimson.proto.pack_block_pos(px_p, py_p, pz_p)

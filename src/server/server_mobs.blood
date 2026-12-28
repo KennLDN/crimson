@@ -1390,6 +1390,34 @@ fn compute_cram_slice(
     CramBatch { hits: move hits }
 }
 
+fn player_is_targetable(gamemode: i32, dead: bool) -> bool {
+    (gamemode == 0 || gamemode == 2) && !dead
+}
+
+fn player_is_visible(gamemode: i32, dead: bool) -> bool {
+    gamemode != 3 && !dead
+}
+
+fn rotlerp_yaw(cur: f32, target: f32, max_step: f32) -> f32 {
+    let d = target - cur
+    while d > 180.0f32 { d = d - 360.0f32 }
+    while d < -180.0f32 { d = d + 360.0f32 }
+    let step = if d > max_step { max_step } else if d < -max_step { -max_step } else { d }
+    let out = cur + step
+    while out > 180.0f32 { out = out - 360.0f32 }
+    while out < -180.0f32 { out = out + 360.0f32 }
+    out
+}
+
+fn mob_is_conditional_hostile(kind: i32) -> bool {
+    kind == crimson.sim.ENTITY_SPIDER
+        || kind == crimson.sim.ENTITY_CAVE_SPIDER
+        || kind == crimson.sim.ENTITY_ENDERMAN
+        || kind == 160
+        || kind == 104
+        || kind == crimson.sim.ENTITY_CREAKING
+}
+
 fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let astar_budget: i32 = 4
     let thr = crimson.proto.COMPRESSION_THRESHOLD
@@ -1407,6 +1435,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
     let pl_y: Vec<f64> = Vec.with_capacity(s.active_fds.len())
     let pl_z: Vec<f64> = Vec.with_capacity(s.active_fds.len())
     let pl_surv: Vec<bool> = Vec.with_capacity(s.active_fds.len())
+    let pl_vis: Vec<bool> = Vec.with_capacity(s.active_fds.len())
     let pl_eid: Vec<i32> = Vec.with_capacity(s.active_fds.len())
     let pl_yaw: Vec<f32> = Vec.with_capacity(s.active_fds.len())
     let pl_pitch: Vec<f32> = Vec.with_capacity(s.active_fds.len())
@@ -1432,7 +1461,8 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 pl_x.push(pc.x)
                 pl_y.push(pc.y)
                 pl_z.push(pc.z)
-                pl_surv.push((pc.gamemode == 0 || pc.gamemode == 2) && !pc.dead)
+                pl_surv.push(player_is_targetable(pc.gamemode, pc.dead))
+                pl_vis.push(player_is_visible(pc.gamemode, pc.dead))
                 pl_eid.push(pc.entity_id)
                 pl_yaw.push(pc.yaw)
                 pl_pitch.push(pc.pitch)
@@ -1532,7 +1562,9 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
         let m_cz16 = crimson.chunk.floor_div(m_iz, 16)
         let nearest_d2 = 1.0e12
         let nearest_pi: i64 = -1i64
-        let best_surv_d2 = 256.0
+        let nearest_vis_d2 = 4096.0
+        let nearest_vis_pi: i64 = -1i64
+        let best_surv_d2 = 4096.0
         let best_surv_pi: i64 = -1i64
         let mob_has_rider = false
         let mob_any_near = false
@@ -1552,6 +1584,10 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         nearest_d2 = pd2
                         nearest_pi = cur_p
                     }
+                    if pl_vis[pi] && pd2 < nearest_vis_d2 {
+                        nearest_vis_d2 = pd2
+                        nearest_vis_pi = cur_p
+                    }
                     if pl_surv[pi] && pd2 < best_surv_d2 {
                         best_surv_d2 = pd2
                         best_surv_pi = cur_p
@@ -1560,7 +1596,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 }
             }
         }
-        if nearest_pi < 0i64 {
+        if nearest_pi < 0i64 || best_surv_pi < 0i64 {
             let m_cx128 = crimson.chunk.floor_div(m_ix, 128)
             let m_cz128 = crimson.chunk.floor_div(m_iz, 128)
             for ox in (-1i32)..=1i32 {
@@ -1578,7 +1614,14 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                             nearest_d2 = pd2
                             nearest_pi = cur_p
                         }
-                        if mob_any_near && nearest_d2 <= 1024.0 { break }
+                        if pl_vis[pi] && pd2 < nearest_vis_d2 {
+                            nearest_vis_d2 = pd2
+                            nearest_vis_pi = cur_p
+                        }
+                        if pl_surv[pi] && pd2 < best_surv_d2 {
+                            best_surv_d2 = pd2
+                            best_surv_pi = cur_p
+                        }
                         cur_p = pl_cell_next[pi]
                     }
                 }
@@ -1749,16 +1792,22 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             let _ = try_enderman_safe_teleport(mut s, mut m)
         }
 
-        // Hostile AI: target nearest survival player within follow_range
+        // Hostile AI: target nearest survival/adventure player within follow_range.
+        // Conditional/neutral monsters (spider, cave_spider, enderman, zombified_piglin, piglin, creaking)
+        // are handled solely by mob_brain_tick so daylight/stare/gold-armor/provocation rules stay authoritative!
         let chased = false
-        let is_hostile = (m_cat == 0u64) || crimson.sim.mob_is_hostile(m.kind)
+        let is_hostile = ((m_cat == 0u64) || crimson.sim.mob_is_hostile(m.kind)) && !mob_is_conditional_hostile(m.kind)
+        let hostile_range_sq = if m.kind == crimson.sim.ENTITY_GHAST { 4096.0 }
+            else if m.kind == crimson.sim.ENTITY_BLAZE || m.kind == crimson.sim.ENTITY_ELDER_GUARDIAN { 2304.0 }
+            else if m.kind == 148 || m.kind == crimson.sim.ENTITY_ZOMBIE || m.kind == crimson.sim.ENTITY_HUSK || m.kind == crimson.sim.ENTITY_DROWNED || m.kind == crimson.sim.ENTITY_ZOMBIE_VILLAGER { 1225.0 }
+            else { 256.0 }
         if is_hostile {
             let best_fd = -1
             let best_d2 = best_surv_d2
             let tx = 0.0
             let ty = 0.0
             let tz = 0.0
-            if best_surv_pi >= 0i64 {
+            if best_surv_pi >= 0i64 && best_surv_d2 <= hostile_range_sq {
                 let spi = best_surv_pi.to_u64()
                 best_fd = pl_fd[spi]
                 tx = pl_x[spi]
@@ -1774,7 +1823,9 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 if m.kind == crimson.sim.ENTITY_SHULKER {
                     m.vx = 0.0
                     m.vz = 0.0
-                    m.yaw = (std.f64.atan2(-dx, dz) * 57.29577951308232).to_f32()
+                    if dist > 0.35 {
+                        m.yaw = rotlerp_yaw(m.yaw, (std.f64.atan2(-dx, dz) * 57.29577951308232).to_f32(), 14.0f32)
+                    }
                 } else {
                     let (stx, stz, _) = if dist > 2.0 && dist < 14.0 && !crimson.sim.mob_is_flying(m.kind) {
                         mob_astar_step(mut s, m, tx, ty, tz, mut astar_budget)
@@ -1782,7 +1833,9 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                     let sdx = stx - m.x
                     let sdz = stz - m.z
                     let sdist = std.f64.sqrt(sdx * sdx + sdz * sdz)
-                    m.yaw = (std.f64.atan2(-sdx, sdz) * 57.29577951308232).to_f32()
+                    if dist > 0.35 && sdist > 0.25 {
+                        m.yaw = rotlerp_yaw(m.yaw, (std.f64.atan2(-sdx, sdz) * 57.29577951308232).to_f32(), 14.0f32)
+                    }
                     let spd = if m.kind >= 0 && m.kind.to_u64() < s.entity_reg.types.len() && s.entity_reg.types[m.kind.to_u64()].movement_speed > 0.0f32 {
                         let ms = s.entity_reg.types[m.kind.to_u64()].movement_speed.to_f64() * 0.45
                         if ms < 0.08 { 0.08 } else if ms > 0.22 { 0.22 } else { ms }
@@ -1861,7 +1914,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         let idx_dk = best_fd.to_u64()
                         let held_dk = std.Vec.replace(mut s.conns, idx_dk, .None) ?? .None
                         if held_dk is .Some(vdk) {
-                            if vdk.state == .Play && vdk.gamemode == 0 && !vdk.dead {
+                            if vdk.state == .Play && player_is_targetable(vdk.gamemode, vdk.dead) {
                                 conn_give_effect(mut s, mut vdk, 32, 260, 0)
                                 flush_or_dirty(mut s, mut poll, mut vdk)
                             }
@@ -1928,7 +1981,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         let idx_sh = best_fd.to_u64()
                         let held_sh = std.Vec.replace(mut s.conns, idx_sh, .None) ?? .None
                         if held_sh is .Some(vsh) {
-                            if vsh.state == .Play && vsh.gamemode == 0 && !vsh.dead {
+                            if vsh.state == .Play && player_is_targetable(vsh.gamemode, vsh.dead) {
                                 conn_give_effect(mut s, mut vsh, 24, 200, 0)
                                 flush_or_dirty(mut s, mut poll, mut vsh)
                             }
@@ -1942,7 +1995,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         let idx_eg = best_fd.to_u64()
                         let held_eg = std.Vec.replace(mut s.conns, idx_eg, .None) ?? .None
                         if held_eg is .Some(veg) {
-                            if veg.state == .Play && veg.gamemode == 0 && !veg.dead {
+                            if veg.state == .Play && player_is_targetable(veg.gamemode, veg.dead) {
                                 conn_give_effect(mut s, mut veg, 3, 6000, 2)
                                 crimson.packets.write_game_event(mut veg.outbox, mut s.tx, veg.compression_threshold, 10u8, 0.0f32)
                                 flush_or_dirty(mut s, mut poll, mut veg)
@@ -1973,7 +2026,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         let idx_wi = best_fd.to_u64()
                         let held_wi = std.Vec.replace(mut s.conns, idx_wi, .None) ?? .None
                         if held_wi is .Some(vwi) {
-                            if vwi.state == .Play && vwi.gamemode == 0 && !vwi.dead {
+                            if vwi.state == .Play && player_is_targetable(vwi.gamemode, vwi.dead) {
                                 conn_give_effect(mut s, mut vwi, 18, 120, 0)
                                 flush_or_dirty(mut s, mut poll, mut vwi)
                             }
@@ -2070,7 +2123,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             m.vx = (target_x - m.x) * 0.05
             m.vy = (target_y - m.y) * 0.05
             m.vz = (target_z - m.z) * 0.05
-            m.yaw = (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32()
+            m.yaw = rotlerp_yaw(m.yaw, (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32(), 14.0f32)
             if is_perch && (s.tick_count % 20i64) == 0i64 {
                 s.bcast.clear()
                 crimson.packets.write_level_particles(mut s.bcast, mut s.tx, thr, 24, true, false, m.x, m.y - 1.0, m.z, 1.5f32, 0.5f32, 1.5f32, 0.05f32, 12)
@@ -2620,7 +2673,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                         let wd = std.f64.sqrt(wd2)
                         m.vx = (wdx / wd) * 0.16
                         m.vz = (wdz / wd) * 0.16
-                        m.yaw = (std.f64.atan2(-wdx, wdz) * 57.29577951308232).to_f32()
+                        m.yaw = rotlerp_yaw(m.yaw, (std.f64.atan2(-wdx, wdz) * 57.29577951308232).to_f32(), 14.0f32)
                     }
                 }
                 let _ = std.Vec.replace(mut s.conns, oidx, .Some(move ow)) ?? .None
@@ -2653,26 +2706,44 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             inp.in_rain = s.last_raining && m.dim == crimson.sim.DIM_OVERWORLD
             inp.dim_id = m.dim
             inp.time_of_day = s.day_time
+            inp.difficulty = difficulty_id_of(s.srv_state.difficulty)
             inp.is_baby = m.is_baby
             inp.rng = next_rand(mut s)
-            // Reuse O(1) spatial nearest player + rider result
+            if m.dim != crimson.sim.DIM_OVERWORLD {
+                inp.sky_exposed = false
+            } else if m.kind == crimson.sim.ENTITY_SPIDER || m.kind == crimson.sim.ENTITY_CAVE_SPIDER || m.kind == 55 {
+                let sk_open = true
+                let mbx_s = floor_coord(m.x)
+                let mby_s = floor_coord(m.y) + 1
+                let mbz_s = floor_coord(m.z)
+                let sym_s = if mby_s + 64 > 319 { 319 } else { mby_s + 64 }
+                for sy_s in mby_s..=sym_s {
+                    if s.tables.is_solid(world_get_block_dim(s, m.dim, mbx_s, sy_s, mbz_s)) { sk_open = false; break }
+                }
+                inp.sky_exposed = sk_open
+            }
             let f1_pfd: i32 = -1
             let f1_psurv = false
-            let f1_pd2 = nearest_d2
+            let f1_pd2 = 1.0e12
             let f1_px = 0.0; let f1_py = 0.0; let f1_pz = 0.0
+            let chosen_pi: i64 = if best_surv_pi >= 0i64 { best_surv_pi } else { nearest_vis_pi }
+            inp.has_player = false
+            inp.player_targetable = false
             if mob_has_rider { inp.has_rider = true }
-            if nearest_pi >= 0i64 {
-                let npi = nearest_pi.to_u64()
+            if chosen_pi >= 0i64 {
+                let npi = chosen_pi.to_u64()
                 f1_pfd = pl_fd[npi]
                 f1_psurv = pl_surv[npi]
                 f1_px = pl_x[npi]; f1_py = pl_y[npi]; f1_pz = pl_z[npi]
                 let pdx = f1_px - m.x
                 let pdy = f1_py - m.y
                 let pdz = f1_pz - m.z
+                f1_pd2 = pdx * pdx + pdy * pdy + pdz * pdz
                 inp.has_player = true
+                inp.player_targetable = f1_psurv
                 inp.player_eid = pl_eid[npi]
                 inp.player_dx = pdx; inp.player_dy = pdy; inp.player_dz = pdz
-                inp.player_dist_sq = nearest_d2
+                inp.player_dist_sq = f1_pd2
                 inp.player_sneaking = pl_sneak[npi]
                 inp.player_wearing_gold = pl_gold[npi]
                 inp.player_held_item = pl_held[npi]
@@ -2710,8 +2781,8 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                     m.vy = act.move_vy
                 }
                 m.vz = act.move_vz
-                if (m.vx * m.vx + m.vz * m.vz) > 0.0001 {
-                    m.yaw = (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32()
+                if (m.vx * m.vx + m.vz * m.vz) > 0.0009 {
+                    m.yaw = rotlerp_yaw(m.yaw, (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32(), 14.0f32)
                 }
                 chased = true
             }
@@ -2766,7 +2837,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                 let tidx_e = f1_pfd.to_u64()
                 let theld_e = std.Vec.replace(mut s.conns, tidx_e, .None) ?? .None
                 if theld_e is .Some(tc_e) {
-                    if tc_e.state == .Play && tc_e.gamemode == 0 && !tc_e.dead {
+                    if tc_e.state == .Play && player_is_targetable(tc_e.gamemode, tc_e.dead) {
                         let dur_e = if act.apply_target_effect_ticks > 0 { act.apply_target_effect_ticks } else { 100 }
                         conn_give_effect(mut s, mut tc_e, act.apply_target_effect, dur_e, act.apply_target_effect_amp)
                         flush_or_dirty(mut s, mut poll, mut tc_e)
@@ -2786,7 +2857,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                     let _ = std.Vec.replace(mut s.conns, tidx_m, .Some(move tc_m)) ?? .None
                 }
             }
-            if !m.dead && act.proj_kind > 0 && f1_pfd >= 0 && f1_psurv {
+            if !m.dead && act.proj_kind > 0 && f1_pfd >= 0 && f1_psurv && m.attack_cd == 0 {
                 let pspd = if act.proj_speed > 0.1 { act.proj_speed } else { 1.0 }
                 let pk_u8: u8 = if act.proj_kind == crimson.mob_brain.PROJ_ARROW { 0u8 } else { 1u8 }
                 launch_mob_projectile(mut s, mut poll, m.dim, m.eid, act.proj_kind, pk_u8, m.x, m.y + 1.3, m.z, f1_px - m.x, (f1_py + 1.0) - (m.y + 1.3), f1_pz - m.z, pspd, 4.0)
@@ -2854,7 +2925,7 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
                     let ang = rand_unit(mut s) * 6.283185307179586
                     m.vx = std.f64.cos(ang) * 0.065
                     m.vz = std.f64.sin(ang) * 0.065
-                    m.yaw = (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32()
+                    m.yaw = rotlerp_yaw(m.yaw, (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32(), 14.0f32)
                 }
             }
         }
@@ -2900,8 +2971,8 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
         } else {
             m.vx = -m.vx * 0.5
             m.vz = -m.vz * 0.5
-            if (m.vx * m.vx + m.vz * m.vz) > 0.0001 {
-                m.yaw = (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32()
+            if (m.vx * m.vx + m.vz * m.vz) > 0.0009 {
+                m.yaw = rotlerp_yaw(m.yaw, (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32(), 14.0f32)
             }
         }
 
@@ -3002,8 +3073,8 @@ fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
             }
         }
 
-        if (m.vx * m.vx + m.vz * m.vz) > 0.0001 && m.invuln_ticks == 0 {
-            m.yaw = (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32()
+        if (m.vx * m.vx + m.vz * m.vz) > 0.0009 && m.invuln_ticks == 0 {
+            m.yaw = rotlerp_yaw(m.yaw, (std.f64.atan2(-m.vx, m.vz) * 57.29577951308232).to_f32(), 14.0f32)
         }
         let mob_moved = m.x != m_prev_x || m.y != m_prev_y || m.z != m_prev_z || m.yaw != m_prev_yaw
         if (s.tick_count % 2i64) == 0i64 && mob_any_near && (mob_moved || (s.tick_count % 20i64) == 0i64) {

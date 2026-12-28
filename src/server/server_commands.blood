@@ -1593,6 +1593,7 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
     } else if short == "item" {
         let it_id: i32 = 1
         let it_cnt: u8 = 1u8
+        let pdelay: i32 = 10
         if parts.len() >= 6u64 {
             let snbt_i = join_parts_from(parts, 5u64)
             let (iks, ivs) = crimson.cmd_engine.parse_snbt_kv(snbt_i, 58u8)
@@ -1608,11 +1609,14 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
                             if cv >= 1 && cv <= 64 { it_cnt = cv.to_u8() }
                         }
                     }
+                } else if iks[ki_i] == "PickupDelay" {
+                    let pd = parse_snbt_num_i32(ivs[ki_i], 10)
+                    if pd >= 0 && pd <= 32767 { pdelay = pd }
                 }
             }
         }
         let ist = crimson.survival.ItemStack.of(it_id, it_cnt)
-        spawn_item_entity_world(mut s, mut poll, c.dim, ist, sx, sy, sz, 0.0, 0.0, 0.0, 10)
+        spawn_item_entity_world(mut s, mut poll, c.dim, ist, sx, sy, sz, 0.0, 0.0, 0.0, pdelay)
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned item (id=$it_id x$it_cnt)")
     } else if short == "minecart" || short == "chest_minecart" || short == "furnace_minecart" || short == "tnt_minecart" || short == "hopper_minecart" || short.ends_with("_boat") || short.ends_with("_raft") {
         let vkind = if short == "minecart" { crimson.tech_mechanics.ENT_MINECART }

@@ -739,7 +739,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         c.eat_ticks = 0
                         c.bow_draw_tick = 0i64
                         c.brushing_active = false
-                    } else if status == 4 || status == 5 {
+                    } else if (status == 4 || status == 5) && !c.dead && c.gamemode != 3 {
                         // DROP_ALL_ITEMS (4) / DROP_ITEM (5) — official MC 26.4.1 ordinals!
                         let hidx = 36 + c.held_slot
                         let held = c.inv.slots[hidx]
@@ -986,7 +986,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, nst)
                         c.outbox.push_bytes(s.bcast.view_of())
                         broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
-                    } else if held_click.item_id == crimson.sim.ITEM_FLINT_AND_STEEL && crimson.sim.is_tnt(clicked) {
+                    } else if c.gamemode != 2 && held_click.item_id == crimson.sim.ITEM_FLINT_AND_STEEL && crimson.sim.is_tnt(clicked) {
                         let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, crimson.blocks.AIR)
                         s.bcast.clear()
                         crimson.packets.write_block_update(mut s.bcast, mut s.tx, bthr, bx, by, bz, crimson.blocks.AIR)
@@ -1048,7 +1048,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                 }
                             }
                         }
-                    } else if held_click.item_id == crimson.sim.ITEM_FLINT_AND_STEEL && clicked == crimson.blocks.OBSIDIAN {
+                    } else if c.gamemode != 2 && held_click.item_id == crimson.sim.ITEM_FLINT_AND_STEEL && clicked == crimson.blocks.OBSIDIAN {
                         let fx = bx + (if face == 4 { -1 } else if face == 5 { 1 } else { 0 })
                         let fy = by + (if face == 0 { -1 } else if face == 1 { 1 } else { 0 })
                         let fz = bz + (if face == 2 { -1 } else if face == 3 { 1 } else { 0 })
@@ -1574,7 +1574,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             crimson.packets.write_container_set_data(mut c.outbox, mut s.tx, thr, cid, 3i16, fcook_tot)
                         }
                     } else if (held_click.item_id == 1052 || held_click.item_id == 1057 || held_click.item_id == 1062 || held_click.item_id == 1072 || held_click.item_id == 1067 || held_click.item_id == 1077 || held_click.item_id == 1082)
-                        && (clicked == 35888u16 || ((clicked == 8u16 || clicked == 9u16 || clicked == 10u16 || clicked == 11u16 || clicked == 17621u16) && s.tables.is_air(world_get_block_dim(s, c.dim, bx, by + 1, bz)))) {
+                        && c.gamemode != 2 && (clicked == 35888u16 || ((clicked == 8u16 || clicked == 9u16 || clicked == 10u16 || clicked == 11u16 || clicked == 17621u16) && s.tables.is_air(world_get_block_dim(s, c.dim, bx, by + 1, bz)))) {
                         let till_st: u16 = if clicked == 11u16 || clicked == 35888u16 { 10u16 } else { 6875u16 }
                         let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, till_st)
                         s.bcast.clear()
@@ -1587,7 +1587,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         }
                         if c.gamemode == 0 { apply_item_durability(mut s, mut c, hidx_click, 1) }
                     } else if (held_click.item_id == 1049 || held_click.item_id == 1054 || held_click.item_id == 1059 || held_click.item_id == 1069 || held_click.item_id == 1064 || held_click.item_id == 1074 || held_click.item_id == 1079)
-                        && (clicked == 8u16 || clicked == 9u16 || clicked == 10u16 || clicked == 11u16 || clicked == 12u16 || clicked == 13u16 || clicked == 11065u16 || clicked == 11066u16 || clicked == 35888u16)
+                        && c.gamemode != 2 && (clicked == 8u16 || clicked == 9u16 || clicked == 10u16 || clicked == 11u16 || clicked == 12u16 || clicked == 13u16 || clicked == 11065u16 || clicked == 11066u16 || clicked == 35888u16)
                         && s.tables.is_air(world_get_block_dim(s, c.dim, bx, by + 1, bz)) {
                         let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, 17621u16)
                         s.bcast.clear()
@@ -1597,7 +1597,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         on_block_changed(mut s, c.dim, bx, by, bz)
                         if c.gamemode == 0 { apply_item_durability(mut s, mut c, hidx_click, 1) }
                     } else if (held_click.item_id == 1051 || held_click.item_id == 1056 || held_click.item_id == 1061 || held_click.item_id == 1071 || held_click.item_id == 1066 || held_click.item_id == 1076 || held_click.item_id == 1081)
-                        && axe_strip_state(clicked) != 0u16 {
+                        && c.gamemode != 2 && axe_strip_state(clicked) != 0u16 {
                         let stripped = axe_strip_state(clicked)
                         let _ = world_set_block_dim(mut s, c.dim, bx, by, bz, stripped)
                         s.bcast.clear()
@@ -1606,7 +1606,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
                         on_block_changed(mut s, c.dim, bx, by, bz)
                         if c.gamemode == 0 { apply_item_durability(mut s, mut c, hidx_click, 1) }
-                    } else if held_click.item_id == 1239 && clicked >= 30u16 && clicked <= 43u16 {
+                    } else if c.gamemode != 2 && held_click.item_id == 1239 && clicked >= 30u16 && clicked <= 43u16 {
                         // R60: Bone Meal on Sapling -> stage 0->1 -> grow real tree (oak_log trunk + oak_leaves canopy)!
                         let is_stage1 = ((clicked - 30u16) & 1u16) == 1u16
                         if !is_stage1 && (next_rand(mut s) % 100u64) < 55u64 {
@@ -1649,7 +1649,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                             crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
                         }
-                    } else if held_click.item_id == 1239 && ((clicked >= 6867u16 && clicked < 6874u16) || (clicked >= 12815u16 && clicked < 12822u16) || (clicked >= 12823u16 && clicked < 12830u16) || (clicked >= 17617u16 && clicked < 17620u16)) {
+                    } else if c.gamemode != 2 && held_click.item_id == 1239 && ((clicked >= 6867u16 && clicked < 6874u16) || (clicked >= 12815u16 && clicked < 12822u16) || (clicked >= 12823u16 && clicked < 12830u16) || (clicked >= 17617u16 && clicked < 17620u16)) {
                         // Bone Meal growing crops (wheat, carrots, potatoes, beetroots)
                         let grow: u16 = if clicked >= 17617u16 { 1u16 } else { (2u64 + (next_rand(mut s) % 4u64)).to_u16() }
                         let max_st: u16 = if clicked < 6875u16 { 6874u16 } else if clicked < 12823u16 { 12822u16 } else if clicked < 12831u16 { 12830u16 } else { 17620u16 }
@@ -1699,7 +1699,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             let st_id = crimson.survival.Inventory.next_state(mut c.inv)
                             crimson.packets.write_container_set_slot(mut c.outbox, mut s.tx, thr, 0, st_id, hidx.to_i16(), c.inv.slots[hidx])
                         }
-                    } else if held_click.item_id == crimson.sim.ITEM_FLINT_AND_STEEL {
+                    } else if c.gamemode != 2 && held_click.item_id == crimson.sim.ITEM_FLINT_AND_STEEL {
                         let fx = bx + (if face == 4 { -1 } else if face == 5 { 1 } else { 0 })
                         let fy = by + (if face == 0 { -1 } else if face == 1 { 1 } else { 0 })
                         let fz = bz + (if face == 2 { -1 } else if face == 3 { 1 } else { 0 })
@@ -1813,7 +1813,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                         if !stored.is_empty() { s.decorated_pots.insert(ppk, stored) }
                     } else if (allow_interact || held_click.item_id == 1163) && try_wave13_block_interact(mut s, mut poll, mut c, bx, by, bz, face, clicked, hidx_click, held_click) {
                         // Handled by Wave 13 block interaction (Sweet Berry Bush harvest, Sign waxing, Axolotl bucket)
-                    } else if held_click.item_id == crimson.sim.ITEM_WATER_BUCKET || held_click.item_id == crimson.sim.ITEM_LAVA_BUCKET {
+                    } else if c.gamemode != 2 && (held_click.item_id == crimson.sim.ITEM_WATER_BUCKET || held_click.item_id == crimson.sim.ITEM_LAVA_BUCKET) {
                         c.last_bucket_tick = s.tick_count
                         if held_click.item_id == crimson.sim.ITEM_WATER_BUCKET && c.dim == crimson.sim.DIM_THE_NETHER {
                             let tx_n = bx + (if face == 4 { -1 } else if face == 5 { 1 } else { 0 })
@@ -1897,7 +1897,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             on_block_changed(mut s, c.dim, tx_ps, ty_ps, tz_ps)
                             give_or_drop_stack(mut s, mut poll, mut c, hidx_click, held_click, crimson.survival.ItemStack.of(crimson.sim.ITEM_BUCKET, 1u8))
                         }
-                    } else if held_click.item_id == crimson.sim.ITEM_BUCKET && (clicked == crimson.sim.WATER_SOURCE || clicked == crimson.sim.LAVA_SOURCE || clicked == 32595u16 || s.waterlog_lut.is_waterlogged(clicked)) {
+                    } else if c.gamemode != 2 && held_click.item_id == crimson.sim.ITEM_BUCKET && (clicked == crimson.sim.WATER_SOURCE || clicked == crimson.sim.LAVA_SOURCE || clicked == 32595u16 || s.waterlog_lut.is_waterlogged(clicked)) {
                         c.last_bucket_tick = s.tick_count
                         let new_bkt = if clicked == crimson.sim.LAVA_SOURCE { crimson.sim.ITEM_LAVA_BUCKET } else if clicked == 32595u16 { 1154 } else { crimson.sim.ITEM_WATER_BUCKET }
                         let drained_st = if s.waterlog_lut.is_waterlogged(clicked) { s.waterlog_lut.set_waterlogged(clicked, false) } else { crimson.blocks.AIR }
@@ -2240,7 +2240,7 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                             }
                             apply_item_durability(mut s, mut c, hidx, if ms > 0 { 3 } else { 1 })
                         }
-                    } else if !held.is_empty() && (held.item_id == crimson.sim.ITEM_BUCKET || held.item_id == crimson.sim.ITEM_WATER_BUCKET || held.item_id == crimson.sim.ITEM_LAVA_BUCKET) && s.tick_count > c.last_bucket_tick + 1i64 {
+                    } else if c.gamemode != 2 && !held.is_empty() && (held.item_id == crimson.sim.ITEM_BUCKET || held.item_id == crimson.sim.ITEM_WATER_BUCKET || held.item_id == crimson.sim.ITEM_LAVA_BUCKET) && s.tick_count > c.last_bucket_tick + 1i64 {
                         // Exact Vanilla BucketItem.use() raycast (up to 5.0 blocks from eye position)
                         let yr_b = c.yaw.to_f64() * 0.017453292519943295
                         let pr_b = c.pitch.to_f64() * 0.017453292519943295
@@ -3223,6 +3223,13 @@ fn handle_packet(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, payload: 
                                     crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, bthr, m.eid)
                                 } else {
                                     if m.kind != crimson.sim.ENTITY_END_CRYSTAL {
+                                        if (c.gamemode == 0 || c.gamemode == 2) && !c.dead {
+                                            let pst_ai = s.mob_ai_states.remove(m.eid) ?? crimson.mob_brain.MobAiState.new()
+                                            pst_ai.anger_ticks = 600
+                                            if pst_ai.cooldown < 12 { pst_ai.cooldown = 12 }
+                                            pst_ai.target_eid = c.entity_id
+                                            s.mob_ai_states.insert(m.eid, move pst_ai)
+                                        }
                                         crimson.packets.write_entity_float_meta(mut s.bcast, mut s.tx, bthr, m.eid, 9u8, m.health)
                                         if fire_lvl_a > 0 && m.fire_ticks > 0 {
                                             crimson.packets.write_entity_byte_meta(mut s.bcast, mut s.tx, bthr, m.eid, 0u8, 0x01u8)

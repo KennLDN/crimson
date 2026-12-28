@@ -771,7 +771,8 @@ fn handle_container_click(
     button: i8,
     mode: i32,
 ) needs { std.sys.Poll, std.sys.Net } {
-    if c.dead {
+    if c.dead || c.gamemode == 3 {
+        if c.gamemode == 3 { sync_active_container(mut s, mut c) }
         return
     }
     if cid != c.open_container_id {

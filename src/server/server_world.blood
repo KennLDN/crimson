@@ -80,9 +80,13 @@ fn spawn_item_entity(
 fn spawn_item_in_front(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, stack: crimson.survival.ItemStack) needs { std.sys.Poll, std.sys.Net } {
     if stack.is_empty() { return }
     let rad_yaw = c.yaw.to_f64() * 0.017453292519943295
-    let vx = -std.f64.sin(rad_yaw) * 0.25
-    let vz = std.f64.cos(rad_yaw) * 0.25
-    spawn_item_entity(mut s, mut poll, mut c, stack, c.x, c.y + 1.3, c.z, vx, 0.15, vz, 40)
+    let rad_pitch = c.pitch.to_f64() * 0.017453292519943295
+    let cos_p = std.f64.cos(rad_pitch)
+    let sin_p = std.f64.sin(rad_pitch)
+    let vx = -std.f64.sin(rad_yaw) * cos_p * 0.3
+    let vy = -sin_p * 0.3 + 0.1
+    let vz = std.f64.cos(rad_yaw) * cos_p * 0.3
+    spawn_item_entity(mut s, mut poll, mut c, stack, c.x, c.y + 1.32, c.z, vx, vy, vz, 40)
 }
 
 fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
@@ -217,7 +221,7 @@ fn tick_items(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std
                 let idx = fd.to_u64()
                 let held = std.Vec.replace(mut s.conns, idx, .None) ?? .None
                 if held is .Some(c) {
-                    if c.state == .Play && c.dim == it.dim && !c.dead && !picked {
+                    if c.state == .Play && c.dim == it.dim && !c.dead && c.gamemode != 3 && !picked {
                         let dx = c.x - it.x
                         let dy = (c.y + 0.7) - it.y
                         let dz = c.z - it.z
@@ -1746,7 +1750,7 @@ fn tick_breath_clouds(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
             let pidx = pfd.to_u64()
             let ph = std.Vec.replace(mut s.conns, pidx, .None) ?? .None
             if ph is .Some(pc) {
-                if pc.state == .Play && pc.dim == bc.dim && pc.gamemode == 0 && !pc.dead {
+                if pc.state == .Play && pc.dim == bc.dim && (pc.gamemode == 0 || pc.gamemode == 2) && !pc.dead {
                     let dx = pc.x - bc.x; let dy = pc.y - bc.y; let dz = pc.z - bc.z
                     if dx * dx + dz * dz <= r2 && dy >= -1.0 && dy <= 2.5 {
                         apply_damage(mut s, mut poll, mut pc, 3.0f32, crimson.packets.DAMAGE_DRAGON_BREATH, bc.eid, "was roasted in dragon breath")
@@ -2095,7 +2099,7 @@ fn tick_thunder_lightning(mut s: Server, mut poll: std.sys.Poller) needs { std.s
         let pidx = pfd.to_u64()
         let ph = std.Vec.replace(mut s.conns, pidx, .None) ?? .None
         if ph is .Some(pc) {
-            if pc.state == .Play && pc.dim == crimson.sim.DIM_OVERWORLD && pc.gamemode == 0 && !pc.dead {
+            if pc.state == .Play && pc.dim == crimson.sim.DIM_OVERWORLD && (pc.gamemode == 0 || pc.gamemode == 2) && !pc.dead {
                 let dx = pc.x - (sx.to_f64() + 0.5)
                 let dy = pc.y - sy.to_f64()
                 let dz = pc.z - (sz.to_f64() + 0.5)
@@ -5489,13 +5493,11 @@ fn tick_player_all_gm_env(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) 
         }
     }
 
-    // 3. Void damage below min_y - 64 (kills Survival, Adventure AND Creative; 4 HP / 10t!)
-    if c.gamemode != 3 {
-        let void_y = if c.dim == crimson.sim.DIM_OVERWORLD { -128.0 } else { -64.0 }
-        if c.y < void_y && (s.tick_count % 10i64) == 0i64 {
-            apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
-            if c.dead { return }
-        }
+    // 3. Void damage below min_y - 64 (kills ALL gamemodes incl. Creative & Spectator in Vanilla 26.4.1; 4 HP / 10t!)
+    let void_y = if c.dim == crimson.sim.DIM_OVERWORLD { -128.0 } else { -64.0 }
+    if c.y < void_y && (s.tick_count % 10i64) == 0i64 {
+        apply_damage(mut s, mut poll, mut c, 4.0f32, crimson.packets.DAMAGE_OUT_OF_WORLD, -1, "fell out of the world")
+        if c.dead { return }
     }
 
     // 4. Nether Portal delay (exact Vanilla: 80t Survival / 1t Creative via gamerules!)
