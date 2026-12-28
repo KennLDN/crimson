@@ -29,7 +29,7 @@ import socket
 import sys
 import time
 
-sys.path.insert(0, "/home/kenn/projects/crimson-e2e-harness")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "protocol"))
 import e2e_protocol779 as p
 
 PORT = 25615

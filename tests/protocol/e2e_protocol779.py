@@ -2784,19 +2784,9 @@ class McBot:
         elif pid == 47:  # LEVEL_CHUNK_WITH_LIGHT
             cx, cz = d["cx"], d["cz"]
             self.chunks[(cx, cz)] = d
-            # Populate block lookup for nearby chunks (within +-3 of origin or current chunk)
-            if abs(cx) <= 8 and abs(cz) <= 8:
-                base_x, base_z = cx * 16, cz * 16
-                for si, sblk in enumerate(d["sections_blocks"]):
-                    if d["non_empty_counts"][si] == 0:
-                        continue
-                    base_y = d["min_y"] + si * 16
-                    for idx, st in enumerate(sblk):
-                        if st != 0:
-                            ly = (idx >> 8) & 15
-                            lz = (idx >> 4) & 15
-                            lx = idx & 15
-                            self.blocks[(base_x + lx, base_y + ly, base_z + lz)] = st
+            if self.blocks:
+                for k in [k for k in self.blocks if (k[0] >> 4) == cx and (k[2] >> 4) == cz]:
+                    del self.blocks[k]
         elif pid == 135:  # UPDATE_ATTRIBUTES
             for at in d.get("attributes", []):
                 self.attributes[at["id"]] = at
@@ -2806,17 +2796,11 @@ class McBot:
         elif pid == 9:  # BLOCK_UPDATE
             x, y, z = d["pos"]
             st = d["state"]
-            if st == 0:
-                self.blocks.pop((x, y, z), None)
-            else:
-                self.blocks[(x, y, z)] = st
+            self.blocks[(x, y, z)] = st
             self.block_updates.append((x, y, z, st))
         elif pid == 87:  # SECTION_BLOCKS_UPDATE
             for x, y, z, st in d["updates"]:
-                if st == 0:
-                    self.blocks.pop((x, y, z), None)
-                else:
-                    self.blocks[(x, y, z)] = st
+                self.blocks[(x, y, z)] = st
                 self.block_updates.append((x, y, z, st))
         elif pid == 19:  # CONTAINER_SET_CONTENT
             if d["cid"] == 0:
@@ -2964,7 +2948,15 @@ class McBot:
         return (_extract(d["sky_mask"], d["sky_arrays"]), _extract(d["blk_mask"], d["blk_arrays"]))
 
     def get_block(self, x: int, y: int, z: int) -> int:
-        return self.blocks.get((x, y, z), 0)
+        if (x, y, z) in self.blocks:
+            return self.blocks[(x, y, z)]
+        ch = self.chunks.get((x >> 4, z >> 4))
+        if ch is not None:
+            si = (y - ch["min_y"]) >> 4
+            secs = ch["sections_blocks"]
+            if 0 <= si < len(secs):
+                return secs[si][((y & 15) << 8) | ((z & 15) << 4) | (x & 15)]
+        return 0
 
     def send_command(self, cmd: str):
         if cmd.startswith("/"):

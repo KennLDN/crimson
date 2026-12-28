@@ -964,7 +964,10 @@ fn drain_bg_chunks(mut s: Server, done_ch: std.sync.Channel<BgDone>) -> u64 {
                         let dz = idx_i % 3
                         let nk = crimson.chunk.chunk_key(cx + dx - 1, cz + dz - 1)
                         let _ = s.decor_locked.remove(nk)
-                        s.chunks.insert(nk, move ch)
+                        let keep_existing = if s.chunks.get_view(nk) is .Some(ex) { ex.disk_dirty || ex.decorated } else { false }
+                        if !keep_existing {
+                            s.chunks.insert(nk, move ch)
+                        }
                     }
                     idx_i -= 1
                 }
@@ -979,8 +982,6 @@ fn drain_bg_chunks(mut s: Server, done_ch: std.sync.Channel<BgDone>) -> u64 {
                         ch.has_spawner = has_spawner
                         ch.rt_mask = rt_mask
                         ch.wire_last_tick = s.tick_count
-                    } else if ch.wire_cache.len() == 0u64 {
-                        ch.wire_cache = move wire_cache
                     }
                     ch.light_sky_mask = 0u64
                     ch.light_block_mask = 0u64
