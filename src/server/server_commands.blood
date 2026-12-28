@@ -1590,6 +1590,30 @@ fn handle_summon_cmd(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_c
         broadcast_dim(mut s, mut poll, c.dim, s.bcast.view_of(), c.fd)
         s.tnts.push(t)
         crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned primed TNT (id=$eid)")
+    } else if short == "item" {
+        let it_id: i32 = 1
+        let it_cnt: u8 = 1u8
+        if parts.len() >= 6u64 {
+            let snbt_i = join_parts_from(parts, 5u64)
+            let (iks, ivs) = crimson.cmd_engine.parse_snbt_kv(snbt_i, 58u8)
+            for ki_i in 0u64..iks.len() {
+                if iks[ki_i] == "Item" {
+                    let (fks, fvs) = crimson.cmd_engine.parse_snbt_kv(ivs[ki_i], 58u8)
+                    for fi_i in 0u64..fks.len() {
+                        if fks[fi_i] == "id" {
+                            let iname = strip_mc_prefix(crimson.cmd_engine.unquote_snbt(fvs[fi_i]))
+                            let found_id = s.survival.item_by_name.get(iname) ?? 0; if found_id > 0 { it_id = found_id }
+                        } else if fks[fi_i] == "count" || fks[fi_i] == "Count" {
+                            let cv = parse_snbt_num_i32(fvs[fi_i], 1)
+                            if cv >= 1 && cv <= 64 { it_cnt = cv.to_u8() }
+                        }
+                    }
+                }
+            }
+        }
+        let ist = crimson.survival.ItemStack.of(it_id, it_cnt)
+        spawn_item_entity_world(mut s, mut poll, c.dim, ist, sx, sy, sz, 0.0, 0.0, 0.0, 10)
+        crimson.packets.write_system_chat(mut c.outbox, mut s.tx, thr, "Summoned item (id=$it_id x$it_cnt)")
     } else if short == "minecart" || short == "chest_minecart" || short == "furnace_minecart" || short == "tnt_minecart" || short == "hopper_minecart" || short.ends_with("_boat") || short.ends_with("_raft") {
         let vkind = if short == "minecart" { crimson.tech_mechanics.ENT_MINECART }
             else if short == "chest_minecart" { crimson.tech_mechanics.ENT_CHEST_MINECART }

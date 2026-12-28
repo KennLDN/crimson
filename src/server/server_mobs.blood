@@ -1157,15 +1157,23 @@ fn tick_vehicles_and_tech(mut s: Server, mut poll: std.sys.Poller) needs { std.s
                 if it.dead || it.dim != v.dim { continue }
                 let dx = it.x - v.x; let dy = it.y - v.y; let dz = it.z - v.z
                 if dx * dx + dy * dy + dz * dz <= 2.25 {
-                    if hopper_try_insert_chest(mut s, ckey, it.stack.item_id) {
-                        if it.stack.count > 1u8 {
-                            it.stack = crimson.survival.ItemStack.with_count(it.stack, it.stack.count - 1u8)
+                    let sucked_any = false
+                    while !it.dead && !it.stack.is_empty() {
+                        if hopper_try_insert_chest(mut s, ckey, it.stack.item_id) {
+                            sucked_any = true
+                            if it.stack.count > 1u8 {
+                                it.stack = crimson.survival.ItemStack.with_count(it.stack, it.stack.count - 1u8)
+                            } else {
+                                it.dead = true
+                                s.bcast.clear()
+                                crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, bthr, it.eid)
+                                broadcast_dim(mut s, mut poll, v.dim, s.bcast.view_of(), -1)
+                            }
                         } else {
-                            it.dead = true
-                            s.bcast.clear()
-                            crimson.packets.write_remove_entity(mut s.bcast, mut s.tx, bthr, it.eid)
-                            broadcast_dim(mut s, mut poll, v.dim, s.bcast.view_of(), -1)
+                            break
                         }
+                    }
+                    if sucked_any {
                         s.items[ii] = it
                         break
                     }

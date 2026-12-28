@@ -484,6 +484,7 @@ fn campfire_cooked_item(raw_id: i32) -> i32 {
     if raw_id == 1120 { return 1121 } // porkchop -> cooked_porkchop
     if raw_id == 1286 { return 1287 } // chicken -> cooked_chicken
     if raw_id == 1440 { return 1441 } // mutton -> cooked_mutton
+    if raw_id == 1425 { return 1426 } // rabbit -> cooked_rabbit
     if raw_id == 1214 { return 1218 } // cod -> cooked_cod
     if raw_id == 1215 { return 1219 } // salmon -> cooked_salmon
     if raw_id == 1404 { return 1405 } // potato -> baked_potato
@@ -2192,7 +2193,7 @@ fn tick_beacons_and_campfires(mut s: Server, mut poll: std.sys.Poller) needs { s
         let pk = s.campfire_keys[ci]
         if s.campfires.remove(pk) is .Some(cf) {
             let cx = hopper_unpack_x(pk).to_f64() + 0.5
-            let cy = hopper_unpack_y(pk).to_f64() + 0.7
+            let cy = hopper_unpack_y(pk).to_f64() + 1.05
             let cz = hopper_unpack_z(pk).to_f64() + 0.5
             let pops: Vec<i32> = []
             for slot in 0..cf.raw_items.len() {
