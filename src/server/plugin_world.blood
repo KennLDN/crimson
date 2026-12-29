@@ -20,6 +20,11 @@ const PL_OP_BIOME_NAME: i32 = 13
 const PL_OP_ITEM_ID: i32 = 14
 const PL_OP_ITEM_NAME: i32 = 15
 const PL_OP_STATE_NAMES: i32 = 16
+const PL_OP_GET_BLOCK_ENTITIES: i32 = 17
+const PL_OP_SET_BLOCK_ENTITY: i32 = 18
+const PL_OP_GET_ENTITIES: i32 = 19
+const PL_OP_SPAWN_ENTITY: i32 = 20
+const PL_OP_REMOVE_ENTITY: i32 = 21
 
 const PL_PENDING: i32 = -100
 const PL_CRASHED: i32 = -101
@@ -32,6 +37,7 @@ const PL_ERR_DENIED: i32 = -4
 const PL_ERR_PROPERTY: i32 = -5
 const PL_CHUNK_READY: i32 = 1
 const PL_KEEP: u16 = 0xFFFFu16
+const PL_MAX_NBT: i32 = 2097152
 
 const PL_CAP_WORLD_READ: u8 = 1u8
 const PL_CAP_WORLD_WRITE: u8 = 2u8
@@ -54,6 +60,12 @@ pub struct ChunkEdit {
     pub packed: Vec<i64>,
 }
 
+/// Packets for everyone in a dimension.
+pub struct PluginPackets {
+    pub dim: i32,
+    pub data: std.bytes.Bytes,
+}
+
 pub struct PluginWorld {
     pub edits: Vec<ChunkEdit>,
     pub edit_index: Map<str, u64>,
@@ -61,12 +73,17 @@ pub struct PluginWorld {
     /// Plugin id -> capabilities already looked up (low nibble) and granted (high nibble).
     pub caps: Map<str, u8>,
     pub buf: Vec<u16>,
+    /// Sign and entity packets that go out after the block updates of the same tick.
+    pub out: Vec<PluginPackets>,
+    pub out_buf: std.bytes.Bytes,
+    /// Block entities came or went, so the *_keys lists need tidying.
+    pub keys_changed: bool,
 }
 
 pub fn plugin_world_new() -> PluginWorld {
     let buf: Vec<u16> = Vec.with_capacity(4096u64)
     for _ in 0u64..4096u64 { buf.push(0u16) }
-    PluginWorld { edits: [], edit_index: Map.new(), wants: [], caps: Map.new(), buf: move buf }
+    PluginWorld { edits: [], edit_index: Map.new(), wants: [], caps: Map.new(), buf: move buf, out: [], out_buf: std.bytes.Bytes.new(), keys_changed: false }
 }
 
 pub fn plugin_player_info(s: Server, c: Conn) -> Vec<f64> {
@@ -210,6 +227,50 @@ fn plugin_forget_block_entity(mut s: Server, dim: i32, x: i32, y: i32, z: i32) {
     let _ = s.campfires.remove(pk)
     let _ = s.jukeboxes.remove(pk)
     let _ = s.cmd_blocks.remove(pk)
+    let _ = s.chest_loot_tables.remove(pk)
+    let _ = s.player_placed_chests.remove(pk)
+    let _ = s.crafter_disabled.remove(pk)
+    let _ = s.lectern_pages.remove(pk)
+    let _ = s.hopper_dims.remove(pk)
+    let _ = s.hopper_cd.remove(pk)
+    let _ = s.conduits.remove(pk)
+    s.plugins.world.keys_changed = true
+}
+
+/// Moves the packets in `out_buf` to the queue for a dimension.
+fn plugin_queue_packets(mut s: Server, dim: i32) {
+    let data = std.mem.replace(mut s.plugins.world.out_buf, std.bytes.Bytes.new())
+    let n = s.plugins.world.out.len()
+    if n > 0u64 && s.plugins.world.out[n - 1u64].dim == dim {
+        s.plugins.world.out[n - 1u64].data.push_bytes(data.view_of())
+        return
+    }
+    s.plugins.world.out.push(PluginPackets { dim: dim, data: move data })
+}
+
+fn plugin_live_keys<T>(keys: Vec<i64>, live: Map<i64, T>) -> Vec<i64> {
+    let seen: Set<i64> = Set.new()
+    let out: Vec<i64> = []
+    for i in 0u64..keys.len() {
+        if live.contains(keys[i]) && !seen.contains(keys[i]) {
+            seen.insert(keys[i])
+            out.push(keys[i])
+        }
+    }
+    out
+}
+
+/// Leaves each block entity listed once, so that a hopper or furnace never ticks twice.
+fn plugin_tidy_keys(mut s: Server) {
+    s.plugins.world.keys_changed = false
+    s.chest_keys = plugin_live_keys(s.chest_keys, s.chests)
+    s.furnace_keys = plugin_live_keys(s.furnace_keys, s.furnaces)
+    s.hopper_keys = plugin_live_keys(s.hopper_keys, s.hoppers)
+    s.dispenser_keys = plugin_live_keys(s.dispenser_keys, s.dispensers)
+    s.brewing_keys = plugin_live_keys(s.brewing_keys, s.brewing_stands)
+    s.sign_keys = plugin_live_keys(s.sign_keys, s.signs)
+    s.beacon_keys = plugin_live_keys(s.beacon_keys, s.beacons)
+    s.campfire_keys = plugin_live_keys(s.campfire_keys, s.campfires)
 }
 
 /// Writes 4096 states (PL_KEEP = leave alone) into one section. Returns how many blocks changed.
@@ -245,6 +306,8 @@ fn plugin_write_section(mut s: Server, dim: i32, cx: i32, sy: i32, cz: i32, data
     let d_solid: i32 = 0
     let d_fluid: i32 = 0
     let had_be = false
+    let new_chest = false
+    let placed: Vec<u64> = []
     for i in 0u64..4096u64 {
         let nw = data[i]
         if nw == PL_KEEP { continue }
@@ -256,6 +319,7 @@ fn plugin_write_section(mut s: Server, dim: i32, cx: i32, sy: i32, cz: i32, data
             d_solid = (if s.tables.is_air(old) { 1 } else { 0 }) - (if s.tables.is_air(nw) { 1 } else { 0 })
             d_fluid = (if s.tables.is_fluid(nw) { 1 } else { 0 }) - (if s.tables.is_fluid(old) { 1 } else { 0 })
             had_be = crimson.chunk.block_entity_type_for_state(old) >= 0 && s.anvil_lut.state_block_name(old) != s.anvil_lut.state_block_name(nw)
+            new_chest = crimson.survival.is_chest_block(nw) && (had_be || !crimson.survival.is_chest_block(old))
             if !relight && crimson.lighting.light_props_differ(s.light_scratch, old, nw) { relight = true }
             if nw == 5444u16 || nw == 2341u16 || (nw >= 37624u16 && nw <= 37635u16) { spawner = true }
         }
@@ -264,6 +328,7 @@ fn plugin_write_section(mut s: Server, dim: i32, cx: i32, sy: i32, cz: i32, data
         solid += d_solid
         fluids += d_fluid
         if had_be { gone.push(i) }
+        if new_chest { placed.push(i) }
         if track {
             s.plugins.world.edits[slot].section_y.push(sy)
             let at = ((i & 15u64) << 8u64) | (((i >> 4u64) & 15u64) << 4u64) | (i >> 8u64)
@@ -294,6 +359,13 @@ fn plugin_write_section(mut s: Server, dim: i32, cx: i32, sy: i32, cz: i32, data
     for gi in 0u64..gone.len() {
         let i = gone[gi]
         plugin_forget_block_entity(mut s, dim, cx * 16 + (i & 15u64).to_i32(), sy * 16 + (i >> 8u64).to_i32(), cz * 16 + ((i >> 4u64) & 15u64).to_i32())
+    }
+    // A chest nobody placed is taken for a generated one and fills with loot when opened.
+    for pi in 0u64..placed.len() {
+        let i = placed[pi]
+        let pk = crimson.proto.pack_dim_block_pos(dim, cx * 16 + (i & 15u64).to_i32(), sy * 16 + (i >> 8u64).to_i32(), cz * 16 + ((i >> 4u64) & 15u64).to_i32())
+        let _ = s.chest_loot_tables.remove(pk)
+        s.player_placed_chests.insert(pk, true)
     }
     changed
 }
@@ -399,6 +471,9 @@ fn flush_plugin_edits(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.P
             broadcast_dim(mut s, mut poll, e.dim, s.bcast.view_of(), -1)
         }
     }
+    if s.plugins.world.keys_changed { plugin_tidy_keys(mut s) }
+    let out = std.mem.replace(mut s.plugins.world.out, [])
+    for i in 0u64..out.len() { broadcast_dim(mut s, mut poll, out[i].dim, out[i].data.view_of(), -1) }
 }
 
 /// Puts a chunk back in the send queue of every player who has it. Lighting and compression then run on
@@ -486,6 +561,12 @@ fn plugin_request_text(handle: i64) -> str needs { PluginBridge } {
     std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
 }
 
+fn plugin_request_bytes(handle: i64, n: i32) -> Vec<u8> needs { PluginBridge } {
+    let buf: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let _ = PluginBridge.pl_req_text(handle, mut buf.view_of_mut())
+    buf
+}
+
 fn reply_player(mut s: Server, handle: i64, fd: i32, event_fd: i32, who: Vec<f64>) -> i32 needs { PluginBridge } {
     let info: Vec<f64> = []
     if fd == event_fd && who.len() > 0u64 {
@@ -505,7 +586,7 @@ fn reply_player(mut s: Server, handle: i64, fd: i32, event_fd: i32, who: Vec<f64
 
 /// Answers the host call a plugin is parked on. `who` describes the event's player, who is not in s.conns then.
 fn serve_plugin_request(mut s: Server, p: LoadedPlugin, event_fd: i32, who: Vec<f64>) -> i32 needs { std.sys.Stdio, std.sys.Fs, PluginBridge } {
-    let a: [i32; 4] = [0; 4]
+    let a: [i32; 5] = [0; 5]
     let h = p.native_handle
     let op = PluginBridge.pl_req(h, mut a)
     let dim = a[0]
@@ -518,6 +599,7 @@ fn serve_plugin_request(mut s: Server, p: LoadedPlugin, event_fd: i32, who: Vec<
         let flags = s.tables.state_flags.clone()
         for i in 0u64..flags.len() {
             if s.anvil_lut.is_default_state(i.to_u16()) { flags[i] = flags[i] | 128u8 }
+            if crimson.chunk.block_entity_type_for_state(i.to_u16()) >= 0 { flags[i] = flags[i] | 8u8 }
         }
         PluginBridge.pl_reply_bytes(h, flags.view_of())
         return s.tables.state_flags.len().to_i32()
@@ -558,7 +640,36 @@ fn serve_plugin_request(mut s: Server, p: LoadedPlugin, event_fd: i32, who: Vec<
         s.plugins.world.buf = move buf
         return rc
     }
+    if op == PL_OP_SET_BLOCK_ENTITY || op == PL_OP_SPAWN_ENTITY || op == PL_OP_REMOVE_ENTITY {
+        if !plugin_has_cap(mut s, p.id, PL_CAP_WORLD_WRITE, "world_write") { return PL_ERR_DENIED }
+        if op == PL_OP_REMOVE_ENTITY { return pn_remove_entity(mut s, a[0]) }
+        if a[4] > PL_MAX_NBT { return PL_ERR_ARG }
+        let raw = plugin_request_bytes(h, a[4])
+        if op == PL_OP_SET_BLOCK_ENTITY { return pn_set_block_entity(mut s, dim, a[1], a[2], a[3], raw.view_of()) }
+        let r = crimson.proto.Reader.new()
+        let x = crimson.proto.read_f64_be(raw.view_of(), mut r) catch { _ => return PL_ERR_ARG }
+        let y = crimson.proto.read_f64_be(raw.view_of(), mut r) catch { _ => return PL_ERR_ARG }
+        let z = crimson.proto.read_f64_be(raw.view_of(), mut r) catch { _ => return PL_ERR_ARG }
+        return pn_spawn_entity(mut s, dim, x, y, z, raw.view_of()[24u64..raw.len()])
+    }
     if !plugin_has_cap(mut s, p.id, PL_CAP_WORLD_READ, "world_read") { return PL_ERR_DENIED }
+    if op == PL_OP_GET_BLOCK_ENTITIES {
+        let out = std.bytes.Bytes.new()
+        let rc = pn_section_block_entities(s, dim, a[1], a[2], a[3], mut out)
+        if rc > 0 { PluginBridge.pl_reply_bytes(h, out.view_of()) }
+        return rc
+    }
+    if op == PL_OP_GET_ENTITIES {
+        if !is_plugin_dim(dim) { return PL_ERR_ARG }
+        let raw = plugin_request_bytes(h, a[4])
+        let r = crimson.proto.Reader.new()
+        let q: [i32; 6] = [0; 6]
+        for i in 0u64..6u64 { q[i] = crimson.proto.read_i32_be(raw.view_of(), mut r) catch { _ => return PL_ERR_ARG } }
+        let out = std.bytes.Bytes.new()
+        pn_entities(s, dim, q, mut out)
+        PluginBridge.pl_reply_bytes(h, out.view_of())
+        return out.len().to_i32()
+    }
     if op == PL_OP_CHUNK_STATUS { return plugin_chunk_status(s, dim, a[1], a[3]) }
     if op == PL_OP_REQUEST_CHUNK { return plugin_request_chunk(mut s, dim, a[1], a[3]) }
     if op == PL_OP_GET_BLOCK {

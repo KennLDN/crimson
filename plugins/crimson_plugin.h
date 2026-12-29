@@ -110,6 +110,7 @@ typedef struct CrimsonEvent {
 #define CRIMSON_STATE_AIR   1
 #define CRIMSON_STATE_FLUID 2
 #define CRIMSON_STATE_SOLID 4
+#define CRIMSON_STATE_BLOCK_ENTITY 8 /* chest, sign, ... may hold data: see get_block_entities() */
 #define CRIMSON_STATE_DEFAULT 128 /* the block's default state */
 
 typedef struct CrimsonBlockChange {
@@ -179,6 +180,30 @@ typedef struct CrimsonHostApi {
     int32_t (*biome_name)(int32_t id, char* out, size_t cap);
     int32_t (*item_id)(const char* name, size_t len);
     int32_t (*item_name)(int32_t id, char* out, size_t cap);
+
+    /* --- Appended later. Check struct_size before the first use. ---
+     *
+     * NBT is one uncompressed root compound (0A 00 00 ... 00) with the keys of vanilla world files.
+     * What this server does not store is left out when reading and ignored when writing. */
+
+    /* The stored data of every block entity in a section, as records without padding:
+     *   uint16 index in the section, uint32 NBT length (both little endian), NBT.
+     * Returns the bytes needed. When that is more than `cap`, `out` is incomplete: call again.
+     * Blocks without stored data are left out. An unopened generated chest has a LootTable. */
+    int32_t (*get_block_entities)(int32_t dim, int32_t cx, int32_t sy, int32_t cz, void* out, size_t cap);
+    /* Replaces the data of the block entity at a position. The block must be there already.
+     * len 0 empties it. */
+    int32_t (*set_block_entity)(int32_t dim, int32_t x, int32_t y, int32_t z, const void* nbt, size_t len);
+
+    /* Mobs, items, vehicles, frames and armor stands in a box of blocks {x0,y0,z0,x1,y1,z1}, both
+     * corners included; never players. Records: int32 entity id, uint32 NBT length, NBT.
+     * Returns the bytes needed, like get_block_entities(). */
+    int32_t (*get_entities)(int32_t dim, const int32_t box[6], void* out, size_t cap);
+    /* Creates an entity from its "id" and other tags. x, y, z win over "Pos"; it gets a new UUID.
+     * Returns the entity id, or CRIMSON_ERR_BUSY when the server holds too many entities. */
+    int32_t (*spawn_entity)(int32_t dim, double x, double y, double z, const void* nbt, size_t len);
+    /* Removes an entity without drops. */
+    int32_t (*remove_entity)(int32_t id);
 } CrimsonHostApi;
 
 typedef struct CrimsonHostCtx {

@@ -45,6 +45,130 @@ static void tick_job(const CrimsonHostApi* api, Job* j) {
     }
 }
 
+/* Appends one NBT tag header: type, name length, name. */
+static size_t tag(uint8_t* b, size_t at, int type, const char* name) {
+    size_t n = strlen(name);
+    b[at++] = (uint8_t)type;
+    b[at++] = 0;
+    b[at++] = (uint8_t)n;
+    memcpy(b + at, name, n);
+    return at + n;
+}
+static size_t text(uint8_t* b, size_t at, const char* name, const char* s) {
+    size_t n = strlen(s);
+    at = tag(b, at, 8, name);
+    b[at++] = 0;
+    b[at++] = (uint8_t)n;
+    memcpy(b + at, s, n);
+    return at + n;
+}
+static size_t number(uint8_t* b, size_t at, const char* name, int v) {
+    at = tag(b, at, 3, name);
+    for (int i = 3; i >= 0; i--) b[at++] = (uint8_t)(v >> (8 * i));
+    return at;
+}
+static size_t list(uint8_t* b, size_t at, const char* name, int count) {
+    at = tag(b, at, 9, name);
+    memcpy(b + at, (uint8_t[]){ 10, 0, 0, 0, (uint8_t)count }, 5);
+    return at + 5;
+}
+static int has(const uint8_t* b, int n, const char* s) {
+    int m = (int)strlen(s);
+    for (int i = 0; i + m <= n; i++) if (memcmp(b + i, s, (size_t)m) == 0) return 1;
+    return 0;
+}
+
+/* Block entities and entities. Returns the line of the first failed check, 0 when all pass. */
+static int nbt_selftest(const CrimsonHostApi* api, int d, int x, int y, int z) {
+#define OK(c) do { if (!(c)) return __LINE__; } while (0)
+    static uint8_t in[2048], out[65536], again[65536];
+    int chest = api->block_state("chest", 5), sign = api->block_state("oak_sign", 8), box = api->block_state("shulker_box", 11);
+    int cx = x >> 4, sy = y >> 4, cz = z >> 4;
+    CrimsonBlockChange ch[3] = { { x, y, z, chest }, { x + 1, y, z, sign }, { x + 2, y, z, box } };
+    OK(api->set_blocks_batch(d, ch, 3) == 3);
+    OK(api->get_block_entities(d, cx, sy, cz, out, sizeof out) == 0); /* placed by a plugin: empty, not loot */
+
+    /* A chest with a named shulker box holding diamonds. */
+    size_t n = 3;
+    memcpy(in, "\x0a\0\0", 3);
+    n = list(in, n, "Items", 1);
+    n = tag(in, n, 1, "Slot"); in[n++] = 5;
+    n = text(in, n, "id", "minecraft:shulker_box");
+    n = number(in, n, "count", 1);
+    n = tag(in, n, 10, "components");
+    n = text(in, n, "minecraft:custom_name", "Treasure");
+    n = list(in, n, "minecraft:container", 1);
+    n = number(in, n, "slot", 3);
+    n = tag(in, n, 10, "item");
+    n = text(in, n, "id", "minecraft:diamond");
+    n = number(in, n, "count", 7);
+    memset(in + n, 0, 5); n += 5; /* item, container entry, components, Items entry, root */
+    OK(api->set_block_entity(d, x, y, z, in, n) == 0);
+    int len = api->get_block_entities(d, cx, sy, cz, out, sizeof out);
+    OK(len > 6 && len < (int)sizeof out);
+    OK((out[0] | out[1] << 8) == ((y & 15) << 8 | (z & 15) << 4 | (x & 15)));
+    int body = out[2] | out[3] << 8 | out[4] << 16;
+    OK(len == body + 6);
+    OK(has(out, len, "minecraft:shulker_box") && has(out, len, "Treasure") && has(out, len, "minecraft:diamond"));
+    OK(!has(out, len, "c_nid")); /* server-private ids stay inside */
+    OK(api->get_block_entities(d, cx, sy, cz, NULL, 0) == len);
+    OK(api->set_block_entity(d, x, y, z, out + 6, (size_t)body) == 0);
+    OK(api->get_block_entities(d, cx, sy, cz, again, sizeof again) == len && memcmp(out, again, (size_t)len) == 0);
+    /* The same items in a placed shulker box. */
+    OK(api->set_block_entity(d, x + 2, y, z, in, n) == 0);
+    OK(api->set_block_entity(d, x, y, z, NULL, 0) == 0);
+    len = api->get_block_entities(d, cx, sy, cz, out, sizeof out);
+    OK(has(out, len, "minecraft:shulker_box") && !has(out, len, "minecraft:chest"));
+
+    n = 3;
+    n = tag(in, n, 10, "front_text");
+    n = tag(in, n, 9, "messages");
+    memcpy(in + n, "\x08\0\0\0\x02\0\x05Hello\0\x05World", 19); n += 19;
+    in[n++] = 0; in[n++] = 0;
+    OK(api->set_block_entity(d, x + 1, y, z, in, n) == 0);
+    len = api->get_block_entities(d, cx, sy, cz, out, sizeof out);
+    OK(has(out, len, "Hello") && has(out, len, "World"));
+    OK(api->set_block_entity(d, x + 1, y, z, in, n - 1) == CRIMSON_ERR_ARG); /* cut short */
+    OK(api->set_block_entity(d, x + 3, y, z, in, n) == CRIMSON_ERR_ARG); /* air */
+    /* Replacing the blocks drops their data. */
+    for (int i = 0; i < 3; i++) ch[i].state = 0;
+    OK(api->set_blocks_batch(d, ch, 3) == 3);
+    for (int i = 0; i < 3; i++) ch[i].state = chest;
+    OK(api->set_blocks_batch(d, ch, 3) == 3);
+    OK(api->get_block_entities(d, cx, sy, cz, out, sizeof out) == 0);
+    for (int i = 0; i < 3; i++) ch[i].state = 0;
+    OK(api->set_blocks_batch(d, ch, 3) == 3);
+
+    int area[6] = { x, y - 2, z, x + 3, y + 2, z + 3 };
+    int base = api->get_entities(d, area, out, sizeof out);
+    n = text(in, 3, "id", "minecraft:pig");
+    n = text(in, n, "CustomName", "Hamlet");
+    n = tag(in, n, 1, "NoAI"); in[n++] = 1;
+    n = tag(in, n, 1, "NoGravity"); in[n++] = 1;
+    in[n++] = 0;
+    int pig = api->spawn_entity(d, x + 1.5, y, z + 1.5, in, n);
+    OK(base == 0 && pig > 0);
+    len = api->get_entities(d, area, out, sizeof out);
+    OK(len > 8 && (out[0] | out[1] << 8 | out[2] << 16 | out[3] << 24) == pig);
+    OK(has(out, len, "minecraft:pig") && has(out, len, "Hamlet"));
+    OK(api->remove_entity(pig) == 0 && api->remove_entity(pig) == CRIMSON_ERR_ARG);
+    OK(api->get_entities(d, area, out, sizeof out) == 0);
+    n = text(in, 3, "id", "minecraft:item_frame");
+    n = tag(in, n, 1, "Facing"); in[n++] = 4;
+    n = tag(in, n, 10, "Item");
+    n = text(in, n, "id", "minecraft:diamond");
+    in[n++] = 0; in[n++] = 0;
+    int frame = api->spawn_entity(d, x + 1.5, y + .5, z + 1.5, in, n);
+    len = api->get_entities(d, area, out, sizeof out);
+    OK(frame > pig && has(out, len, "minecraft:item_frame") && has(out, len, "minecraft:diamond"));
+    OK(api->remove_entity(frame) == 0);
+    n = text(in, 3, "id", "minecraft:player");
+    in[n++] = 0;
+    OK(api->spawn_entity(d, x, y, z, in, n) == CRIMSON_ERR_ARG);
+    return 0;
+#undef OK
+}
+
 static void selftest(const CrimsonHostApi* api, const CrimsonPlayerInfo* me, int fd) {
     int bad = 0, line = 0;
     char buf[256];
@@ -115,6 +239,10 @@ static void selftest(const CrimsonHostApi* api, const CrimsonPlayerInfo* me, int
     CHECK(api->set_section_biomes(d, cx, 17, cz, in, CRIMSON_SECTION_VOLUME) >= 0);
     CHECK(api->get_section_biomes(d, cx, 17, cz, in, CRIMSON_SECTION_VOLUME) == 0 && in[0] == desert && in[4095] == desert);
     CHECK(api->set_section_biomes(d, cx, 17, cz, out, CRIMSON_SECTION_VOLUME) >= 0);
+
+    CHECK((flags[api->block_state("chest", 5)] & CRIMSON_STATE_BLOCK_ENTITY) && !(flags[stone] & CRIMSON_STATE_BLOCK_ENTITY));
+    int at = nbt_selftest(api, d, bx + 4, 18 * 16 + 4, bz + 4);
+    if (at) { bad++; snprintf(buf, sizeof buf, "selftest failed at line %d (nbt)", at); say(api, fd, buf); }
 
     CrimsonPlayerInfo other;
     CHECK(api->get_player(-1, &other) == CRIMSON_ERR_ARG && api->get_player(1 << 20, &other) == CRIMSON_ERR_ARG);

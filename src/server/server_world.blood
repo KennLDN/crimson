@@ -2648,13 +2648,13 @@ fn tick_hoppers(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, s
     let bthr = crimson.proto.COMPRESSION_THRESHOLD
     for ki in 0..s.hopper_keys.len() {
         let pk = s.hopper_keys[ki]
-        let cd = if s.hopper_cd.get_view(pk) is .Some(v) { v.to_owned() } else { 0 }
+        let cd = s.hopper_cd.get(pk) ?? 0
         if cd > 0 {
             let _ = s.hopper_cd.remove(pk)
             s.hopper_cd.insert(pk, cd - 1)
             continue
         }
-        let dim = if s.hopper_dims.get_view(pk) is .Some(d) { d.to_owned() } else { crimson.sim.DIM_OVERWORLD }
+        let dim = s.hopper_dims.get(pk) ?? crimson.sim.DIM_OVERWORLD
         let hx = hopper_unpack_x(pk)
         let hy = hopper_unpack_y(pk)
         let hz = hopper_unpack_z(pk)

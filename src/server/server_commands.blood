@@ -2840,7 +2840,7 @@ fn handle_command(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, raw_cmd:
             let (lo_r, hi_r, ok_r) = crimson.cmd_engine.parse_int_range_bounds(parts[2])
             if ok_r {
                 let seq_nm = if parts.len() >= 4 { parts[3].clone() } else { "__default__" }
-                let prev_sd = if s.random_seqs.get_view(seq_nm.clone()) is .Some(pv_r) { pv_r.to_owned() } else { s.world_seed ^ next_rand(mut s) }
+                let prev_sd = if s.random_seqs.get_view(seq_nm.clone()) is .Some(pv_r) { pv_r } else { s.world_seed ^ next_rand(mut s) }
                 let (picked_r, next_sd) = crimson.cmd_engine.draw_random_seq(prev_sd, lo_r, hi_r)
                 if parts.len() >= 4 { s.random_seqs.insert(seq_nm, next_sd) }
                 s.last_cmd_result = picked_r

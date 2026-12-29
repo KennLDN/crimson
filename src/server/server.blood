@@ -1750,7 +1750,7 @@ fn run_tick(
     if s.plugins.plugins.len() > 0u64 {
         let _ = fire_plugin_event(mut s, mut poll, PL_EVT_TICK, -1, 0, s.online_play.to_i32(), s.cfg.max_players, 0, s.tick_count.to_i32(), "", "")
     }
-    if s.plugins.world.edits.len() > 0u64 {
+    if s.plugins.world.edits.len() > 0u64 || s.plugins.world.out.len() > 0u64 || s.plugins.world.keys_changed {
         flush_plugin_edits(mut s, mut poll)
     }
     let tp_ent0 = std.sys.Clock.now()
@@ -2660,7 +2660,7 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
     for i in 0..saved_chests.len() {
         let sc = saved_chests[i]
         s.chest_keys.push(sc.pos_key)
-        s.chests.insert(sc.pos_key, move sc.slots)
+        s.chests.insert(sc.pos_key, sc.slots.clone())
     }
     for i in 0..saved_furnaces.len() {
         let sf = saved_furnaces[i]
@@ -2674,12 +2674,12 @@ pub fn serve(move cfg: crimson.config.ServerConfig, sig_w_opt: Option<std.sys.Si
         let sh = saved_hoppers[i]
         s.hopper_keys.push(sh.pos_key)
         s.hopper_dims.insert(sh.pos_key, sh.dim)
-        s.hoppers.insert(sh.pos_key, move sh.slots)
+        s.hoppers.insert(sh.pos_key, sh.slots.clone())
     }
     for i in 0..saved_dispensers.len() {
         let sd = saved_dispensers[i]
         s.dispenser_keys.push(sd.pos_key)
-        s.dispensers.insert(sd.pos_key, move sd.slots)
+        s.dispensers.insert(sd.pos_key, sd.slots.clone())
     }
 
     let scx = crimson.chunk.floor_div(s.spawn_x, 16)

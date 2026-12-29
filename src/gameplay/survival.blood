@@ -1541,7 +1541,7 @@ pub fn SurvivalTables.block_drop(t: SurvivalTables, state: u16) -> i32 {
 pub fn SurvivalTables.smelt_output(t: SurvivalTables, item_id: i32) -> i32 {
     let res = 0
     if t.smelting.get_view(item_id) is .Some(v) {
-        res = v.to_owned()
+        res = v
     }
     res
 }

@@ -1,0 +1,856 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Kenn
+// Block entities and entities as NBT for the plugin ABI, in the layout vanilla uses in its world files.
+namespace crimson.server
+
+const PN_MAX_DEPTH: i32 = 64
+/// Mobs, items and vehicles a plugin may bring the world to.
+const PN_MAX_ENTITIES: u64 = 8192u64
+
+const PN_BE_NAMES: [str; 49] = [
+    "furnace", "chest", "trapped_chest", "ender_chest", "jukebox", "dispenser", "dropper", "sign", "hanging_sign",
+    "mob_spawner", "creaking_heart", "piston", "brewing_stand", "enchanting_table", "end_portal", "beacon", "skull",
+    "daylight_detector", "hopper", "comparator", "banner", "structure_block", "end_gateway", "command_block",
+    "shulker_box", "conduit", "barrel", "smoker", "blast_furnace", "lectern", "bell", "jigsaw", "campfire", "beehive",
+    "sculk_sensor", "calibrated_sculk_sensor", "sculk_catalyst", "sculk_shrieker", "chiseled_bookshelf", "shelf",
+    "brushable_block", "decorated_pot", "crafter", "trial_spawner", "vault", "test_block", "test_instance_block",
+    "copper_golem_statue", "potent_sulfur",
+]
+
+const PN_PROFESSIONS: [str; 15] = [
+    "none", "armorer", "butcher", "cartographer", "cleric", "farmer", "fisherman", "fletcher", "leatherworker",
+    "librarian", "mason", "nitwit", "shepherd", "toolsmith", "weaponsmith",
+]
+
+// ---- Checks ----
+
+/// True when `data` is exactly one NBT compound without excessive nesting.
+fn pn_valid(data: [u8]) -> bool {
+    try {
+        let r = crimson.proto.Reader.new()
+        if !crimson.nbt.read_root_compound(data, mut r)? { return false }
+        pn_walk(data, mut r, crimson.nbt.TAG_COMPOUND, 0)?
+        r.pos == data.len()
+    } catch { _ => false }
+}
+
+fn pn_walk(data: [u8], mut r: crimson.proto.Reader, tag: u8, depth: i32) fails { crimson.proto.DecodeErr } {
+    if depth > PN_MAX_DEPTH { fail .TooBig }
+    if tag == crimson.nbt.TAG_LIST {
+        let (elem, n) = crimson.nbt.read_list_header(data, mut r)?
+        if n <= 0 { return }
+        if elem == crimson.nbt.TAG_END || n.to_u64() > data.len() - r.pos { fail .Truncated }
+        for _ in 0u64..n.to_u64() { pn_walk(data, mut r, elem, depth + 1)? }
+        return
+    }
+    if tag != crimson.nbt.TAG_COMPOUND {
+        crimson.nbt.skip_payload(data, mut r, tag)?
+        return
+    }
+    loop {
+        let (t, _) = crimson.nbt.read_entry_header(data, mut r)?
+        if t == crimson.nbt.TAG_END { return }
+        pn_walk(data, mut r, t, depth + 1)?
+    }
+}
+
+/// Reads any number tag. Other tags are skipped and give `other`.
+fn pn_num(data: [u8], mut r: crimson.proto.Reader, tag: u8, other: f64) -> f64 fails { crimson.proto.DecodeErr } {
+    if tag == crimson.nbt.TAG_BYTE { return crimson.proto.read_u8(data, mut r)?.to_i8().to_f64() }
+    if tag == crimson.nbt.TAG_SHORT { return crimson.proto.read_i16_be(data, mut r)?.to_f64() }
+    if tag == crimson.nbt.TAG_INT { return crimson.proto.read_i32_be(data, mut r)?.to_f64() }
+    if tag == crimson.nbt.TAG_LONG { return crimson.proto.read_i64_be(data, mut r)?.to_f64() }
+    if tag == crimson.nbt.TAG_FLOAT { return crimson.proto.read_f32_be(data, mut r)?.to_f64() }
+    if tag == crimson.nbt.TAG_DOUBLE { return crimson.proto.read_f64_be(data, mut r)? }
+    crimson.nbt.skip_payload(data, mut r, tag)?
+    other
+}
+
+fn pn_int(data: [u8], mut r: crimson.proto.Reader, tag: u8, lo: i32, hi: i32) -> i32 fails { crimson.proto.DecodeErr } {
+    let v = pn_num(data, mut r, tag, 0.0)?
+    if !(v > lo.to_f64()) { return lo }
+    if v >= hi.to_f64() { hi } else { v.to_i32() }
+}
+
+fn pn_real(v: f64) -> f64 { if v > -3.0e7 && v < 3.0e7 { v } else { 0.0 } }
+
+fn pn_str(data: [u8], mut r: crimson.proto.Reader, tag: u8) -> str fails { crimson.proto.DecodeErr } {
+    if tag == crimson.nbt.TAG_STRING { return crimson.nbt.read_nbt_str(data, mut r)? }
+    crimson.nbt.skip_payload(data, mut r, tag)?
+    ""
+}
+
+/// The plain text of a text component: a string, or a compound with "text" and "extra".
+fn pn_text(data: [u8], mut r: crimson.proto.Reader, tag: u8) -> str fails { crimson.proto.DecodeErr } {
+    if tag == crimson.nbt.TAG_STRING { return crimson.nbt.read_nbt_str(data, mut r)? }
+    let out = ""
+    if tag == crimson.nbt.TAG_LIST {
+        let (elem, n) = crimson.nbt.read_list_header(data, mut r)?
+        for _ in 0..n { out.push(pn_text(data, mut r, elem)?) }
+        return out
+    }
+    if tag != crimson.nbt.TAG_COMPOUND {
+        crimson.nbt.skip_payload(data, mut r, tag)?
+        return out
+    }
+    let tail = ""
+    loop {
+        let (t, name) = crimson.nbt.read_entry_header(data, mut r)?
+        if t == crimson.nbt.TAG_END { break }
+        // A list of mixed components wraps each plain string as {"": "text"}.
+        if name == "text" || name == "" { out.push(pn_text(data, mut r, t)?) }
+        else if name == "extra" { tail = pn_text(data, mut r, t)? }
+        else { crimson.nbt.skip_payload(data, mut r, t)? }
+    }
+    out.push(tail)
+    out
+}
+
+// ---- Items ----
+
+/// Writes an item's fields without the closing tag. What a shulker box or bundle holds is written out
+/// in full, because the ids that point into this server's item pool mean nothing elsewhere.
+fn pn_put_item(s: Server, mut b: std.bytes.Bytes, st: crimson.survival.ItemStack, depth: i32) {
+    crimson.nbt.put_string(mut b, "id", s.anvil_lut.item_name(st.item_id))
+    crimson.nbt.put_int(mut b, "count", st.count.to_i32())
+    let flat = st
+    flat.nested_id = 0u32
+    let comps = std.bytes.Bytes.new()
+    crimson.persist.write_item_components_nbt(mut comps, flat)
+    let kids = crimson.packets.PacketTx.get_nested_clone(s.tx, st.nested_id)
+    let bundle = crimson.packets.PacketTx.is_nested_bundle(s.tx, st.nested_id)
+    let full: i32 = 0
+    for i in 0u64..kids.len() { if !kids[i].is_empty() { full += 1 } }
+    if full == 0 || depth >= 4 {
+        b.push_bytes(comps.view_of())
+        return
+    }
+    if comps.len() == 0u64 { crimson.nbt.begin_compound(mut b, "components") }
+    else { b.push_bytes(comps.view_of()[0u64..comps.len() - 1u64]) }
+    crimson.nbt.begin_list(mut b, if bundle { "minecraft:bundle_contents" } else { "minecraft:container" }, crimson.nbt.TAG_COMPOUND, full)
+    for i in 0u64..kids.len() {
+        if kids[i].is_empty() { continue }
+        if bundle {
+            pn_put_item(s, mut b, kids[i], depth + 1)
+        } else {
+            crimson.nbt.put_int(mut b, "slot", i.to_i32())
+            crimson.nbt.begin_compound(mut b, "item")
+            pn_put_item(s, mut b, kids[i], depth + 1)
+            crimson.nbt.end_compound(mut b)
+        }
+        crimson.nbt.end_compound(mut b)
+    }
+    crimson.nbt.end_compound(mut b)
+}
+
+fn pn_put_items(s: Server, mut b: std.bytes.Bytes, slots: Vec<crimson.survival.ItemStack>) {
+    let full: i32 = 0
+    for i in 0u64..slots.len() { if !slots[i].is_empty() { full += 1 } }
+    crimson.nbt.begin_list(mut b, "Items", crimson.nbt.TAG_COMPOUND, full)
+    for i in 0u64..slots.len() {
+        if slots[i].is_empty() { continue }
+        crimson.nbt.put_byte(mut b, "Slot", i.to_i8())
+        pn_put_item(s, mut b, slots[i], 0)
+        crimson.nbt.end_compound(mut b)
+    }
+}
+
+/// Reads one item compound: the slot it names (or -1) and the item, which is empty when this server does not know it.
+fn pn_get_item(mut s: Server, data: [u8], mut r: crimson.proto.Reader) -> (i32, crimson.survival.ItemStack) fails { crimson.proto.DecodeErr } {
+    let slot: i32 = -1
+    let id: i32 = 0
+    let count: i32 = 1
+    let st = crimson.survival.ItemStack.empty()
+    loop {
+        let (t, name) = crimson.nbt.read_entry_header(data, mut r)?
+        if t == crimson.nbt.TAG_END { break }
+        if name == "Slot" || name == "slot" { slot = pn_int(data, mut r, t, -1, 255)? }
+        else if name == "id" { id = s.anvil_lut.item_id(pn_str(data, mut r, t)?) }
+        else if name == "count" || name == "Count" { count = pn_int(data, mut r, t, 0, 99)? }
+        else if name == "components" && t == crimson.nbt.TAG_COMPOUND {
+            let from = r.pos
+            crimson.persist.read_item_components_nbt(data, mut r, mut st)?
+            st.nested_id = 0u32
+            let q = crimson.proto.Reader.new()
+            q.pos = from
+            pn_get_contents(mut s, data, mut q, mut st)?
+        }
+        else { crimson.nbt.skip_payload(data, mut r, t)? }
+    }
+    if id <= 0 || count <= 0 { return (slot, crimson.survival.ItemStack.empty()) }
+    st.item_id = id
+    st.count = count.to_u8()
+    if id == s.anvil_lut.item_id("minecraft:enchanted_book") { st.is_stored_ench = true }
+    (slot, st)
+}
+
+/// Finds "container" and "bundle_contents" among an item's components.
+fn pn_get_contents(mut s: Server, data: [u8], mut r: crimson.proto.Reader, mut st: crimson.survival.ItemStack) fails { crimson.proto.DecodeErr } {
+    loop {
+        let (t, name) = crimson.nbt.read_entry_header(data, mut r)?
+        if t == crimson.nbt.TAG_END { return }
+        let bundle = name == "minecraft:bundle_contents"
+        if t != crimson.nbt.TAG_LIST || (!bundle && name != "minecraft:container") {
+            crimson.nbt.skip_payload(data, mut r, t)?
+            continue
+        }
+        let (elem, n) = crimson.nbt.read_list_header(data, mut r)?
+        let items: Vec<crimson.survival.ItemStack> = []
+        if !bundle { for _ in 0u64..27u64 { items.push(crimson.survival.ItemStack.empty()) } }
+        let any = false
+        for _ in 0..n {
+            if elem != crimson.nbt.TAG_COMPOUND { crimson.nbt.skip_payload(data, mut r, elem)?; continue }
+            if bundle {
+                let (_, it) = pn_get_item(mut s, data, mut r)?
+                if !it.is_empty() && items.len() < 64u64 { items.push(it); any = true }
+                continue
+            }
+            let slot: i32 = -1
+            let it = crimson.survival.ItemStack.empty()
+            loop {
+                let (t2, n2) = crimson.nbt.read_entry_header(data, mut r)?
+                if t2 == crimson.nbt.TAG_END { break }
+                if n2 == "slot" { slot = pn_int(data, mut r, t2, -1, 255)? }
+                else if n2 == "item" && t2 == crimson.nbt.TAG_COMPOUND { it = pn_get_item(mut s, data, mut r)?.1 }
+                else { crimson.nbt.skip_payload(data, mut r, t2)? }
+            }
+            if slot >= 0 && slot < 27 && !it.is_empty() {
+                items[slot.to_u64()] = it
+                crimson.survival.ItemStack.cont_set_slot(mut st, slot.to_u8(), it.item_id.to_i16(), it.count)
+                any = true
+            }
+        }
+        if !any { continue }
+        if bundle {
+            st.bundle_item_id = items[0u64].item_id.to_i16()
+            st.bundle_item_cnt = items[0u64].count
+            st.bundle_extra_len = 0u8
+        }
+        st.nested_id = crimson.packets.PacketTx.alloc_nested(mut s.tx, move items, bundle)
+    }
+}
+
+/// Reads an "Items" list into `n` slots.
+fn pn_get_items(mut s: Server, data: [u8], mut r: crimson.proto.Reader, n: u64) -> Vec<crimson.survival.ItemStack> fails { crimson.proto.DecodeErr } {
+    let out: Vec<crimson.survival.ItemStack> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(crimson.survival.ItemStack.empty()) }
+    let (elem, len) = crimson.nbt.read_list_header(data, mut r)?
+    for i in 0..len {
+        if elem != crimson.nbt.TAG_COMPOUND { crimson.nbt.skip_payload(data, mut r, elem)?; continue }
+        let (slot, it) = pn_get_item(mut s, data, mut r)?
+        let at = if slot < 0 { i } else { slot }
+        if at.to_u64() < n { out[at.to_u64()] = it }
+    }
+    out
+}
+
+fn pn_brew_stack(st: crimson.survival.ItemStack) -> crimson_entities.recipes_be.Stack {
+    if st.is_empty() { return crimson_entities.recipes_be.stack_empty() }
+    if st.potion_id >= 0i16 { return crimson_entities.recipes_be.stack_potion(st.item_id.to_u16(), st.count, st.potion_id.to_u16()) }
+    crimson_entities.recipes_be.stack_of(st.item_id.to_u16(), st.count)
+}
+
+fn pn_stack_of_brew(b: crimson_entities.recipes_be.Stack) -> crimson.survival.ItemStack {
+    if crimson_entities.recipes_be.stack_is_empty(b) { return crimson.survival.ItemStack.empty() }
+    let st = crimson.survival.ItemStack.of(b.item_id.to_i32(), b.count)
+    if b.potion_id != 65535u16 { st.potion_id = b.potion_id.to_i16() }
+    st
+}
+
+fn pn_ids_as_items(ids: Vec<i32>) -> Vec<crimson.survival.ItemStack> {
+    let out: Vec<crimson.survival.ItemStack> = []
+    for i in 0u64..ids.len() { out.push(if ids[i] > 0 { crimson.survival.ItemStack.of(ids[i], 1u8) } else { crimson.survival.ItemStack.empty() }) }
+    out
+}
+
+// ---- Block entities ----
+
+fn pn_put_sign_side(mut b: std.bytes.Bytes, name: str, lines: Vec<str>, color: str, glow: bool) {
+    crimson.nbt.begin_compound(mut b, name)
+    crimson.nbt.begin_list(mut b, "messages", crimson.nbt.TAG_STRING, 4)
+    for i in 0u64..4u64 { crimson.nbt.push_nbt_str(mut b, if i < lines.len() { lines[i].clone() } else { "" }) }
+    crimson.nbt.put_string(mut b, "color", color)
+    crimson.nbt.put_byte(mut b, "has_glowing_text", if glow { 1i8 } else { 0i8 })
+    crimson.nbt.end_compound(mut b)
+}
+
+/// What the server stores for a block, as NBT. Empty when it stores nothing.
+fn pn_block_entity(s: Server, dim: i32, x: i32, y: i32, z: i32, st: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let bt = crimson.chunk.block_entity_type_for_state(st)
+    if bt < 0 || bt >= 49 { return b }
+    let pk = crimson.proto.pack_dim_block_pos(dim, x, y, z)
+    let none = false
+    crimson.nbt.begin_root(mut b, "")
+    crimson.nbt.put_string(mut b, "id", "minecraft:${PN_BE_NAMES[bt.to_u64()]}")
+    if bt == 1 || bt == 2 || bt == 24 || bt == 26 {
+        if s.chest_loot_tables.get_view(pk) is .Some(lt) { crimson.nbt.put_string(mut b, "LootTable", lt) }
+        else if s.chests.get_view(pk) is .Some(slots) { pn_put_items(s, mut b, slots) }
+        // A generated chest nobody opened yet. Naming its table keeps the loot it would have had.
+        else if crimson.survival.is_chest_block(st) && s.player_placed_chests.get_view(pk) is .None {
+            crimson.nbt.put_string(mut b, "LootTable", pick_structure_chest_table(dim, y, pk))
+        } else { none = true }
+    } else if bt == 0 || bt == 27 || bt == 28 {
+        if s.furnaces.get_view(pk) is .Some(f) {
+            crimson.nbt.put_short(mut b, "lit_time_remaining", f.burn_time)
+            crimson.nbt.put_short(mut b, "lit_total_time", f.burn_total)
+            crimson.nbt.put_short(mut b, "cooking_time_spent", f.cook_time)
+            pn_put_items(s, mut b, [f.input, f.fuel, f.output])
+        } else { none = true }
+    } else if bt == 18 {
+        if s.hoppers.get_view(pk) is .Some(slots) {
+            crimson.nbt.put_int(mut b, "TransferCooldown", s.hopper_cd.get(pk) ?? 0)
+            pn_put_items(s, mut b, slots)
+        } else { none = true }
+    } else if bt == 5 || bt == 6 || bt == 42 {
+        let off = s.crafter_disabled.get(pk) ?? 0u16
+        if s.dispensers.get_view(pk) is .Some(slots) { pn_put_items(s, mut b, slots) } else if off == 0u16 { none = true }
+        if off != 0u16 {
+            let list: Vec<i32> = []
+            for i in 0i32..9 { if ((off >> i.to_u16()) & 1u16) != 0u16 { list.push(i) } }
+            crimson.nbt.put_int_array(mut b, "disabled_slots", list.view_of())
+        }
+    } else if bt == 12 {
+        if s.brewing_stands.get_view(pk) is .Some(be) {
+            let slots: Vec<crimson.survival.ItemStack> = []
+            for i in 0u64..be.slots.len() { slots.push(pn_stack_of_brew(be.slots[i])) }
+            crimson.nbt.put_short(mut b, "BrewTime", be.brew_time.to_i16())
+            crimson.nbt.put_byte(mut b, "Fuel", be.fuel.to_i8())
+            pn_put_items(s, mut b, slots)
+        } else { none = true }
+    } else if bt == 38 {
+        if s.bookshelves.get_view(pk) is .Some(slots) {
+            pn_put_items(s, mut b, slots)
+        } else { none = true }
+    } else if bt == 41 {
+        if s.decorated_pots.get_view(pk) is .Some(it) {
+            crimson.nbt.begin_compound(mut b, "item")
+            pn_put_item(s, mut b, it, 0)
+            crimson.nbt.end_compound(mut b)
+        } else { none = true }
+    } else if bt == 7 || bt == 8 {
+        if s.signs.get_view(pk) is .Some(sg) {
+            pn_put_sign_side(mut b, "front_text", sg.front, sg.front_color, sg.front_glow)
+            pn_put_sign_side(mut b, "back_text", sg.back, sg.back_color, sg.back_glow)
+            crimson.nbt.put_byte(mut b, "is_waxed", if sg.waxed { 1i8 } else { 0i8 })
+        } else { none = true }
+    } else if bt == 15 {
+        if s.beacons.get_view(pk) is .Some(bc) {
+            crimson.nbt.put_int(mut b, "Primary", bc.primary_eff)
+            crimson.nbt.put_int(mut b, "Secondary", bc.secondary_eff)
+        } else { none = true }
+    } else if bt == 32 {
+        if s.campfires.get_view(pk) is .Some(cf) {
+            crimson.nbt.put_int_array(mut b, "CookingTimes", cf.cook_ticks.view_of())
+            pn_put_items(s, mut b, pn_ids_as_items(cf.raw_items))
+        } else { none = true }
+    } else if bt == 4 {
+        let rec = s.jukeboxes.get(pk) ?? 0
+        if rec > 0 {
+            crimson.nbt.begin_compound(mut b, "RecordItem")
+            pn_put_item(s, mut b, crimson.survival.ItemStack.of(rec, 1u8), 0)
+            crimson.nbt.end_compound(mut b)
+        } else { none = true }
+    } else if bt == 29 {
+        let page = s.lectern_pages.get(pk) ?? -1
+        if page >= 0 { crimson.nbt.put_int(mut b, "Page", page) } else { none = true }
+    } else if bt == 23 {
+        if s.cmd_blocks.get_view(pk) is .Some(cmd) { crimson.nbt.put_string(mut b, "Command", cmd) } else { none = true }
+    } else { none = true }
+    crimson.nbt.end_compound(mut b)
+    if none { std.bytes.Bytes.new() } else { move b }
+}
+
+fn pn_effect(data: [u8], mut r: crimson.proto.Reader, tag: u8) -> i32 fails { crimson.proto.DecodeErr } {
+    if tag == crimson.nbt.TAG_STRING { return mob_effect_id_from_name(crimson.nbt.read_nbt_str(data, mut r)?) }
+    pn_int(data, mut r, tag, -1, 255)?
+}
+
+/// Reads "front_text" or "back_text".
+fn pn_get_sign_side(data: [u8], mut r: crimson.proto.Reader, mut lines: Vec<str>, mut color: str, mut glow: bool) fails { crimson.proto.DecodeErr } {
+    loop {
+        let (t, name) = crimson.nbt.read_entry_header(data, mut r)?
+        if t == crimson.nbt.TAG_END { return }
+        if name == "messages" && t == crimson.nbt.TAG_LIST {
+            let (elem, n) = crimson.nbt.read_list_header(data, mut r)?
+            for i in 0..n {
+                let line = pn_text(data, mut r, elem)?
+                if i < 4 { lines[i.to_u64()] = line }
+            }
+        }
+        else if name == "color" { color = pn_str(data, mut r, t)? }
+        else if name == "has_glowing_text" { glow = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else { crimson.nbt.skip_payload(data, mut r, t)? }
+    }
+}
+
+/// Replaces what the server stores for the block at a position.
+fn pn_set_block_entity(mut s: Server, dim: i32, x: i32, y: i32, z: i32, data: [u8]) -> i32 {
+    if plugin_section_index(dim, y >> 4) < 0 { return PL_ERR_ARG }
+    let ready = plugin_chunk_status(s, dim, x >> 4, z >> 4)
+    if ready != PL_CHUNK_READY { return ready }
+    let bt = crimson.chunk.block_entity_type_for_state(world_get_block_dim(s, dim, x, y, z))
+    if bt < 0 || (data.len() > 0u64 && !pn_valid(data)) { return PL_ERR_ARG }
+    if data.len() == 0u64 {
+        plugin_forget_block_entity(mut s, dim, x, y, z)
+        // Without this the next player to open it would find loot.
+        s.player_placed_chests.insert(crimson.proto.pack_dim_block_pos(dim, x, y, z), true)
+    } else {
+        let done = try { pn_apply_block_entity(mut s, dim, x, y, z, bt, data)?; true } catch { _ => false }
+        if !done { return PL_ERR_ARG }
+    }
+    let key = crimson.chunk.chunk_key(x >> 4, z >> 4)
+    if plugin_chunk_take(mut s, dim, key) is .Some(ch) {
+        let fresh = !ch.disk_dirty
+        ch.disk_dirty = true
+        plugin_chunk_put(mut s, dim, key, move ch)
+        if fresh { plugin_mark_saved_dirty(mut s, dim, key) }
+    }
+    0
+}
+
+fn pn_apply_block_entity(mut s: Server, dim: i32, x: i32, y: i32, z: i32, bt: i32, data: [u8]) fails { crimson.proto.DecodeErr } {
+    let st = world_get_block_dim(s, dim, x, y, z)
+    let pk = crimson.proto.pack_dim_block_pos(dim, x, y, z)
+    let n_slots: u64 = match bt {
+        18 => 5u64
+        5 | 6 | 42 => 9u64
+        0 | 27 | 28 => 3u64
+        12 => 5u64
+        38 => 6u64
+        32 => 4u64
+        _ => 27u64
+    }
+    let items: Vec<crimson.survival.ItemStack> = []
+    let one = crimson.survival.ItemStack.empty()
+    let loot = ""
+    let cmd = ""
+    let burn: i32 = 0; let total: i32 = 0; let cook: i32 = 0
+    let brew: i32 = 0; let fuel: i32 = 0; let cool: i32 = 0; let page: i32 = -1
+    let first: i32 = -1; let second: i32 = -1
+    let off: u16 = 0u16
+    let times: Vec<i32> = [0, 0, 0, 0]
+    let front: Vec<str> = ["", "", "", ""]; let back: Vec<str> = ["", "", "", ""]
+    let fcol = "black"; let bcol = "black"
+    let fglow = false; let bglow = false; let waxed = false
+
+    let r = crimson.proto.Reader.new()
+    let _ = crimson.nbt.read_root_compound(data, mut r)?
+    loop {
+        let (t, name) = crimson.nbt.read_entry_header(data, mut r)?
+        if t == crimson.nbt.TAG_END { break }
+        if name == "Items" && t == crimson.nbt.TAG_LIST { items = pn_get_items(mut s, data, mut r, n_slots)? }
+        else if (name == "item" || name == "RecordItem") && t == crimson.nbt.TAG_COMPOUND { one = pn_get_item(mut s, data, mut r)?.1 }
+        else if name == "LootTable" { loot = strip_mc_prefix(pn_str(data, mut r, t)?) }
+        else if name == "Command" { cmd = pn_str(data, mut r, t)? }
+        else if name == "lit_time_remaining" || name == "BurnTime" { burn = pn_int(data, mut r, t, 0, 32767)? }
+        else if name == "lit_total_time" { total = pn_int(data, mut r, t, 0, 32767)? }
+        else if name == "cooking_time_spent" || name == "CookTime" { cook = pn_int(data, mut r, t, 0, 32767)? }
+        else if name == "BrewTime" { brew = pn_int(data, mut r, t, 0, 400)? }
+        else if name == "Fuel" { fuel = pn_int(data, mut r, t, 0, 20)? }
+        else if name == "TransferCooldown" { cool = pn_int(data, mut r, t, 0, 8)? }
+        else if name == "Page" { page = pn_int(data, mut r, t, 0, 100)? }
+        else if name == "Primary" || name == "primary_effect" { first = pn_effect(data, mut r, t)? }
+        else if name == "Secondary" || name == "secondary_effect" { second = pn_effect(data, mut r, t)? }
+        else if name == "is_waxed" { waxed = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "front_text" && t == crimson.nbt.TAG_COMPOUND { pn_get_sign_side(data, mut r, mut front, mut fcol, mut fglow)? }
+        else if name == "back_text" && t == crimson.nbt.TAG_COMPOUND { pn_get_sign_side(data, mut r, mut back, mut bcol, mut bglow)? }
+        else if (name == "disabled_slots" || name == "CookingTimes") && t == crimson.nbt.TAG_INT_ARRAY {
+            let n = crimson.proto.read_i32_be(data, mut r)?
+            for i in 0..n {
+                let v = crimson.proto.read_i32_be(data, mut r)?
+                if name == "disabled_slots" { if v >= 0 && v < 9 { off = off | (1u16 << v.to_u16()) } }
+                else if i < 4 { times[i.to_u64()] = if v < 0 { 0 } else { v } }
+            }
+        }
+        else { crimson.nbt.skip_payload(data, mut r, t)? }
+    }
+
+    plugin_forget_block_entity(mut s, dim, x, y, z)
+    while items.len() < n_slots { items.push(crimson.survival.ItemStack.empty()) }
+    if bt == 1 || bt == 2 || bt == 24 || bt == 26 {
+        if loot.len() > 0u64 { s.chest_loot_tables.insert(pk, loot) } else {
+            s.player_placed_chests.insert(pk, true)
+            s.chests.insert(pk, move items)
+            s.chest_keys.push(pk)
+        }
+    } else if bt == 0 || bt == 27 || bt == 28 {
+        s.furnaces.insert(pk, FurnaceState {
+            input: items[0u64], fuel: items[1u64], output: items[2u64],
+            burn_time: burn.to_i16(), burn_total: (if total > burn { total } else { burn }).to_i16(), cook_time: cook.to_i16(),
+            kind: furnace_kind_for_state(st),
+        })
+        s.furnace_keys.push(pk)
+    } else if bt == 18 {
+        s.hoppers.insert(pk, move items)
+        s.hopper_keys.push(pk)
+        s.hopper_dims.insert(pk, dim)
+        if cool > 0 { s.hopper_cd.insert(pk, cool) }
+    } else if bt == 5 || bt == 6 || bt == 42 {
+        s.dispensers.insert(pk, move items)
+        s.dispenser_keys.push(pk)
+        if off != 0u16 { s.crafter_disabled.insert(pk, off) }
+    } else if bt == 12 {
+        let be = crimson_entities.recipes_be.brewing_new()
+        for i in 0u64..5u64 { be.slots[i] = pn_brew_stack(items[i]) }
+        be.brew_time = brew
+        be.fuel = fuel
+        if brew > 0 { be.ingredient_item = be.slots[3u64].item_id }
+        s.brewing_stands.insert(pk, move be)
+        s.brewing_keys.push(pk)
+    } else if bt == 38 {
+        s.bookshelves.insert(pk, move items)
+    } else if bt == 41 {
+        if !one.is_empty() { s.decorated_pots.insert(pk, one) }
+    } else if bt == 7 || bt == 8 {
+        crimson.packets.write_sign_block_entity_data_full(mut s.plugins.world.out_buf, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, x, y, z, bt, front, back, waxed, fcol, fglow, bcol, bglow)
+        plugin_queue_packets(mut s, dim)
+        s.signs.insert(pk, SignData {
+            front: move front, back: move back, be_kind: bt, waxed: waxed,
+            front_color: move fcol, front_glow: fglow, back_color: move bcol, back_glow: bglow,
+        })
+        s.sign_keys.push(pk)
+    } else if bt == 15 {
+        s.beacons.insert(pk, BeaconData { dim: dim, primary_eff: first, secondary_eff: second })
+        s.beacon_keys.push(pk)
+    } else if bt == 32 {
+        let raw: Vec<i32> = []
+        let cooked: Vec<i32> = []
+        for i in 0u64..4u64 {
+            let out = if items[i].is_empty() { 0 } else { campfire_cooked_item(items[i].item_id) }
+            raw.push(if out > 0 { items[i].item_id } else { 0 })
+            cooked.push(if out > 0 { out } else { 0 })
+        }
+        s.campfires.insert(pk, CampfireData { dim: dim, raw_items: move raw, out_items: move cooked, cook_ticks: move times })
+        s.campfire_keys.push(pk)
+    } else if bt == 4 {
+        if !one.is_empty() { s.jukeboxes.insert(pk, one.item_id) }
+    } else if bt == 29 {
+        if page >= 0 { s.lectern_pages.insert(pk, page) }
+    } else if bt == 23 {
+        if cmd.len() > 0u64 {
+            s.cmd_blocks.insert(pk, cmd)
+        }
+    }
+    s.plugins.world.keys_changed = true
+}
+
+/// Every stored block entity of a section: u16 cell index, u32 length, NBT (numbers little endian).
+fn pn_section_block_entities(s: Server, dim: i32, cx: i32, sy: i32, cz: i32, mut out: std.bytes.Bytes) -> i32 {
+    let si = plugin_section_index(dim, sy)
+    if si < 0 { return PL_ERR_ARG }
+    let ready = plugin_chunk_status(s, dim, cx, cz)
+    if ready != PL_CHUNK_READY { return ready }
+    let .Some(ch) = plugin_chunk_view(s, dim, crimson.chunk.chunk_key(cx, cz)) else { return PL_ERR_NOT_LOADED }
+    if si.to_u64() >= ch.sections.len() { return PL_ERR_ARG }
+    let sec = ch.sections[si.to_u64()]
+    if sec.uniform >= 0 && crimson.chunk.block_entity_type_for_state(sec.uniform.to_u16()) < 0 { return 0 }
+    for i in 0u64..4096u64 {
+        let st = if sec.uniform >= 0 { sec.uniform.to_u16() } else { crimson.chunk.Section.get_idx(sec, i) }
+        if st < 122u16 || crimson.chunk.block_entity_type_for_state(st) < 0 { continue }
+        let b = pn_block_entity(s, dim, cx * 16 + (i & 15u64).to_i32(), sy * 16 + (i >> 8u64).to_i32(), cz * 16 + ((i >> 4u64) & 15u64).to_i32(), st)
+        if b.len() == 0u64 { continue }
+        out.push_byte((i & 255u64).to_u8())
+        out.push_byte((i >> 8u64).to_u8())
+        out.push_u32_le(b.len().to_u32())
+        out.push_bytes(b.view_of())
+    }
+    out.len().to_i32()
+}
+
+// ---- Entities ----
+
+fn pn_is_vehicle(name: str) -> bool { name.ends_with("minecart") || name.ends_with("_boat") || name.ends_with("_raft") }
+
+fn pn_is_frame(kind: i32) -> bool { kind == 76 || kind == 62 }
+
+fn pn_put_vec3(mut b: std.bytes.Bytes, name: str, x: f64, y: f64, z: f64) {
+    crimson.nbt.begin_list(mut b, name, crimson.nbt.TAG_DOUBLE, 3)
+    crimson.proto.push_f64_be(mut b, x)
+    crimson.proto.push_f64_be(mut b, y)
+    crimson.proto.push_f64_be(mut b, z)
+}
+
+fn pn_put_place(mut b: std.bytes.Bytes, id: str, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, yaw: f32, pitch: f32) {
+    crimson.nbt.begin_root(mut b, "")
+    crimson.nbt.put_string(mut b, "id", id)
+    pn_put_vec3(mut b, "Pos", x, y, z)
+    pn_put_vec3(mut b, "Motion", vx, vy, vz)
+    crimson.nbt.begin_list(mut b, "Rotation", crimson.nbt.TAG_FLOAT, 2)
+    crimson.proto.push_f32_be(mut b, yaw)
+    crimson.proto.push_f32_be(mut b, pitch)
+}
+
+fn pn_put_flag(mut b: std.bytes.Bytes, name: str, on: bool) { if on { crimson.nbt.put_byte(mut b, name, 1i8) } }
+
+fn pn_mob_nbt(s: Server, m: crimson.sim.MobEntity) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    pn_put_place(mut b, s.anvil_lut.entity_name(m.kind), m.x, m.y, m.z, m.vx, m.vy, m.vz, m.yaw, m.pitch)
+    crimson.nbt.put_float(mut b, "Health", m.health)
+    pn_put_flag(mut b, "NoAI", m.no_ai)
+    pn_put_flag(mut b, "powered", m.is_charged)
+    pn_put_flag(mut b, "Silent", s.mob_silent.get(m.eid) ?? false)
+    pn_put_flag(mut b, "Glowing", s.mob_glowing.get(m.eid) ?? false)
+    pn_put_flag(mut b, "NoGravity", s.mob_no_gravity.get(m.eid) ?? false)
+    pn_put_flag(mut b, "Invulnerable", s.mob_invuln.get(m.eid) ?? false)
+    pn_put_flag(mut b, "CustomNameVisible", s.mob_name_visible.get(m.eid) ?? false)
+    if s.mob_custom_names.get_view(m.eid) is .Some(cn) { crimson.nbt.put_string(mut b, "CustomName", cn) }
+    if m.is_baby {
+        crimson.nbt.put_int(mut b, "Age", -24000)
+        crimson.nbt.put_byte(mut b, "IsBaby", 1i8)
+    }
+    if m.kind == crimson.sim.ENTITY_SLIME || m.kind == crimson.sim.ENTITY_MAGMA_CUBE { crimson.nbt.put_int(mut b, "Size", m.size - 1) }
+    if m.kind == crimson.sim.ENTITY_SHEEP {
+        crimson.nbt.put_byte(mut b, "Color", (m.size & 15).to_i8())
+        pn_put_flag(mut b, "Sheared", (m.size & 16) != 0)
+    }
+    if m.kind == crimson.sim.ENTITY_VILLAGER {
+        let vp = s.villager_profs.get(m.eid) ?? 0
+        crimson.nbt.put_int(mut b, "Xp", m.villager_xp)
+        crimson.nbt.begin_compound(mut b, "VillagerData")
+        crimson.nbt.put_int(mut b, "level", m.villager_level)
+        crimson.nbt.put_string(mut b, "profession", "minecraft:${PN_PROFESSIONS[if vp > 0 && vp < 15 { vp.to_u64() } else { 0u64 }]}")
+        crimson.nbt.end_compound(mut b)
+    }
+    if pn_is_frame(m.kind) {
+        crimson.nbt.put_byte(mut b, "Facing", m.size.to_i8())
+        crimson.nbt.put_byte(mut b, "ItemRotation", (s.item_frame_rot.get(m.eid) ?? 0).to_i8())
+        if s.item_frame_items.get_view(m.eid) is .Some(it) {
+            if !it.is_empty() {
+                crimson.nbt.begin_compound(mut b, "Item")
+                pn_put_item(s, mut b, it, 0)
+                crimson.nbt.end_compound(mut b)
+            }
+        }
+    }
+    if s.mob_tags.get_view(m.eid) is .Some(tv) {
+        crimson.nbt.begin_list(mut b, "Tags", crimson.nbt.TAG_STRING, tv.len().to_i32())
+        for i in 0u64..tv.len() { crimson.nbt.push_nbt_str(mut b, tv[i].clone()) }
+    }
+    crimson.nbt.end_compound(mut b)
+    b
+}
+
+/// Entities whose position is in the box of blocks, players excepted: i32 id, u32 length, NBT.
+fn pn_entities(s: Server, dim: i32, q: [i32; 6], mut out: std.bytes.Bytes) {
+    let x0 = q[0].to_f64(); let y0 = q[1].to_f64(); let z0 = q[2].to_f64()
+    let x1 = q[3].to_f64() + 1.0; let y1 = q[4].to_f64() + 1.0; let z1 = q[5].to_f64() + 1.0
+    for i in 0u64..s.mobs.len() {
+        let m = s.mobs[i]
+        if m.dead || m.dim != dim || m.x < x0 || m.x >= x1 || m.y < y0 || m.y >= y1 || m.z < z0 || m.z >= z1 { continue }
+        pn_push_entity(mut out, m.eid, pn_mob_nbt(s, m))
+    }
+    for i in 0u64..s.vehicles.len() {
+        let v = s.vehicles[i]
+        if v.dead || v.dim != dim || v.x < x0 || v.x >= x1 || v.y < y0 || v.y >= y1 || v.z < z0 || v.z >= z1 { continue }
+        let b = std.bytes.Bytes.new()
+        pn_put_place(mut b, s.anvil_lut.entity_name(v.kind), v.x, v.y, v.z, v.vx, 0.0, v.vz, v.yaw, v.pitch)
+        crimson.nbt.end_compound(mut b)
+        pn_push_entity(mut out, v.eid, move b)
+    }
+    for i in 0u64..s.items.len() {
+        let it: view ItemEntity = s.items[i]
+        if it.dead || it.dim != dim || it.x < x0 || it.x >= x1 || it.y < y0 || it.y >= y1 || it.z < z0 || it.z >= z1 { continue }
+        let b = std.bytes.Bytes.new()
+        pn_put_place(mut b, "minecraft:item", it.x, it.y, it.z, it.vx, it.vy, it.vz, 0.0f32, 0.0f32)
+        crimson.nbt.put_short(mut b, "Age", it.age.to_i16())
+        crimson.nbt.put_short(mut b, "PickupDelay", it.pickup_delay.to_i16())
+        crimson.nbt.begin_compound(mut b, "Item")
+        pn_put_item(s, mut b, it.stack, 0)
+        crimson.nbt.end_compound(mut b)
+        crimson.nbt.end_compound(mut b)
+        pn_push_entity(mut out, it.eid, move b)
+    }
+}
+
+fn pn_push_entity(mut out: std.bytes.Bytes, eid: i32, move b: std.bytes.Bytes) {
+    out.push_u32_le(eid.to_u32())
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b.view_of())
+}
+
+/// Spawns the entity described by `data` at a position. Returns its id.
+fn pn_spawn_entity(mut s: Server, dim: i32, x: f64, y: f64, z: f64, data: [u8]) -> i32 {
+    if !is_plugin_dim(dim) || !(x > -3.0e7 && x < 3.0e7 && z > -3.0e7 && z < 3.0e7 && y > -2048.0 && y < 2048.0) { return PL_ERR_ARG }
+    if !pn_valid(data) { return PL_ERR_ARG }
+    if s.mobs.len() + s.items.len() + s.vehicles.len() >= PN_MAX_ENTITIES { return PL_ERR_BUSY }
+    try { pn_spawn(mut s, dim, x, y, z, data)? } catch { _ => PL_ERR_ARG }
+}
+
+fn pn_spawn(mut s: Server, dim: i32, x: f64, y: f64, z: f64, data: [u8]) -> i32 fails { crimson.proto.DecodeErr } {
+    let id = ""
+    let rot: [f64; 2] = [0.0; 2]
+    let mot: [f64; 3] = [0.0; 3]
+    let hp = -1.0
+    let no_ai = false; let charged = false; let silent = false; let glowing = false; let no_grav = false
+    let invuln = false; let name_vis = false; let baby = false
+    let custom = ""
+    let size: i32 = -1
+    let color: i32 = 0; let sheared = false
+    let xp: i32 = 0; let level: i32 = 1; let prof: i32 = 0
+    let facing: i32 = 3; let turned: i32 = 0
+    let age: i32 = 0; let delay: i32 = 10
+    let item = crimson.survival.ItemStack.empty()
+    let tags: Vec<str> = []
+
+    let r = crimson.proto.Reader.new()
+    let _ = crimson.nbt.read_root_compound(data, mut r)?
+    loop {
+        let (t, name) = crimson.nbt.read_entry_header(data, mut r)?
+        if t == crimson.nbt.TAG_END { break }
+        if name == "id" || name == "Id" { id = strip_mc_prefix(pn_str(data, mut r, t)?) }
+        else if (name == "Rotation" || name == "Motion") && t == crimson.nbt.TAG_LIST {
+            let (elem, n) = crimson.nbt.read_list_header(data, mut r)?
+            for i in 0..n {
+                let v = pn_num(data, mut r, elem, 0.0)?
+                if name == "Rotation" { if i < 2 { rot[i.to_u64()] = pn_real(v) } } else if i < 3 { mot[i.to_u64()] = if v > -10.0 && v < 10.0 { v } else { 0.0 } }
+            }
+        }
+        else if name == "Health" { hp = pn_num(data, mut r, t, -1.0)? }
+        else if name == "NoAI" { no_ai = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "powered" { charged = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "Silent" { silent = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "Glowing" { glowing = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "NoGravity" { no_grav = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "Invulnerable" { invuln = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "CustomNameVisible" { name_vis = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "CustomName" { custom = pn_text(data, mut r, t)? }
+        else if name == "IsBaby" { baby = baby || pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "Age" { age = pn_int(data, mut r, t, -100000, 100000)? }
+        else if name == "PickupDelay" { delay = pn_int(data, mut r, t, 0, 32767)? }
+        else if name == "Size" { size = pn_int(data, mut r, t, 0, 126)? }
+        else if name == "Color" { color = pn_int(data, mut r, t, 0, 15)? }
+        else if name == "Sheared" { sheared = pn_num(data, mut r, t, 0.0)? != 0.0 }
+        else if name == "Xp" { xp = pn_int(data, mut r, t, 0, 1000000)? }
+        else if name == "Facing" { facing = pn_int(data, mut r, t, 0, 5)? }
+        else if name == "ItemRotation" { turned = pn_int(data, mut r, t, 0, 7)? }
+        else if name == "Item" && t == crimson.nbt.TAG_COMPOUND { item = pn_get_item(mut s, data, mut r)?.1 }
+        else if name == "Tags" && t == crimson.nbt.TAG_LIST {
+            let (elem, n) = crimson.nbt.read_list_header(data, mut r)?
+            for _ in 0..n {
+                let tag = pn_str(data, mut r, elem)?
+                if tag.len() > 0u64 && tags.len() < 1024u64 { tags.push(tag) }
+            }
+        }
+        else if name == "VillagerData" && t == crimson.nbt.TAG_COMPOUND {
+            loop {
+                let (t2, n2) = crimson.nbt.read_entry_header(data, mut r)?
+                if t2 == crimson.nbt.TAG_END { break }
+                if n2 == "level" { level = pn_int(data, mut r, t2, 1, 5)? }
+                else if n2 == "profession" {
+                    let pn = strip_mc_prefix(pn_str(data, mut r, t2)?)
+                    for i in 0i32..15 { if PN_PROFESSIONS[i.to_u64()] == pn { prof = i } }
+                }
+                else { crimson.nbt.skip_payload(data, mut r, t2)? }
+            }
+        }
+        else { crimson.nbt.skip_payload(data, mut r, t)? }
+    }
+
+    let kind = s.anvil_lut.name_to_entity.get("minecraft:$id") ?? -1
+    let yaw = rot[0].to_f32()
+    let pitch = rot[1].to_f32()
+    let thr = crimson.proto.COMPRESSION_THRESHOLD
+    if id == "item" {
+        if item.is_empty() { return PL_ERR_ARG }
+        let eid = s.next_entity_id
+        s.next_entity_id += 1
+        let hi = next_rand(mut s)
+        let lo = next_rand(mut s)
+        s.items.push(ItemEntity {
+            eid: eid, dim: dim, uuid_hi: hi, uuid_lo: lo, stack: item, x: x, y: y, z: z, vx: mot[0], vy: mot[1], vz: mot[2],
+            pickup_delay: delay, age: if age < 0 { 0 } else { age }, on_ground: false, dead: false,
+        })
+        crimson.packets.write_add_entity(mut s.plugins.world.out_buf, mut s.tx, thr, eid, hi, lo, crimson.blocks.ENTITY_ITEM, x, y, z, 0.0f32, 0.0f32, 0, mot[0], mot[1], mot[2])
+        crimson.packets.write_item_entity_metadata(mut s.plugins.world.out_buf, mut s.tx, thr, eid, item)
+        plugin_queue_packets(mut s, dim)
+        return eid
+    }
+    if kind < 0 || kind == crimson.blocks.ENTITY_PLAYER { return PL_ERR_ARG }
+    if pn_is_vehicle(id) {
+        let eid = s.next_entity_id
+        s.next_entity_id += 1
+        let hi = next_rand(mut s)
+        let lo = next_rand(mut s)
+        s.vehicles.push(LiveVehicle {
+            eid: eid, dim: dim, uuid_hi: hi, uuid_lo: lo, kind: kind, x: x, y: y, z: z, vx: mot[0], vz: mot[2],
+            yaw: yaw, pitch: pitch, rider_fd: -1, fuel_ticks: 0, hit_dmg: 0.0f32, dead: false,
+        })
+        crimson.packets.write_add_entity(mut s.plugins.world.out_buf, mut s.tx, thr, eid, hi, lo, kind, x, y, z, yaw, pitch, 0, mot[0], mot[1], mot[2])
+        plugin_queue_packets(mut s, dim)
+        return eid
+    }
+    let decor = kind == 5 || pn_is_frame(kind)
+    // Arrows, primed TNT and the like live elsewhere in the server and are not mobs.
+    if !decor && crimson.sim.mob_kind_from_name(id) < 0 {
+        let max = if kind.to_u64() < s.entity_reg.types.len() { s.entity_reg.types[kind.to_u64()].max_health } else { 0.0f32 }
+        if !(max > 0.0f32) { return PL_ERR_ARG }
+    }
+    if kind == crimson.sim.ENTITY_WITHER || kind == crimson.sim.ENTITY_ENDER_DRAGON { return PL_ERR_ARG }
+    if kind == crimson.sim.ENTITY_WARDEN { s.has_warden = true }
+    let is_slime = kind == crimson.sim.ENTITY_SLIME || kind == crimson.sim.ENTITY_MAGMA_CUBE
+    let real_size = if is_slime { if size < 0 { 1 } else { size + 1 } }
+        else if kind == crimson.sim.ENTITY_SHEEP { color | (if sheared { 16 } else { 0 }) }
+        else if pn_is_frame(kind) { facing } else if decor { 0 } else { 1 }
+    let max_hp = if kind == 5 { 2.0f32 } else if decor { 1.0f32 }
+        else if is_slime { crimson_mobs.mob_ai.slime_max_health(real_size).to_f32() }
+        else if kind.to_u64() < s.entity_reg.types.len() && s.entity_reg.types[kind.to_u64()].max_health > 0.0f32 { s.entity_reg.types[kind.to_u64()].max_health }
+        else { crimson.sim.mob_max_health(kind) }
+    let eid = s.next_entity_id
+    s.next_entity_id += 1
+    let health = if hp > 0.0 && hp < 2048.0 { hp.to_f32() } else { max_hp }
+    let m = crimson.sim.MobEntity {
+        eid: eid, dim: dim, uuid_hi: next_rand(mut s), uuid_lo: next_rand(mut s), kind: kind,
+        x: x, y: y, z: z, vx: mot[0], vy: mot[1], vz: mot[2], yaw: yaw, pitch: pitch,
+        health: health, max_health: if health > max_hp { health } else { max_hp },
+        ai_timer: if decor { 9999 } else { 8 + (next_rand(mut s) % 24u64).to_i32() }, attack_cd: 0, invuln_ticks: 0, fire_ticks: 0, creeper_fuse: 0,
+        size: real_size, owner_fd: -1, love_ticks: 0, is_baby: baby || age < 0, boss_phase: 0u8, target_eid: -1,
+        villager_xp: xp, villager_level: level, trade_uses: [0, 0, 0, 0, 0, 0, 0], is_charged: charged,
+        no_ai: no_ai || decor, fall_dist: 0.0f32, on_ground: decor, dead: false,
+    }
+    if custom.len() > 0u64 { s.mob_custom_names.insert(eid, custom) }
+    if name_vis { s.mob_name_visible.insert(eid, true) }
+    if silent { s.mob_silent.insert(eid, true) }
+    if glowing { s.mob_glowing.insert(eid, true) }
+    if no_grav { s.mob_no_gravity.insert(eid, true) }
+    if invuln { s.mob_invuln.insert(eid, true) }
+    if prof > 0 { s.villager_profs.insert(eid, prof) }
+    for i in 0u64..tags.len() { let _ = entity_add_tag(mut s, eid, tags[i].clone()) }
+    if pn_is_frame(kind) && !item.is_empty() {
+        s.item_frame_items.insert(eid, item)
+        s.item_frame_rot.insert(eid, turned)
+    }
+    s.mobs.push(m)
+    let buf = std.mem.replace(mut s.plugins.world.out_buf, std.bytes.Bytes.new())
+    crimson.packets.write_add_entity(mut buf, mut s.tx, thr, eid, m.uuid_hi, m.uuid_lo, kind, x, y, z, yaw, pitch, if pn_is_frame(kind) { facing } else { 0 }, 0.0, 0.0, 0.0)
+    let tx = std.mem.replace(mut s.tx, crimson.packets.PacketTx.new())
+    send_mob_metadata_to(s, mut buf, mut tx, thr, m)
+    s.tx = move tx
+    s.plugins.world.out_buf = move buf
+    plugin_queue_packets(mut s, dim)
+    eid
+}
+
+/// Removes an entity without drops. 0, or an error when there is no such entity.
+fn pn_remove_entity(mut s: Server, eid: i32) -> i32 {
+    let dim: i32 = -1
+    for i in 0u64..s.mobs.len() {
+        if s.mobs[i].eid == eid && !s.mobs[i].dead { let m = s.mobs[i]; m.dead = true; s.mobs[i] = m; dim = m.dim; break }
+    }
+    if dim < 0 {
+        for i in 0u64..s.vehicles.len() {
+            if s.vehicles[i].eid == eid && !s.vehicles[i].dead { let v = s.vehicles[i]; v.dead = true; s.vehicles[i] = v; dim = v.dim; break }
+        }
+    }
+    if dim < 0 {
+        for i in 0u64..s.items.len() {
+            if s.items[i].eid == eid && !s.items[i].dead { s.items[i].dead = true; dim = s.items[i].dim; break }
+        }
+    }
+    if dim < 0 { return PL_ERR_ARG }
+    let _ = s.item_frame_items.remove(eid)
+    let _ = s.item_frame_rot.remove(eid)
+    crimson.packets.write_remove_entity(mut s.plugins.world.out_buf, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, eid)
+    plugin_queue_packets(mut s, dim)
+    0
+}

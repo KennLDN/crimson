@@ -176,7 +176,8 @@ static void host_register_command(void* priv, const char* name, size_t len) {
 enum {
     OP_CHUNK_STATUS = 1, OP_REQUEST_CHUNK, OP_GET_BLOCK, OP_GET_SECTION, OP_SET_SECTION,
     OP_GET_BIOMES, OP_SET_BIOMES, OP_GET_PLAYER, OP_BLOCK_STATE, OP_STATE_NAME, OP_STATE_FLAGS,
-    OP_BIOME_ID, OP_BIOME_NAME, OP_ITEM_ID, OP_ITEM_NAME, OP_STATE_NAMES
+    OP_BIOME_ID, OP_BIOME_NAME, OP_ITEM_ID, OP_ITEM_NAME, OP_STATE_NAMES,
+    OP_GET_BLOCK_ENTITIES, OP_SET_BLOCK_ENTITY, OP_GET_ENTITIES, OP_SPAWN_ENTITY, OP_REMOVE_ENTITY
 };
 
 static PluginCoroutine* current_co(void) {
@@ -333,6 +334,44 @@ static int32_t api_set_blocks_batch(int32_t dim, const CrimsonBlockChange* ch, s
     return rc;
 }
 
+#define MAX_NBT (2u << 20)
+
+static int32_t api_get_block_entities(int32_t dim, int32_t cx, int32_t sy, int32_t cz, void* out, size_t cap) {
+    if (!out && cap > 0) return CRIMSON_ERR_ARG;
+    return host_request(OP_GET_BLOCK_ENTITIES, dim, cx, sy, cz, NULL, 0, out, cap);
+}
+static int32_t api_set_block_entity(int32_t dim, int32_t x, int32_t y, int32_t z, const void* nbt, size_t n) {
+    if ((!nbt && n > 0) || n > MAX_NBT) return CRIMSON_ERR_ARG;
+    return host_request(OP_SET_BLOCK_ENTITY, dim, x, y, z, nbt, n, NULL, 0);
+}
+static void put_be(uint8_t* p, uint64_t v, int bytes) {
+    for (int i = 0; i < bytes; i++) p[i] = (uint8_t)(v >> (8 * (bytes - 1 - i)));
+}
+static int32_t api_get_entities(int32_t dim, const int32_t box[6], void* out, size_t cap) {
+    if (!box || (!out && cap > 0)) return CRIMSON_ERR_ARG;
+    uint8_t in[24];
+    for (int i = 0; i < 6; i++) put_be(in + i * 4, (uint32_t)box[i], 4);
+    return host_request(OP_GET_ENTITIES, dim, 0, 0, 0, in, sizeof(in), out, cap);
+}
+static int32_t api_spawn_entity(int32_t dim, double x, double y, double z, const void* nbt, size_t n) {
+    if (!nbt || n > MAX_NBT - 24) return CRIMSON_ERR_ARG;
+    uint8_t* in = malloc(n + 24);
+    if (!in) return CRIMSON_ERR_ARG;
+    double at[3] = { x, y, z };
+    for (int i = 0; i < 3; i++) {
+        uint64_t bits;
+        memcpy(&bits, &at[i], sizeof(bits));
+        put_be(in + i * 8, bits, 8);
+    }
+    memcpy(in + 24, nbt, n);
+    int32_t rc = host_request(OP_SPAWN_ENTITY, dim, 0, 0, 0, in, n + 24, NULL, 0);
+    free(in);
+    return rc;
+}
+static int32_t api_remove_entity(int32_t id) {
+    return host_request(OP_REMOVE_ENTITY, id, 0, 0, 0, NULL, 0, NULL, 0);
+}
+
 static const CrimsonHostApi g_host_api = {
     .abi_version = CRIMSON_ABI_VERSION,
     .struct_size = sizeof(CrimsonHostApi),
@@ -362,6 +401,11 @@ static const CrimsonHostApi g_host_api = {
     .biome_name = api_biome_name,
     .item_id = api_item_id,
     .item_name = api_item_name,
+    .get_block_entities = api_get_block_entities,
+    .set_block_entity = api_set_block_entity,
+    .get_entities = api_get_entities,
+    .spawn_entity = api_spawn_entity,
+    .remove_entity = api_remove_entity,
 };
 
 static void fill_ctx(CrimsonHostCtx* ctx, ActionBuf* ab, const CrimsonHostApi* api) {
@@ -453,6 +497,7 @@ int32_t crimson_pl_req(int64_t handle, int32_t* args, size_t n) {
     PluginCoroutine* co = g_slots[handle - 1].co;
     if (!co || co->state != CO_REQUEST) return 0;
     memcpy(args, co->req.a, sizeof(co->req.a));
+    if (n > 4) args[4] = (int32_t)co->req.in_len;
     return co->req.op;
 }
 

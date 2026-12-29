@@ -905,19 +905,22 @@ priv fn place_classic_in_sworld(
 ) {
     if cl.kind == 1 {
         let opt = move cl.bt; cl.bt = .None
-        if opt is .Some(p) {
+        if opt is .Some(found) {
+            let p = found
             crimson_structures_classic.buried_treasure_post_process(mut p, mut w, tbl, cbb, mut rng)
             cl.bt = .Some(move p)
         }
     } else if cl.kind == 2 {
         let opt = move cl.sh_hut; cl.sh_hut = .None
-        if opt is .Some(p) {
+        if opt is .Some(found) {
+            let p = found
             crimson_structures_classic.swamp_hut_post_process(mut p, mut w, tbl, cbb)
             cl.sh_hut = .Some(move p)
         }
     } else if cl.kind == 3 {
         let opt = move cl.dp; cl.dp = .None
-        if opt is .Some(p) {
+        if opt is .Some(found) {
+            let p = found
             let lvl_r = crimson_structures_classic.rng_new(w.world_seed)
             crimson_structures_classic.desert_pyramid_post_process(mut p, mut w, tbl, cbb, mut rng, mut lvl_r)
             crimson_structures_classic.desert_pyramid_after_place(p, mut w, cbb)
@@ -925,7 +928,8 @@ priv fn place_classic_in_sworld(
         }
     } else if cl.kind == 4 {
         let opt = move cl.jt; cl.jt = .None
-        if opt is .Some(p) {
+        if opt is .Some(found) {
+            let p = found
             crimson_structures_classic.jungle_temple_post_process(mut p, mut w, tbl, cbb, mut rng)
             cl.jt = .Some(move p)
         }
@@ -939,7 +943,8 @@ priv fn place_classic_in_sworld(
         }
     } else if cl.kind == 6 {
         let opt = move cl.ship; cl.ship = .None
-        if opt is .Some(p) {
+        if opt is .Some(found) {
+            let p = found
             crimson_structures_classic.shipwreck_post_process(mut p, lib, mut w, tbl, cbb, mut rng)
             cl.ship = .Some(move p)
         }
@@ -953,13 +958,15 @@ priv fn place_classic_in_sworld(
         }
     } else if cl.kind == 8 {
         let opt = move cl.rp; cl.rp = .None
-        if opt is .Some(p) {
+        if opt is .Some(found) {
+            let p = found
             crimson_structures_classic.ruined_portal_post_process(mut p, lib, mut w, tbl, cbb, mut rng)
             cl.rp = .Some(move p)
         }
     } else if cl.kind == 9 {
         let opt = move cl.nf; cl.nf = .None
-        if opt is .Some(p) {
+        if opt is .Some(found) {
+            let p = found
             crimson_structures_classic.nether_fossil_post_process(mut p, lib, mut w, tbl, cbb, mut rng)
             cl.nf = .Some(move p)
         }
