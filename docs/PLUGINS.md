@@ -176,7 +176,7 @@ These calls are in the `CrimsonHostApi` table, or `crimson_plugin.Host` in Blood
 | `CRIMSON_ERR_ARG` (-3) | Wrong dimension, height, id or buffer size | Fix the call |
 | `CRIMSON_ERR_DENIED` (-4) | Capability is off | See [Capabilities](#capabilities) |
 
-`request_chunk` returns `CRIMSON_CHUNK_READY` (1) when the chunk can be used now, and 0 while it loads or generates in the background. Ask again each tick. Up to 256 chunks can be waiting. In the Nether and the End it loads the chunk before it returns, so ask for a few per tick.
+`request_chunk` returns `CRIMSON_CHUNK_READY` (1) when the chunk can be used now, and 0 while it loads or generates in the background. Ask again each tick. Up to 256 chunks can be waiting. In the Nether and the End it loads the chunk before it returns, up to 4 per tick for all plugins together, and returns 0 after that.
 
 **Whole sections are the fast way.** `get_section` and `set_section` move a 16x16x16 box in one call. The index is `(y & 15) << 8 | (z & 15) << 4 | (x & 15)`. Cells set to `CRIMSON_KEEP` are left alone. `set_section` returns how many blocks changed.
 
