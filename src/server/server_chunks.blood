@@ -754,10 +754,44 @@ fn world_set_block_dim(mut s: Server, dim: i32, wx: i32, wy: i32, wz: i32, state
         s.dirty_chunk_keys.push(key)
     }
     s.chunks.insert(key, move ch)
+    if changed && s.decor_locked.contains(key) { s.locked_edits.push((key, wx, wy, wz, state)) }
     if changed && should_relight && crimson.lighting.light_props_differ(s.light_scratch, old, state) {
         mark_light_dirty(mut s, dim, cx, cz)
     }
     old
+}
+
+/// Repeats on `ch` what was built on its stand-in. True when there was anything.
+fn replay_locked_edits(mut s: Server, key: i64, mut ch: crimson.chunk.Chunk) -> bool {
+    if s.locked_edits.len() == 0u64 { return false }
+    let all = std.mem.replace(mut s.locked_edits, [])
+    let any = false
+    for i in 0u64..all.len() {
+        let e = all[i]
+        if e.0 != key { s.locked_edits.push(e); continue }
+        let lx = crimson.chunk.floor_mod(e.1, 16).to_u64()
+        let lz = crimson.chunk.floor_mod(e.3, 16).to_u64()
+        let _ = crimson.chunk.Chunk.set_block(mut ch, lx, e.2, lz, e.4, s.tables)
+        any = true
+    }
+    if any {
+        ch.disk_dirty = true
+        s.dirty_chunk_keys.push(key)
+    }
+    any
+}
+
+fn player_near_chunk(s: Server, cx: i32, cz: i32) -> bool {
+    for i in 0u64..s.active_fds.len() {
+        if s.conns[s.active_fds[i].to_u64()] is .Some(c) {
+            if c.state == .Play && c.dim == crimson.sim.DIM_OVERWORLD {
+                let dx = (floor_coord(c.x) >> 4) - cx
+                let dz = (floor_coord(c.z) >> 4) - cz
+                if dx >= -2 && dx <= 2 && dz >= -2 && dz <= 2 { return true }
+            }
+        }
+    }
+    false
 }
 
 fn world_get_block_dim(s: Server, dim: i32, wx: i32, wy: i32, wz: i32) -> u16 {
@@ -999,10 +1033,12 @@ fn drain_bg_chunks(mut s: Server, done_ch: std.sync.Channel<BgDone>) -> u64 {
                         let dz = idx_i % 3
                         let nk = crimson.chunk.chunk_key(cx + dx - 1, cz + dz - 1)
                         let _ = s.decor_locked.remove(nk)
-                        let keep_existing = if s.chunks.get_view(nk) is .Some(ex) { ex.disk_dirty || ex.decorated } else { false }
-                        if !keep_existing {
-                            s.chunks.insert(nk, move ch)
-                        }
+                        let stand_in = s.chunks.remove(nk)
+                        let redo = replay_locked_edits(mut s, nk, mut ch)
+                        // A stand-in that was never edited, or whose edits are replayed, gives way to the
+                        // worker's chunk, which has the features that reach over the border.
+                        if stand_in is .Some(old_ch) { if old_ch.disk_dirty && !redo { ch.disk_dirty = true } }
+                        s.chunks.insert(nk, move ch)
                     }
                     idx_i -= 1
                 }
@@ -1260,6 +1296,8 @@ fn pump_async_chunks(
                 let nk = crimson.chunk.chunk_key(dcx + dx, dcz + dz)
                 if s.chunks.remove(nk) is .Some(ch) {
                     s.decor_locked.insert(nk)
+                    // Someone may be standing here: leave a copy to look at and build on meanwhile.
+                    if ch.decorated && player_near_chunk(s, dcx + dx, dcz + dz) { s.chunks.insert(nk, ch.clone()) }
                     chunks9.push(move ch)
                 }
             }

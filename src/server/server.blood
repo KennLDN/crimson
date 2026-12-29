@@ -795,6 +795,8 @@ pub struct Server {
     pub decor_head: u64,
     pub missing_regions: Set<i64>,
     pub decor_locked: Set<i64>,
+    /// Blocks changed while a chunk was out at a decoration worker: chunk key, x, y, z, state.
+    pub locked_edits: Vec<(i64, i32, i32, i32, u16)>,
     pub decor_inflight: u64,
     pub banned_ips: Vec<str>,
     pub default_gamemode: i32,
@@ -1166,6 +1168,7 @@ pub fn Server.new(
         decor_head: 0u64,
         missing_regions: Set.new(),
         decor_locked: Set.new(),
+        locked_edits: [],
         decor_inflight: 0u64,
         banned_ips: [],
         default_gamemode: 0,

@@ -134,7 +134,7 @@ fn plugin_mark_saved_dirty(mut s: Server, dim: i32, key: i64) {
 fn plugin_chunk_status(s: Server, dim: i32, cx: i32, cz: i32) -> i32 {
     if !is_plugin_dim(dim) || cx < -1875000 || cx > 1875000 || cz < -1875000 || cz > 1875000 { return PL_ERR_ARG }
     let key = crimson.chunk.chunk_key(cx, cz)
-    if dim == crimson.sim.DIM_OVERWORLD && (s.decor_locked.contains(key) || s.pending_lw.contains(key)) { return PL_ERR_BUSY }
+    if dim == crimson.sim.DIM_OVERWORLD && s.decor_locked.contains(key) { return PL_ERR_BUSY }
     if plugin_chunk_view(s, dim, key) is .Some(ch) {
         if ch.decorated && ch.sections.len() > 0u64 { return PL_CHUNK_READY }
     }
