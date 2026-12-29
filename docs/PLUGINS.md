@@ -217,6 +217,8 @@ The NBT is one uncompressed, nameless root compound with the keys of vanilla wor
 
 A generated chest that nobody has opened yet has a `LootTable` and no `Items`. A chest that a plugin places is empty.
 
+A tamed pet has an `Owner`. It is all zeros while the owner is offline, and `spawn_entity` can only set an owner who is online.
+
 **Names and numbers.** Block states, biomes and items are numbers that can change with the game version. Look them up at start:
 
 - `block_state("oak_stairs[facing=north,half=top]")`: `minecraft:` can be left out, and so can properties that keep their default. An unknown block gives `CRIMSON_ERR_ARG`, a wrong property `CRIMSON_ERR_PROPERTY`.

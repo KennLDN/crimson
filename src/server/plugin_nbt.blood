@@ -583,6 +583,24 @@ fn pn_put_place(mut b: std.bytes.Bytes, id: str, x: f64, y: f64, z: f64, vx: f64
 
 fn pn_put_flag(mut b: std.bytes.Bytes, name: str, on: bool) { if on { crimson.nbt.put_byte(mut b, name, 1i8) } }
 
+fn pn_owner_fd(s: Server, id: [i32]) -> i32 {
+    let hi = (pn_bits(id[0]) << 32u64) | pn_bits(id[1])
+    let lo = (pn_bits(id[2]) << 32u64) | pn_bits(id[3])
+    if hi == 0 && lo == 0 { return -1 }
+    for i in 0u64..s.conns.len() {
+        if s.conns[i] is .Some(c) { if c.uuid_hi == hi && c.uuid_lo == lo { return c.fd } }
+    }
+    -1
+}
+
+/// The low 32 bits as a signed number.
+fn pn_half(v: u64) -> i32 {
+    let n = (v & 0xFFFFFFFFu64).to_i64()
+    if n >= 0x80000000i64 { (n - 0x100000000i64).to_i32() } else { n.to_i32() }
+}
+
+fn pn_bits(v: i32) -> u64 { (v.to_i64() & 0xFFFFFFFFi64).to_u64() }
+
 fn pn_mob_nbt(s: Server, m: crimson.sim.MobEntity) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     pn_put_place(mut b, s.anvil_lut.entity_name(m.kind), m.x, m.y, m.z, m.vx, m.vy, m.vz, m.yaw, m.pitch)
@@ -595,6 +613,14 @@ fn pn_mob_nbt(s: Server, m: crimson.sim.MobEntity) -> std.bytes.Bytes {
     pn_put_flag(mut b, "Invulnerable", s.mob_invuln.get(m.eid) ?? false)
     pn_put_flag(mut b, "CustomNameVisible", s.mob_name_visible.get(m.eid) ?? false)
     if s.mob_custom_names.get_view(m.eid) is .Some(cn) { crimson.nbt.put_string(mut b, "CustomName", cn) }
+    if m.owner_fd >= 0 {
+        // The owner is only known while they are online. Zeros mean "somebody's".
+        let id: [i32; 4] = [0i32; 4]
+        if m.owner_fd.to_u64() < s.conns.len() && s.conns[m.owner_fd.to_u64()] is .Some(c) {
+            id = [pn_half(c.uuid_hi >> 32u64), pn_half(c.uuid_hi), pn_half(c.uuid_lo >> 32u64), pn_half(c.uuid_lo)]
+        }
+        crimson.nbt.put_int_array(mut b, "Owner", id)
+    }
     if m.is_baby {
         crimson.nbt.put_int(mut b, "Age", -24000)
         crimson.nbt.put_byte(mut b, "IsBaby", 1i8)
@@ -692,6 +718,7 @@ fn pn_spawn(mut s: Server, dim: i32, x: f64, y: f64, z: f64, data: [u8]) -> i32 
     let age: i32 = 0; let delay: i32 = 10
     let item = crimson.survival.ItemStack.empty()
     let tags: Vec<str> = []
+    let owner: [i32; 4] = [0i32; 4]
 
     let r = crimson.proto.Reader.new()
     let _ = crimson.nbt.read_root_compound(data, mut r)?
@@ -707,6 +734,11 @@ fn pn_spawn(mut s: Server, dim: i32, x: f64, y: f64, z: f64, data: [u8]) -> i32 
             }
         }
         else if name == "Health" { hp = pn_num(data, mut r, t, -1.0)? }
+        else if name == "Owner" && t == crimson.nbt.TAG_INT_ARRAY {
+            let n = crimson.proto.read_i32_be(data, mut r)?
+            if n < 0 || n > 4 { fail crimson.proto.DecodeErr.TooBig }
+            for i in 0..n { owner[i.to_u64()] = crimson.proto.read_i32_be(data, mut r)? }
+        }
         else if name == "NoAI" { no_ai = pn_num(data, mut r, t, 0.0)? != 0.0 }
         else if name == "powered" { charged = pn_num(data, mut r, t, 0.0)? != 0.0 }
         else if name == "Silent" { silent = pn_num(data, mut r, t, 0.0)? != 0.0 }
@@ -804,7 +836,7 @@ fn pn_spawn(mut s: Server, dim: i32, x: f64, y: f64, z: f64, data: [u8]) -> i32 
         x: x, y: y, z: z, vx: mot[0], vy: mot[1], vz: mot[2], yaw: yaw, pitch: pitch,
         health: health, max_health: if health > max_hp { health } else { max_hp },
         ai_timer: if decor { 9999 } else { 8 + (next_rand(mut s) % 24u64).to_i32() }, attack_cd: 0, invuln_ticks: 0, fire_ticks: 0, creeper_fuse: 0,
-        size: real_size, owner_fd: -1, love_ticks: 0, is_baby: baby || age < 0, boss_phase: 0u8, target_eid: -1,
+        size: real_size, owner_fd: pn_owner_fd(s, owner), love_ticks: 0, is_baby: baby || age < 0, boss_phase: 0u8, target_eid: -1,
         villager_xp: xp, villager_level: level, trade_uses: [0, 0, 0, 0, 0, 0, 0], is_charged: charged,
         no_ai: no_ai || decor, fall_dist: 0.0f32, on_ground: decor, dead: false,
     }
