@@ -204,6 +204,10 @@ fn send_mob_metadata_to(s: Server, mut out: std.bytes.Bytes, mut tx: crimson.pac
         let vp = s.villager_profs.get(m.eid) ?? 0
         if vp > 0 { crimson.packets.write_entity_villager_data(mut out, mut tx, thr, m.eid, 2, vp, m.villager_level) }
     }
+    if s.item_frame_items.get_view(m.eid) is .Some(shown) {
+        crimson.packets.write_entity_slot_meta(mut out, mut tx, thr, m.eid, 9u8, shown)
+        crimson.packets.write_entity_varint_meta(mut out, mut tx, thr, m.eid, 10u8, s.item_frame_rot.get(m.eid) ?? 0)
+    }
 }
 
 fn save_crimson_meta(s: Server, wdir: str) needs { std.sys.Fs } {
@@ -232,6 +236,18 @@ fn save_crimson_meta(s: Server, wdir: str) needs { std.sys.Fs } {
         if cn.len() > 0u64 || nv == 1 || sl == 1 || gl == 1 || ng == 1 || iv == 1 || na == 1 || bb == 1 || ch == 1 || vp > 0 || m.size > 0 || tags_s.len() > 0u64 {
             let ln = "M|${m.uuid_hi}|${m.uuid_lo}|$cn|$nv|$sl|$gl|$ng|$iv|$na|$bb|${m.size}|$ch|$vp|$tags_s\n"
             for bi in 0u64..ln.len() { buf.push_byte(ln.byte(bi)) }
+        }
+    }
+    // Save what item frames show: uuid, rotation, item NBT in hex
+    for mi in 0u64..s.mobs.len() {
+        let m = s.mobs[mi]
+        if m.dead { continue }
+        if s.item_frame_items.get_view(m.eid) is .Some(shown) {
+            if shown.is_empty() { continue }
+            let nb = std.bytes.Bytes.new()
+            pn_put_item(s, mut nb, shown, 0)
+            crimson.nbt.end_compound(mut nb)
+            buf.push_str("F|${m.uuid_hi}|${m.uuid_lo}|${s.item_frame_rot.get(m.eid) ?? 0}|${pn_hex(nb.view_of())}\n")
         }
     }
     // Save Signs (full text + color + glow + waxed)
@@ -358,6 +374,20 @@ fn load_crimson_meta(mut s: Server, wdir: str) needs { std.sys.Fs } {
                     s.mobs[mi] = mm
                     break
                 }
+            }
+        } else if ps[0] == "F" && ps.len() >= 5u64 {
+            let uhi = std.num.parse_u64(ps[1]) ?? 0u64
+            let ulo = std.num.parse_u64(ps[2]) ?? 0u64
+            let nb = pn_unhex(ps[4])
+            for mi in 0u64..s.mobs.len() {
+                if s.mobs[mi].uuid_hi != uhi || s.mobs[mi].uuid_lo != ulo { continue }
+                let r = crimson.proto.Reader.new()
+                let shown = try { pn_get_item(mut s, nb.view_of(), mut r)?.1 } catch { _ => crimson.survival.ItemStack.empty() }
+                if !shown.is_empty() {
+                    s.item_frame_items.insert(s.mobs[mi].eid, shown)
+                    s.item_frame_rot.insert(s.mobs[mi].eid, (std.num.parse_i64(ps[3]) ?? 0i64).to_i32())
+                }
+                break
             }
         } else if ps[0] == "S" && ps.len() >= 16u64 {
             let pk = try { std.num.parse_i64(ps[1])? } catch { _ => 0i64 }

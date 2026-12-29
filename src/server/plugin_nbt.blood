@@ -587,7 +587,7 @@ fn pn_mob_nbt(s: Server, m: crimson.sim.MobEntity) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     pn_put_place(mut b, s.anvil_lut.entity_name(m.kind), m.x, m.y, m.z, m.vx, m.vy, m.vz, m.yaw, m.pitch)
     crimson.nbt.put_float(mut b, "Health", m.health)
-    pn_put_flag(mut b, "NoAI", m.no_ai)
+    pn_put_flag(mut b, "NoAI", m.no_ai && m.kind != 5 && !pn_is_frame(m.kind))
     pn_put_flag(mut b, "powered", m.is_charged)
     pn_put_flag(mut b, "Silent", s.mob_silent.get(m.eid) ?? false)
     pn_put_flag(mut b, "Glowing", s.mob_glowing.get(m.eid) ?? false)
@@ -853,4 +853,27 @@ fn pn_remove_entity(mut s: Server, eid: i32) -> i32 {
     crimson.packets.write_remove_entity(mut s.plugins.world.out_buf, mut s.tx, crimson.proto.COMPRESSION_THRESHOLD, eid)
     plugin_queue_packets(mut s, dim)
     0
+}
+
+fn pn_hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2u64)
+    for i in 0u64..b.len() {
+        out.push_byte(digits.byte((b[i] >> 4u8).to_u64()))
+        out.push_byte(digits.byte((b[i] & 15u8).to_u64()))
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// The bytes behind hex digits; empty when the text is anything else.
+fn pn_unhex(t: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if t.len() % 2u64 != 0u64 { return out }
+    let hi: u8 = 0u8
+    for i in 0u64..t.len() {
+        let c = t.byte(i)
+        let v = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { return [] }
+        if i % 2u64 == 0u64 { hi = v } else { out.push((hi << 4u8) | v) }
+    }
+    out
 }

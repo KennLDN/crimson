@@ -195,7 +195,27 @@ fn glaze(dim: i32, cx: i32, sy: i32, cz: i32, stone: u16, glass: u16) -> bool ne
 
 `set_blocks_batch` (`set_blocks` in Blood) takes a list of single blocks anywhere in one dimension. It is all or nothing: if one chunk is not ready, nothing is written.
 
-At the end of the tick Crimson updates the light, the height maps and the players' view once per changed chunk, however many calls changed it. Bulk edits place blocks without side effects: they drop no items and trigger no neighbour updates. The contents of a container that is overwritten are lost.
+At the end of the tick Crimson updates the light, the height maps and the players' view once per changed chunk, however many calls changed it. Bulk edits place blocks without side effects: they drop no items and trigger no neighbour updates. The contents of a container that is overwritten are lost, so read them first with `get_block_entities` if you need them back.
+
+### Chest contents, signs and entities
+
+These calls came after the first v2 release. Check `api->struct_size` before you use them if your plugin has to run on older servers.
+
+- `get_block_entities(dim, cx, sy, cz, out, cap)`: the data of every chest, sign, furnace and so on in one section. Only states with `CRIMSON_STATE_BLOCK_ENTITY` can have any, so test the section's blocks first.
+- `set_block_entity(dim, x, y, z, nbt, len)`: replaces the data of a block that is already there. A length of 0 empties it.
+- `get_entities(dim, box, out, cap)`: mobs, dropped items, boats, minecarts, item frames and armor stands in a box of blocks. Never players.
+- `spawn_entity(dim, x, y, z, nbt, len)` returns the new entity's id, and `remove_entity(id)` takes one away without drops.
+
+Both `get_` calls return the number of bytes they need. When that is more than `cap`, call again with a larger buffer. The output is a run of records without padding, numbers little endian:
+
+| Call | Record |
+|---|---|
+| `get_block_entities` | `uint16` index in the section, `uint32` length, NBT |
+| `get_entities` | `int32` entity id, `uint32` length, NBT |
+
+The NBT is one uncompressed, nameless root compound with the keys of vanilla world files, such as `Items`, `front_text` or `CustomName`. Crimson leaves out what it does not store and ignores what it does not know. To copy a chest, pass what you read to `set_block_entity` unchanged.
+
+A generated chest that nobody has opened yet has a `LootTable` and no `Items`. A chest that a plugin places is empty.
 
 **Names and numbers.** Block states, biomes and items are numbers that can change with the game version. Look them up at start:
 
@@ -386,6 +406,7 @@ Worth checking in every plugin: the command from a player who is not an operator
 | `next_event` | | In `crimson_plugin_main` | |
 | `chunk_status`, `request_chunk`, `get_block`, `get_section`, `set_section`, `set_blocks_batch`, `get_section_biomes`, `set_section_biomes` | | Yes | |
 | `get_player` | | Yes | |
+| `get_block_entities`, `set_block_entity`, `get_entities`, `spawn_entity`, `remove_entity` | | Yes | |
 | `block_state`, `state_name`, `get_state_flags`, `get_state_names`, `biome_id`, `biome_name`, `item_id`, `item_name` | | Yes | |
 
 Dimensions are 0 for the Overworld, 2 for the End and 3 for the Nether. Section height `sy` is block height divided by 16, rounded down: -4 to 19 in the Overworld, 0 to 15 elsewhere.

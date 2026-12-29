@@ -47,6 +47,8 @@ const PL_CAP_PLAYER_READ: u8 = 4u8
 const PL_MAX_BLOCK_UPDATES: u64 = 1024u64
 /// Chunk loads a plugin can have waiting at once.
 const PL_MAX_CHUNK_WANTS: u64 = 256u64
+/// Nether and End chunks loaded for plugins per tick.
+const PL_MAX_SYNC_LOADS: i32 = 4
 const PL_MAX_DIRTY_LIGHT: u64 = 4096u64
 
 /// One chunk edited since the last flush.
@@ -76,6 +78,9 @@ pub struct PluginWorld {
     /// Sign and entity packets that go out after the block updates of the same tick.
     pub out: Vec<PluginPackets>,
     pub out_buf: std.bytes.Bytes,
+    /// Chunks of other dimensions loaded on request during this tick. They load on the main thread.
+    pub sync_tick: i64,
+    pub sync_loads: i32,
     /// Block entities came or went, so the *_keys lists need tidying.
     pub keys_changed: bool,
 }
@@ -83,7 +88,7 @@ pub struct PluginWorld {
 pub fn plugin_world_new() -> PluginWorld {
     let buf: Vec<u16> = Vec.with_capacity(4096u64)
     for _ in 0u64..4096u64 { buf.push(0u16) }
-    PluginWorld { edits: [], edit_index: Map.new(), wants: [], caps: Map.new(), buf: move buf, out: [], out_buf: std.bytes.Bytes.new(), keys_changed: false }
+    PluginWorld { edits: [], edit_index: Map.new(), wants: [], caps: Map.new(), buf: move buf, out: [], out_buf: std.bytes.Bytes.new(), sync_tick: 0i64, sync_loads: 0, keys_changed: false }
 }
 
 pub fn plugin_player_info(s: Server, c: Conn) -> Vec<f64> {
@@ -147,11 +152,17 @@ fn plugin_section_index(dim: i32, sy: i32) -> i32 {
     if sy < -base || sy >= count - base { -1 } else { sy + base }
 }
 
-/// 1 = ready now, 0 = queued. Overworld chunks load on worker threads; the other dimensions load here.
+/// 1 = ready now, 0 = queued. Overworld chunks load on worker threads; the other dimensions load here, a few per tick.
 fn plugin_request_chunk(mut s: Server, dim: i32, cx: i32, cz: i32) -> i32 needs { std.sys.Fs } {
     let st = plugin_chunk_status(s, dim, cx, cz)
     if st == PL_CHUNK_READY || st == PL_ERR_ARG { return st }
     if dim != crimson.sim.DIM_OVERWORLD {
+        if s.plugins.world.sync_tick != s.tick_count {
+            s.plugins.world.sync_tick = s.tick_count
+            s.plugins.world.sync_loads = 0
+        }
+        if s.plugins.world.sync_loads >= PL_MAX_SYNC_LOADS { return 0 }
+        s.plugins.world.sync_loads += 1
         ensure_chunk_loaded_dim(mut s, dim, cx, cz)
         return if plugin_chunk_status(s, dim, cx, cz) == PL_CHUNK_READY { 1 } else { PL_ERR_NOT_LOADED }
     }

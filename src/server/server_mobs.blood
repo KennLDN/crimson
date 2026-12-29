@@ -3787,7 +3787,8 @@ fn switch_dimension_ex(mut s: Server, mut poll: std.sys.Poller, mut c: Conn, tar
     for i in 0..s.mobs.len() {
         let m = s.mobs[i]
         if !m.dead && m.dim == target_dim {
-            crimson.packets.write_add_entity(mut c.outbox, mut s.tx, thr, m.eid, m.uuid_hi, m.uuid_lo, m.kind, m.x, m.y, m.z, m.yaw, m.pitch, 0, 0.0, 0.0, 0.0)
+            crimson.packets.write_add_entity(mut c.outbox, mut s.tx, thr, m.eid, m.uuid_hi, m.uuid_lo, m.kind, m.x, m.y, m.z, m.yaw, m.pitch, if m.kind == 76 || m.kind == 62 { m.size } else { 0 }, 0.0, 0.0, 0.0)
+            send_mob_metadata_to(s, mut c.outbox, mut s.tx, thr, m)
         }
     }
     for i in 0..s.items.len() {

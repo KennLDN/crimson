@@ -1297,7 +1297,7 @@ fn pump_async_chunks(
                 if s.chunks.remove(nk) is .Some(ch) {
                     s.decor_locked.insert(nk)
                     // Someone may be standing here: leave a copy to look at and build on meanwhile.
-                    if ch.decorated && player_near_chunk(s, dcx + dx, dcz + dz) { s.chunks.insert(nk, ch.clone()) }
+                    if player_near_chunk(s, dcx + dx, dcz + dz) { s.chunks.insert(nk, ch.clone()) }
                     chunks9.push(move ch)
                 }
             }

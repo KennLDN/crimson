@@ -138,7 +138,7 @@ fn enter_play(mut s: Server, mut poll: std.sys.Poller, mut c: Conn) needs { std.
         if !m.dead && m.dim == c.dim {
             crimson.packets.write_add_entity(
                 mut c.outbox, mut s.tx, thr, m.eid, m.uuid_hi, m.uuid_lo,
-                m.kind, m.x, m.y, m.z, m.yaw, m.pitch, 0, 0.0, 0.0, 0.0,
+                m.kind, m.x, m.y, m.z, m.yaw, m.pitch, if m.kind == 76 || m.kind == 62 { m.size } else { 0 }, 0.0, 0.0, 0.0,
             )
             send_mob_metadata_to(s, mut c.outbox, mut s.tx, thr, m)
             if m.kind == crimson.sim.ENTITY_WITHER {
