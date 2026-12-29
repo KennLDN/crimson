@@ -154,7 +154,9 @@ def main() -> int:
             admin.send_command("deop SlotAtk")
             admin.pump(0.1)
             atk.pump(0.2)
+            atk.pump(3.0, lambda: count_item(atk, ITEM_DIAMOND) == 1)
             before = count_item(atk, ITEM_DIAMOND)
+            assert before == 1, f"The diamond never arrived: {before}"
             for cid in (0, 1, 99, 127):
                 for slot in (-32768, -999, -50, 999, 32767):
                     body = enc_varint(cid) + enc_varint(0) + struct.pack(">hbb", slot, 0, 0) + enc_varint(0) + b"\x00"

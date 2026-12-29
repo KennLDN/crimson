@@ -241,8 +241,11 @@ def main() -> int:
         admin.send_command("item replace block 1 140 2 container.0 with minecraft:diamond 10")
         admin.pump(0.2)
         hacker.pump(0.2)
-        hacker.send_use_item_on(1, 140, 2, face=1, hand=0)
-        hacker.pump(0.25)
+        for _ in range(12):  # the chest may still be on its way
+            hacker.send_use_item_on(1, 140, 2, face=1, hand=0)
+            hacker.pump(0.25, lambda: hacker.open_cid > 0)
+            if hacker.open_cid > 0:
+                break
         opened_cid = hacker.open_cid
         # Walk Hacker 20 blocks away in valid 6-block steps
         hacker.send_move_pos(-6.0, 140.0, 0.5, True)
